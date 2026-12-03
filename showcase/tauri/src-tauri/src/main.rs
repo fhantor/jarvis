@@ -1918,6 +1918,10 @@ fn second_launch(app: &AppHandle, args: &[String]) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--autoplay-policy=no-user-gesture-required");
+    }
     #[cfg(target_os = "linux")]
     linux::init();
     tauri::Builder::default()

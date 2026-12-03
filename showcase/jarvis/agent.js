@@ -741,6 +741,17 @@
           }
           continue;
         }
+        // Complex-shaping LTR scripts (Bengali, Devanagari, etc.): draw the whole line so conjuncts and vowel signs shape properly.
+        if (R.complex?.(line.s)) {
+          const n = Math.min(line.s.length, shown - line.start);
+          if (n > 0) {
+            const cf = R.complexFont(line.s, fontFor(0));
+            if (curFont !== cf) { curFont = cf; tctx.font = cf; }
+            tctx.fillStyle = ink; tctx.direction = 'ltr'; tctx.textAlign = 'left';
+            tctx.fillText(line.s.slice(0, n).trimEnd(), 0, cy, iw);
+          }
+          continue;
+        }
         for (let j = 0; j < line.s.length; j++) {
           const idx = line.start + j;
           if (idx >= shown) break;

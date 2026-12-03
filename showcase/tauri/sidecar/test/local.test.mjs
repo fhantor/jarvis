@@ -141,8 +141,8 @@ assert.match(contextNote(8192, gpu), /GPU box says this model has only 8k/);
 assert.equal(contextNote(MIN_CONTEXT, gpu), '');
 
 // Command Code & OpenCode Zen presets, custom model IDs, and allowTextOnly support.
-assert.ok(PROVIDER_PRESETS.some((p) => p.id === 'commandcode' && p.baseUrl === 'https://api.commandcode.ai/provider/v1'));
-assert.ok(PROVIDER_PRESETS.some((p) => p.id === 'opencode-zen' && p.baseUrl === 'https://opencode.ai/zen/v1'));
+assert.ok(PROVIDER_PRESETS.some((p) => p.id === 'commandcode' && p.baseUrl === 'https://api.commandcode.ai/provider/v1' && p.images === true && p.defaultModels.includes('deepseek/deepseek-v4.1-flash')));
+assert.ok(PROVIDER_PRESETS.some((p) => p.id === 'opencode-zen' && p.baseUrl === 'https://opencode.ai/zen/v1' && p.images === true));
 assert.deepEqual(parseCustomModels('deepseek/deepseek-v4-flash, deepseek-v4.1-flash-free, bad id'), ['deepseek/deepseek-v4-flash', 'deepseek-v4.1-flash-free']);
 const ccMade = newServer([], { label: 'Command Code', baseUrl: 'https://api.commandcode.ai/provider/v1', models: 'deepseek/deepseek-v4-flash', allowTextOnly: true });
 assert.equal(ccMade.server.allowTextOnly, true);

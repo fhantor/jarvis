@@ -701,9 +701,9 @@
   // optional model IDs (e.g. deepseek/deepseek-v4-flash), and whether text-only or vision models are served.
   const ADD = 'local-add';
   const DEFAULT_PRESETS = [
-    { id: 'commandcode', label: 'Command Code', baseUrl: 'https://api.commandcode.ai/provider/v1', defaultModels: ['deepseek/deepseek-v4-flash'] },
-    { id: 'opencode-zen', label: 'OpenCode Zen', baseUrl: 'https://opencode.ai/zen/v1', defaultModels: ['deepseek-v4.1-flash-free'] },
-    { id: 'opencode-go-custom', label: 'OpenCode Go', baseUrl: 'https://opencode.ai/zen/go/v1', defaultModels: [] },
+    { id: 'commandcode', label: 'Command Code', baseUrl: 'https://api.commandcode.ai/provider/v1', defaultModels: ['deepseek/deepseek-v4.1-flash'], images: true },
+    { id: 'opencode-zen', label: 'OpenCode Zen', baseUrl: 'https://opencode.ai/zen/v1', defaultModels: ['deepseek-v4.1-flash-free'], images: true },
+    { id: 'opencode-go-custom', label: 'OpenCode Go', baseUrl: 'https://opencode.ai/zen/go/v1', defaultModels: [], images: true },
   ];
   function addServerRow() {
     const a = ui.add, open = ui.key === ADD;
@@ -715,6 +715,7 @@
       a.label = p.label;
       a.url = p.baseUrl;
       a.models = (p.defaultModels ?? []).join(', ');
+      a.images = p.images !== false;
       a.allowTextOnly = true;
       render(`${ADD}-key`);
     };

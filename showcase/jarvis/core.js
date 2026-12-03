@@ -485,6 +485,10 @@
   // A canvas font for right-to-left text: the Arabic font first, so its own narrow space is used between Arabic words
   // (Martian Mono's space is a whole monospace cell). Other text keeps the font it was given.
   R.rtlFont = (s, font) => (R.rtl(s) ? String(font).replace('"Martian Mono"', '"Jarvis Arabic RTL", "Martian Mono"') : font);
+  // Complex-shaping LTR scripts (Bengali, Devanagari, Tamil, Thai, etc.): must be drawn as whole shaped strings, not per-character.
+  const COMPLEX = /[\u0900-\u0DFF\u0E00-\u0EFF\u1000-\u109F\u1780-\u17FF]/;
+  R.complex = (s) => COMPLEX.test(String(s ?? ''));
+  R.complexFont = (s, font) => (R.complex(s) ? String(font).replace('"Martian Mono"', '"Nirmala UI", "Noto Sans Bengali", "Segoe UI", "Martian Mono"') : font);
   R.hitRects = (test, box, cell = 12, pad = 8) => {
     const out = [];
     const x0 = Math.floor(box[0]), y0 = Math.floor(box[1]), cols = Math.ceil(box[2] / cell), rows = Math.ceil(box[3] / cell);

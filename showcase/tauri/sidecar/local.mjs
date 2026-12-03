@@ -11,9 +11,9 @@ export const OLLAMA_KEY = localAuthStorageKey(OLLAMA.id);
 export const LMSTUDIO = { id: 'lmstudio', label: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', kind: 'lmstudio' };
 export const BUILT_IN = [OLLAMA, LMSTUDIO];
 export const PROVIDER_PRESETS = [
-  { id: 'commandcode', label: 'Command Code', baseUrl: 'https://api.commandcode.ai/provider/v1', defaultModels: ['deepseek/deepseek-v4-flash'], allowTextOnly: true },
-  { id: 'opencode-zen', label: 'OpenCode Zen', baseUrl: 'https://opencode.ai/zen/v1', defaultModels: ['deepseek-v4.1-flash-free'], allowTextOnly: true },
-  { id: 'opencode-go-custom', label: 'OpenCode Go', baseUrl: 'https://opencode.ai/zen/go/v1', defaultModels: [], allowTextOnly: true },
+  { id: 'commandcode', label: 'Command Code', baseUrl: 'https://api.commandcode.ai/provider/v1', defaultModels: ['deepseek/deepseek-v4.1-flash'], images: true, allowTextOnly: true },
+  { id: 'opencode-zen', label: 'OpenCode Zen', baseUrl: 'https://opencode.ai/zen/v1', defaultModels: ['deepseek-v4.1-flash-free'], images: true, allowTextOnly: true },
+  { id: 'opencode-go-custom', label: 'OpenCode Go', baseUrl: 'https://opencode.ai/zen/go/v1', defaultModels: [], images: true, allowTextOnly: true },
 ];
 export const MAX_SERVERS = 8;
 // Requests are fitted to half the window, and the system prompt and tools alone are about 12.6k tokens.

@@ -367,7 +367,7 @@ await cp('CP-10 Live mode switch, crop and mic: voiceMode flips, a look opens th
 
 // ---------- livecall.mjs ----------
 
-const callSetup = ({ makeBrain, answer = null, tools = [], holdMs } = {}) => {
+const callSetup = ({ makeBrain, answer = null, tools = [], holdMs, cutIn } = {}) => {
   const t = fakeTransport();
   const uis = [], sends = [], asks = [], switched = [], logs = [];
   const call = createLiveCall({
@@ -378,6 +378,7 @@ const callSetup = ({ makeBrain, answer = null, tools = [], holdMs } = {}) => {
     toClassic: () => switched.push('classic'),
     log: (...a) => logs.push(a),
     ...(holdMs ? { holdMs } : {}),
+    ...(cutIn !== undefined ? { cutIn } : {}),
   });
   return { t, call, uis, sends, asks, switched, logs };
 };
@@ -500,6 +501,22 @@ const callSetup = ({ makeBrain, answer = null, tools = [], holdMs } = {}) => {
   assert.equal(liveVoiceOf(config, 'Puck'), 'Puck');
   assert.equal(setLiveVoice(config, 'Charon', voices), true);
   assert.equal(liveVoiceOf(config, 'Puck'), 'Charon');
+}
+
+{ // When cutIn is null (Windows/Linux without hardware AEC), high-RMS mic frames never stop Live playback.
+  const { t, call, uis } = callSetup({ cutIn: null });
+  await call.toggle();
+  await until(() => call.open && t.calls.length === 1);
+  const s = t.calls[0];
+  s.server({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: Buffer.alloc(640).toString('base64') } }] } } });
+  const loudPcm = Buffer.alloc(3200); // 100ms at 16kHz
+  for (let i = 0; i < 1600; i++) loudPcm.writeInt16LE(10000, i * 2); // ~0.30 RMS
+  const b64 = loudPcm.toString('base64');
+  call.pcm(b64); call.pcm(b64); call.pcm(b64);
+  assert.equal(uis.some((m) => m.kind === 'speech' && m.stop), false, 'cutIn: null never stops playback locally');
+  s.server({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: Buffer.alloc(640).toString('base64') } }] } } });
+  assert.equal(uis.filter((m) => m.kind === 'speech' && m.pcm).length, 2, 'later audio chunks still play');
+  call.hangUp();
 }
 
 console.log('regress-live: ok');
