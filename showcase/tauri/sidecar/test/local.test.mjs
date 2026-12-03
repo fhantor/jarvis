@@ -1,6 +1,6 @@
 // Models served by Ollama, LM Studio and the user's own servers. Run: npm test
 import assert from 'node:assert/strict';
-import { LOCAL_API_KEY_PLACEHOLDER, getAuthStorageKeys, getModel, getModelsForProvider } from '@kenkaiiii/gg-core';
+import { LOCAL_API_KEY_PLACEHOLDER, getAuthStorageKeys, getModel, getModelsForProvider, getSupportedThinkingLevels } from '@kenkaiiii/gg-core';
 import {
   LMSTUDIO, MAX_SERVERS, MIN_CONTEXT, OLLAMA, OLLAMA_KEY, PROVIDER_PRESETS, connectLocal, contextNote, downNote, forgetLocal, localModels, newServer, noModelsNote,
   parseCustomModels, serverFor, serverList, serverUrl, syncLocal,
@@ -152,10 +152,14 @@ const ccEndpoint = serverList([ccMade.server]).at(-1);
 const ccConnected = await connectLocal(auth2, ccEndpoint, {
   save: true,
   apiKey: 'cc-key',
-  probe: async (e) => ({ endpoint: e, reachable: true, models: [model('deepseek-v4.1-flash', { endpointId: ccEndpoint.id, supportsImages: false })] }),
+  probe: async (e) => ({ endpoint: e, reachable: true, models: [model('deepseek-v4.1-flash', { endpointId: ccEndpoint.id, supportsImages: false, supportsThinking: false })] }),
 });
 assert.equal(ccConnected.ok, true);
 assert.deepEqual(ccConnected.models.map((m) => m.id), [`local/${ccEndpoint.id}/deepseek-v4.1-flash`, `local/${ccEndpoint.id}/deepseek/deepseek-v4-flash`]);
+assert.equal(ccConnected.models[0].supportsThinking, true, 'DeepSeek custom model enables thinking');
+assert.deepEqual(getSupportedThinkingLevels('local', ccConnected.models[0].id), ['low', 'medium', 'high']);
+assert.equal(ccConnected.models[1].supportsThinking, true, 'manual DeepSeek model enables thinking');
+assert.deepEqual(getSupportedThinkingLevels('local', ccConnected.models[1].id), ['low', 'medium', 'high']);
 // Manual models still connect if /models returns 404, but 401 rejected key still fails.
 const cc404 = await connectLocal(auth2, ccEndpoint, {
   apiKey: 'cc-key',

@@ -1450,6 +1450,7 @@ const liveCall = createLiveCall({
   log: logLine,
   inkStarted: (id, seg) => ink.started(id, seg),
   cutIn: MAC ? undefined : null,
+  echoGate: !MAC,
   // A hung-up call gets the memory pass a Classic conversation gets when it ends (logged as memory, why live_<how>).
   onEnd: (messages, why) => memoryPass({ id: 'live', messages }, `live_${why}`),
 });

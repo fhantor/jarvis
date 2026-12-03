@@ -367,7 +367,7 @@ await cp('CP-10 Live mode switch, crop and mic: voiceMode flips, a look opens th
 
 // ---------- livecall.mjs ----------
 
-const callSetup = ({ makeBrain, answer = null, tools = [], holdMs, cutIn } = {}) => {
+const callSetup = ({ makeBrain, answer = null, tools = [], holdMs, cutIn, echoGate, now } = {}) => {
   const t = fakeTransport();
   const uis = [], sends = [], asks = [], switched = [], logs = [];
   const call = createLiveCall({
@@ -379,6 +379,8 @@ const callSetup = ({ makeBrain, answer = null, tools = [], holdMs, cutIn } = {})
     log: (...a) => logs.push(a),
     ...(holdMs ? { holdMs } : {}),
     ...(cutIn !== undefined ? { cutIn } : {}),
+    ...(echoGate !== undefined ? { echoGate } : {}),
+    ...(now ? { now } : {}),
   });
   return { t, call, uis, sends, asks, switched, logs };
 };
@@ -516,6 +518,30 @@ const callSetup = ({ makeBrain, answer = null, tools = [], holdMs, cutIn } = {})
   assert.equal(uis.some((m) => m.kind === 'speech' && m.stop), false, 'cutIn: null never stops playback locally');
   s.server({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: Buffer.alloc(640).toString('base64') } }] } } });
   assert.equal(uis.filter((m) => m.kind === 'speech' && m.pcm).length, 2, 'later audio chunks still play');
+  call.hangUp();
+}
+
+{ // echoGate: sends zeroed silence while Jarvis is speaking (and for 450 ms after playback), then real mic audio.
+  let clk = 1000;
+  const { t, call } = callSetup({ cutIn: null, echoGate: true, now: () => clk });
+  await call.toggle();
+  await until(() => call.open && t.calls.length === 1);
+  const s = t.calls[0];
+  // 2400 bytes = 50 ms at 24 kHz s16le -> playEnd becomes 1050.
+  s.server({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: Buffer.alloc(2400).toString('base64') } }] } } });
+  const mic = Buffer.alloc(640, 0x2a).toString('base64');
+  call.pcm(mic); // speechId active -> gated to silence
+  const gated1 = s.sent.filter((m) => m.realtime?.audio).at(-1).realtime.audio.data;
+  assert.equal(Buffer.from(gated1, 'base64').every((b) => b === 0), true, 'mic is muted to silence while speechId is active');
+  s.server({ serverContent: { turnComplete: true } });
+  clk = 1300; // within 1050 + 450ms tail -> still gated
+  call.pcm(mic);
+  const gated2 = s.sent.filter((m) => m.realtime?.audio).at(-1).realtime.audio.data;
+  assert.equal(Buffer.from(gated2, 'base64').every((b) => b === 0), true, 'mic remains gated during playback tail');
+  clk = 1600; // past 1050 + 450ms -> real mic audio passes through
+  call.pcm(mic);
+  const live = s.sent.filter((m) => m.realtime?.audio).at(-1).realtime.audio.data;
+  assert.equal(live, mic, 'real mic audio resumes after playback tail');
   call.hangUp();
 }
 

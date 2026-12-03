@@ -36,15 +36,27 @@ export function parseCustomModels(input) {
   return out;
 }
 
+const THINKING_MODEL_RE = /(?:deepseek|reasoner|thinking|\br1\b|\bo1\b|\bo3\b|\bo4\b|qwq|qwen3|claude|gemini|kimi|glm|minimax)/i;
+export const supportsCustomThinking = (rawId) => THINKING_MODEL_RE.test(String(rawId ?? ''));
+
+const withCustomThinking = (info, rawId, custom) => (custom && supportsCustomThinking(rawId)
+  ? { ...info, supportsThinking: true, thinkingLevels: info.thinkingLevels ?? ['low', 'medium', 'high'], maxThinkingLevel: info.maxThinkingLevel ?? 'high' }
+  : info);
+
 /** Models Jarvis can run: tools are required; images are required unless the endpoint allows text-only models. */
 export const localModels = (probes, windows = new Map()) => probes.filter((p) => p.reachable).flatMap((p) => {
   const allowText = p.endpoint?.allowTextOnly === true;
+  const custom = p.endpoint?.custom === true;
   const fromProbe = p.models
     .filter((m) => (m.supportsImages || allowText) && m.supportsTools)
-    .map((m) => { const info = toModelInfo(m, p.endpoint); return !m.contextWindowKnown && windows.has(info.id) ? withWindow(info, windows.get(info.id)) : info; });
+    .map((m) => {
+      const base = toModelInfo(m, p.endpoint);
+      const sized = !m.contextWindowKnown && windows.has(base.id) ? withWindow(base, windows.get(base.id)) : base;
+      return withCustomThinking(sized, m.rawId, custom);
+    });
   const seen = new Set(fromProbe.map((m) => m.id));
   const manual = (Array.isArray(p.endpoint?.models) ? p.endpoint.models : [])
-    .map((rawId) => toModelInfo({
+    .map((rawId) => withCustomThinking(toModelInfo({
       rawId,
       endpointId: p.endpoint.id,
       contextWindow: 128_000,
@@ -52,7 +64,7 @@ export const localModels = (probes, windows = new Map()) => probes.filter((p) =>
       supportsTools: true,
       supportsImages: p.endpoint.supportsImages === true,
       supportsThinking: false,
-    }, p.endpoint))
+    }, p.endpoint), rawId, custom))
     .filter((info) => !seen.has(info.id) && (seen.add(info.id), true));
   return [...fromProbe, ...manual];
 });
