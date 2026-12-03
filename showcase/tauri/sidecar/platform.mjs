@@ -35,17 +35,20 @@ export const seesPointer = (platform, session) => platform !== 'linux' || sessio
  *  user binds keys to `jarvis --summon`, `--talk` and the rest in the desktop's keyboard settings. */
 export const hasHotkeys = (platform, session) => platform !== 'linux' || session === 'x11';
 
-/** The pairs offered for the talk keys (held to talk), the default first: the setup guide's lists. On a PC no Win key
- *  (letting go of it opens Start) and no Alt+Shift (it switches keyboard layout). */
+/** The pairs offered for the talk keys (held to talk), the default first. Users can also pick Off and use a custom key. */
 export const talkChords = (platform) => (platform === 'darwin'
   ? [['control', 'option'], ['option', 'command'], ['control', 'command'], ['control', 'shift'], ['option', 'shift']]
-  : [['control', 'option'], ['control', 'shift']]);
+  : [['control', 'option'], ['control', 'shift'], ['option', 'shift'], ['control', 'command'], ['option', 'command']]);
 
-/** The pairs offered for the type-to-ask shortcut (a quick tap of two modifier keys), the default first. The setup
- *  guide's rule for the talk keys: on a PC no Win key (it opens Start) and no Alt+Shift (it switches keyboard layout). */
+/** The pairs offered for the type-to-ask shortcut (a quick tap of two modifier keys), the default first. */
 export const writeChords = (platform) => (platform === 'darwin'
   ? [['option', 'command'], ['control', 'command'], ['control', 'option'], ['control', 'shift'], ['option', 'shift']]
-  : [['control', 'shift'], ['control', 'option']]);
+  : [['control', 'shift'], ['control', 'option'], ['option', 'shift'], ['control', 'command'], ['option', 'command']]);
+
+/** The pairs offered for the highlight keys (held to circle part of the screen), the default first. */
+export const highlightChords = (platform) => (platform === 'darwin'
+  ? [['control', 'command'], ['option', 'shift'], ['control', 'option'], ['option', 'command'], ['control', 'shift']]
+  : [['control', 'command'], ['option', 'shift'], ['control', 'option'], ['control', 'shift'], ['option', 'command']]);
 
 /** Two modifier pairs are the same keys, whichever order they're written in. */
 export const samePair = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === 2 && b.length === 2 && a.every((m) => b.includes(m)) && b.every((m) => a.includes(m));
@@ -59,13 +62,14 @@ export function writeChord(platform, talk, saved) {
   return offered.find((c) => samePair(c, saved) && !samePair(c, talk)) ?? offered.find((c) => !samePair(c, talk)) ?? offered[0];
 }
 
-/** The highlight keys (held to circle part of the screen, macOS only for now): the saved pair, else Control+Command,
- *  else Option+Shift, whichever is first that isn't the talk or type-to-ask pair. null: off (saved as 'off', not a
- *  Mac, or both fallbacks taken). */
+/** The highlight keys (held to circle part of the screen, macOS and Windows): the saved pair, else Control+Command,
+ *  else Option+Shift, else another offered pair, whichever is first that isn't the talk or type-to-ask pair.
+ *  null: off (saved as 'off', unsupported platform, or every pair taken). */
 export function highlightChord(platform, talk, write, saved) {
-  if (platform !== 'darwin' || saved === 'off') return null;
-  const valid = talkChords(platform).filter((c) => samePair(c, saved));
-  return [...valid, ['control', 'command'], ['option', 'shift']].find((c) => !samePair(c, talk) && !samePair(c, write)) ?? null;
+  if ((platform !== 'darwin' && platform !== 'win32') || saved === 'off') return null;
+  const offered = highlightChords(platform);
+  const valid = offered.filter((c) => samePair(c, saved));
+  return [...valid, ...offered].find((c) => !samePair(c, talk) && !samePair(c, write)) ?? null;
 }
 
 /** The voice helper's mic list ({"type":"mics"}), checked: up to 40 mics with a string id, names and ids cut short, and

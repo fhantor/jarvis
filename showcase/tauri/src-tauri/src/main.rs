@@ -1794,15 +1794,29 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                     }
                 }
             }
-            if let Some(mods) = msg.get("talk").and_then(Value::as_array) {
-                let mods: Vec<String> = mods.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+            match msg.get("talkKey").and_then(Value::as_str) {
+                Some(accel) if !accel.is_empty() => {
+                    if let Err(e) = set_hotkey(3, accel) {
+                        eprintln!("talkKey shortcut {accel}: {e}");
+                        to_sidecar(app, &json!({ "type": "keybind_error", "which": "talkKey", "accel": accel, "error": e }));
+                    }
+                }
+                _ => voice::clear_hotkey(3),
+            }
+            if let Some(talk) = msg.get("talk") {
+                let mods: Vec<String> = talk.as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                    .unwrap_or_default();
                 if mods.len() == 2 {
                     *app.state::<TalkChord>().0.lock().unwrap() = mods.clone();
                     to_voice(app, &json!({ "cmd": "chord", "mods": mods }));
+                } else if talk.is_null() || talk.as_str() == Some("off") || mods.is_empty() {
+                    app.state::<TalkChord>().0.lock().unwrap().clear();
+                    to_voice(app, &json!({ "cmd": "chord", "mods": [] }));
                 }
             }
-            // The highlight pair (macOS helper only); none means it's off, so the helper draws with no keys.
-            if cfg!(target_os = "macos") {
+            // The highlight pair (macOS and Windows); none means it's off.
+            if cfg!(any(target_os = "macos", target_os = "windows")) {
                 let mods = voice::highlight_mods(&msg);
                 *app.state::<HighlightChord>().0.lock().unwrap() = mods.clone();
                 to_voice(app, &json!({ "cmd": "highlight", "mods": mods }));

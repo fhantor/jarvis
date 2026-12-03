@@ -957,7 +957,7 @@
           link('Change', () => act('wakename'), { k: 'wakename', aria: 'Change the wake word name' })) : null))];
   }
   // The keys that work from anywhere. On Wayland no app may hold its own, so it lists the commands to bind instead.
-  const SHORTCUT_LABELS = { summon: 'Show or hide me', snap: 'Ask about an area', list: 'Your list' };
+  const SHORTCUT_LABELS = { talkKey: 'Custom talk key', summon: 'Show or hide me', snap: 'Ask about an area', list: 'Your list' };
   function shortcutsPage() {
     const b = state.bind, sc = state.shortcuts, w = state.writeKeys;
     if (b) {
@@ -968,22 +968,30 @@
     }
     if (!sc) return [group('Shortcuts', 'This computer doesn’t allow shortcuts that work from anywhere.', null)];
     return [
-      sc.talk ? group('Talk', 'Hold two keys to talk. Tap them to talk hands-free.', null,
+      sc.talk ? group('Talk', 'Hold two keys to talk. Tap them to talk hands-free (or set Off and pick a Custom talk key below).', null,
         picks('Talk keys', sc.talk.pairs, sc.talk.value, (x) => act(`talk:${x}`), 'talk',
-          Object.fromEntries(sc.talk.pairs.map(([id, keys]) => [id, `Hold ${keys} to talk. If they’re your typing keys, the two swap.`])))) : null,
-      sc.highlight ? group('Highlight', 'Hold two keys and move the cursor round something to show me.', null,
-        el('div', { className: 'setting' }, el('span', {}, sc.highlight.words ?? 'Off',
-          el('small', { className: 'wrap', textContent: sc.highlight.note })))) : null,
+          Object.fromEntries(sc.talk.pairs.map(([id, keys]) => [id, id === 'off'
+            ? 'Disable modifier-key talk so those keys stay free for other apps. Use Custom talk key below instead.'
+            : `Hold ${keys} to talk. If they’re your typing keys, the two swap.`])))) : null,
+      sc.highlight ? group('Highlight', 'Hold two keys and move the cursor round something to circle and show it to me.', null,
+        sc.highlight.pairs
+          ? picks('Highlight keys', [...sc.highlight.pairs, ['off', 'Off']], sc.highlight.value ?? 'off', (x) => act(`highlight:${x}`), 'highlight',
+            Object.fromEntries([...sc.highlight.pairs.map(([id, keys]) => [id, `Hold ${keys} and circle something on screen.`]),
+              ['off', 'Highlighting is off, so those keys stay free for other apps.']]))
+          : el('div', { className: 'setting' }, el('span', {}, sc.highlight.words ?? 'Off',
+            el('small', { className: 'wrap', textContent: sc.highlight.note })))) : null,
       w ? group('Type to me', 'Tap two keys together to open a text box by the cursor.', null,
         picks('Type-to-ask keys', [...w.pairs, ['off', 'Off']], w.value, (x) => act(`write:${x}`), 'write',
           Object.fromEntries([...w.pairs.map(([id, keys]) => [id, `Tap ${keys} together, anywhere, to type to me.`]),
             ['off', 'No tap opens the text box, so the keys stay free for other apps. The Ask button on Home still opens it.']]))) : null,
-      group('Other keys', 'Press Change, then the new keys. Esc cancels.', null,
-        sc.keys.map(({ id, words }) => {
+      group('Other keys', 'Press Change, then the new keys (F1–F12 or Ctrl/Alt/Win + key). Esc cancels.', null,
+        sc.keys.map(({ id, words, clearable }) => {
           const rec = ui.rec === id, label = SHORTCUT_LABELS[id] ?? id;
           return el('div', { className: `setting${rec ? ' recording' : ''}` },
             el('span', {}, label, el('small', { textContent: rec ? 'Press the new keys…' : words, 'aria-live': rec ? 'polite' : null })),
-            link(rec ? 'Cancel' : 'Change', () => { ui.rec = rec ? null : id; render(`rec-${id}`); }, { k: `rec-${id}`, aria: rec ? `Stop changing the keys for ${label.toLowerCase()}` : `Change the keys for ${label.toLowerCase()}` }));
+            el('span', { className: 'row-btns' },
+              clearable && !rec ? link('Clear', () => act(`shortcut:${id}:clear`), { k: `clear-${id}`, aria: `Clear ${label.toLowerCase()}` }) : null,
+              link(rec ? 'Cancel' : 'Change', () => { ui.rec = rec ? null : id; render(`rec-${id}`); }, { k: `rec-${id}`, aria: rec ? `Stop changing the keys for ${label.toLowerCase()}` : `Change the keys for ${label.toLowerCase()}` })));
         })),
     ];
   }
@@ -1308,7 +1316,8 @@
     if (e.key === 'Escape') { ui.rec = null; render(`rec-${which}`); return; }
     if (['Control', 'Alt', 'Shift', 'Meta'].includes(e.key) || !KEY_CODE.test(e.code)) return;
     const mods = [e.ctrlKey && 'Control', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Command'].filter(Boolean);
-    if (!mods.some((x) => x !== 'Shift')) { note(state.os === 'mac' ? 'Hold Control, Option or Command too.' : 'Hold Ctrl or Alt too.', true); return; }
+    const fnKey = /^F([1-9]|1[0-2])$/.test(e.code);
+    if (!fnKey && !mods.some((x) => x !== 'Shift')) { note(state.os === 'mac' ? 'Hold Control, Option or Command too (or press F1–F12).' : 'Hold Ctrl, Alt or Win too (or press F1–F12).', true); return; }
     ui.rec = null;
     act(`shortcut:${which}:${[...mods, e.code].join('+')}`);
     render(`rec-${which}`);

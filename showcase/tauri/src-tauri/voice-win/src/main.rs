@@ -278,6 +278,12 @@ struct Voice {
     live_source: Option<Source>,
     live_buf: Arc<Mutex<Vec<f32>>>,
     cloud_stt: bool,
+    highlight_chord: u8,
+    highlight_down: bool,
+    highlight_blocked: bool,
+    highlight_released_at: Option<f64>,
+    highlight_opened_live: bool,
+    prev_highlight: bool,
     tx: Sender<Ev>,
     t0: Instant,
 }
@@ -331,6 +337,12 @@ impl Voice {
             live_source: None,
             live_buf: Arc::new(Mutex::new(Vec::new())),
             cloud_stt: false,
+            highlight_chord: 0,
+            highlight_down: false,
+            highlight_blocked: false,
+            highlight_released_at: None,
+            highlight_opened_live: false,
+            prev_highlight: false,
             tx,
             t0: Instant::now(),
         }
@@ -341,22 +353,56 @@ impl Voice {
     }
 
     fn set_chord(&mut self, names: &[String]) {
-        let Some(m) = keys::mask(names) else { return log(&format!("ignored chord {names:?}")) };
         if self.phase == Phase::Wake {
             self.stop_wake();
         } else if self.phase != Phase::Idle {
             self.cancel();
         }
+        if names.is_empty() || (names.len() == 1 && names[0].eq_ignore_ascii_case("off")) {
+            self.chord = 0;
+            self.prev_chord = false;
+            self.released_at = None;
+            self.blocked = false;
+            log("talk chord: off");
+            return;
+        }
+        let Some(m) = keys::mask(names) else { return log(&format!("ignored chord {names:?}")) };
         self.chord = m;
+        self.prev_chord = false;
+        self.released_at = None;
         self.blocked = true;
         log(&format!("talk chord: {}", names.join("+")));
     }
 
+    fn set_highlight(&mut self, names: &[String]) {
+        let now = self.now();
+        self.highlight_down = false;
+        self.highlight_released_at = None;
+        self.prev_highlight = false;
+        if self.highlight_opened_live {
+            self.highlight_opened_live = false;
+            emit(json!({ "type": "live_cancel" }));
+        }
+        self.ink.clear(now);
+        if names.is_empty() || (names.len() == 1 && names[0].eq_ignore_ascii_case("off")) {
+            self.highlight_chord = 0;
+            self.highlight_blocked = false;
+            log("highlight chord: off");
+            return;
+        }
+        let Some(m) = keys::mask(names) else { return log(&format!("ignored highlight {names:?}")) };
+        self.highlight_chord = m;
+        self.highlight_blocked = true;
+        log(&format!("highlight chord: {}", names.join("+")));
+    }
+
     fn tick(&mut self) {
         let now = self.now();
-        self.tick_keys(now, keys::held());
+        let f = keys::held();
+        self.tick_keys(now, f);
+        self.tick_highlight(now, f);
         self.flush_live_pcm();
-        self.ink.set_armed(matches!(self.phase, Phase::Armed | Phase::Holding), now);
+        self.ink.set_armed(self.highlight_down, now);
         self.ink.follow(now);
         match self.phase {
             Phase::Holding | Phase::HandsFree => self.maybe_read(now),
@@ -375,10 +421,14 @@ impl Voice {
     }
 
     fn tick_keys(&mut self, now: f64, f: keys::Held) {
-        let held = f.mods & self.chord;
-        let down = held == self.chord; // once talking, a stray extra modifier doesn't count as letting go
-        let extra = f.mods & !self.chord != 0 || f.altgr;
-        let chord = down && !extra;
+        let (held, down, extra, chord) = if self.chord == 0 {
+            (0, false, false, false)
+        } else {
+            let held = f.mods & self.chord;
+            let down = held == self.chord; // once talking, a stray extra modifier doesn't count as letting go
+            let extra = f.mods & !self.chord != 0 || f.altgr;
+            (held, down, extra, down && !extra)
+        };
         let prev = self.prev_chord;
         self.prev_chord = chord;
         if held == 0 {
@@ -471,6 +521,67 @@ impl Voice {
                 }
             }
             Phase::Finishing => {}
+        }
+    }
+
+    fn tick_highlight(&mut self, now: f64, f: keys::Held) {
+        if self.highlight_chord == 0 {
+            return;
+        }
+        let held = f.mods & self.highlight_chord;
+        let down = held == self.highlight_chord;
+        let extra = f.mods & !self.highlight_chord != 0 || f.altgr;
+        let chord = down && !extra;
+        let prev = self.prev_highlight;
+        self.prev_highlight = chord;
+        if held == 0 {
+            self.highlight_blocked = false;
+        }
+        let released = if down {
+            self.highlight_released_at = None;
+            false
+        } else {
+            let at = *self.highlight_released_at.get_or_insert(now);
+            now - at >= RELEASE_DEBOUNCE
+        };
+
+        if !self.highlight_down {
+            if chord && !prev && !self.highlight_blocked && matches!(self.phase, Phase::Idle | Phase::Wake) {
+                self.highlight_down = true;
+                self.highlight_released_at = None;
+                if self.live_mode && !self.live_capture {
+                    self.highlight_opened_live = true;
+                    emit(json!({ "type": "live_open" }));
+                }
+            }
+            return;
+        }
+
+        if down && (extra || keys::other_key_down()) {
+            log("not a highlight: the chord was part of a shortcut");
+            self.highlight_down = false;
+            self.highlight_blocked = true;
+            self.ink.clear(now);
+            if self.highlight_opened_live {
+                self.highlight_opened_live = false;
+                emit(json!({ "type": "live_cancel" }));
+            }
+        } else if released {
+            self.highlight_down = false;
+            self.ink.capture(now);
+            if let Some(area) = self.ink.take() {
+                if self.live_mode {
+                    emit(json!({ "type": "live_look", "area": area }));
+                } else {
+                    emit(json!({ "type": "highlight", "area": area }));
+                }
+            } else {
+                self.ink.clear(now);
+                if self.highlight_opened_live {
+                    emit(json!({ "type": "live_cancel" }));
+                }
+            }
+            self.highlight_opened_live = false;
         }
     }
 
@@ -569,7 +680,6 @@ impl Voice {
         let shown = self.phase != Phase::Armed;
         self.report_empty = shown;
         self.phase = Phase::Finishing;
-        self.ink.capture(self.now());
         if shown {
             emit(json!({ "type": "state", "state": "processing" }));
         }
@@ -737,6 +847,11 @@ impl Voice {
             return;
         }
         self.live_mode = on;
+        let now = self.now();
+        self.highlight_down = false;
+        self.highlight_released_at = None;
+        self.highlight_opened_live = false;
+        self.ink.clear(now);
         log(&format!("live mode {}", if on { "on" } else { "off" }));
         if !on {
             self.set_live_capture(false);
@@ -802,6 +917,15 @@ impl Voice {
     fn external_cancel(&mut self) {
         if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
             self.cancel();
+        }
+        if self.highlight_down {
+            self.highlight_down = false;
+            self.highlight_blocked = true;
+            if self.highlight_opened_live {
+                self.highlight_opened_live = false;
+                emit(json!({ "type": "live_cancel" }));
+            }
+            self.ink.clear(self.now());
         }
         self.blocked = true;
     }
@@ -981,6 +1105,16 @@ impl Voice {
                     let mods: Vec<String> = msg.get("mods").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
                     self.set_chord(&mods);
                 }
+                Some("highlight") => {
+                    let mods: Vec<String> = msg.get("mods").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+                    self.set_highlight(&mods);
+                }
+                Some("clear_ink") => {
+                    let now = self.now();
+                    self.highlight_down = false;
+                    self.ink.clear(now);
+                    emit(json!({ "type": "ink", "ev": "fade", "after": 0 }));
+                }
                 Some("live_mode") => self.set_live_mode(msg.get("on").and_then(Value::as_bool) == Some(true)),
                 Some("live_capture") => self.set_live_capture(msg.get("on").and_then(Value::as_bool) == Some(true)),
                 Some("cloud_stt") => {
@@ -1070,6 +1204,9 @@ fn main() {
     }
     if let Some(c) = arg(&args, "--chord") {
         voice.set_chord(&c.split(',').map(str::to_owned).collect::<Vec<_>>());
+    }
+    if let Some(h) = arg(&args, "--highlight") {
+        voice.set_highlight(&h.split(',').map(str::to_owned).collect::<Vec<_>>());
     }
 
     let stdin_tx = tx.clone();
@@ -1381,6 +1518,55 @@ mod tests {
         v.handle(Ev::AudioFailed(MicError::new("lost", "unplugged")));
         assert_eq!(v.phase, Phase::Idle, "the take ends");
         assert!(v.source.is_none(), "the microphone is off");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn talk_chord_can_be_disabled_and_highlight_is_separate() {
+        let (mut v, _jobs, wav) = voice();
+        v.set_chord(&[]);
+        assert_eq!(v.chord, 0, "empty chord turns modifier talk off");
+        v.set_highlight(&["control".into(), "command".into()]);
+        assert_ne!(v.highlight_chord, 0);
+        // Talk chord off still ignores modifier presses for talk, while highlight arms only on highlight_chord.
+        let t0 = v.now();
+        v.tick_highlight(t0, keys::Held { mods: 0, altgr: false });
+        v.tick_keys(t0, keys::Held { mods: keys::CONTROL | keys::OPTION, altgr: false });
+        assert_eq!(v.phase, Phase::Idle);
+        v.tick_highlight(t0 + 0.01, keys::Held { mods: v.highlight_chord, altgr: false });
+        assert!(v.highlight_down, "highlight chord arms highlight separately from talk");
+        assert_eq!(v.phase, Phase::Idle, "highlight never puts Talk into Armed");
+        // Releasing highlight past debounce clears highlight_down.
+        v.tick_highlight(t0 + 0.01, keys::Held { mods: 0, altgr: false });
+        v.tick_highlight(t0 + 0.2, keys::Held { mods: 0, altgr: false });
+        assert!(!v.highlight_down);
+        v.set_highlight(&["off".into()]);
+        assert_eq!(v.highlight_chord, 0);
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn live_mode_talk_chord_never_arms_highlight_and_highlight_shortcut_cancels() {
+        let (mut v, _jobs, wav) = voice();
+        v.set_live_mode(true);
+        v.set_highlight(&["control".into(), "command".into()]);
+        let t0 = v.now();
+        v.tick_highlight(t0, keys::Held { mods: 0, altgr: false });
+        v.tick_keys(t0, keys::Held { mods: v.chord, altgr: false });
+        assert_eq!(v.phase, Phase::Armed);
+        assert!(!v.highlight_down, "holding the talk chord in live mode never arms highlight");
+        // Return to idle by releasing talk chord cleanly.
+        v.tick_keys(t0 + 0.01, keys::Held { mods: 0, altgr: false });
+        v.tick_keys(t0 + 0.2, keys::Held { mods: 0, altgr: false });
+        assert_eq!(v.phase, Phase::Idle);
+        // Holding highlight while live opens highlight_opened_live, and an extra modifier cancels it cleanly.
+        v.tick_highlight(t0 + 0.3, keys::Held { mods: v.highlight_chord, altgr: false });
+        assert!(v.highlight_down);
+        assert!(v.highlight_opened_live);
+        v.tick_highlight(t0 + 0.35, keys::Held { mods: v.highlight_chord | keys::SHIFT, altgr: false });
+        assert!(!v.highlight_down);
+        assert!(!v.highlight_opened_live);
+        assert!(v.highlight_blocked);
         let _ = std::fs::remove_file(wav);
     }
 }

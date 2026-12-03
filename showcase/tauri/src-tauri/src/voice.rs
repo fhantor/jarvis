@@ -11,12 +11,14 @@ static SUMMON_ID: AtomicU32 = AtomicU32::new(0);
 /// Id of the registered "ask about an area" hotkey.
 static SNAP_ID: AtomicU32 = AtomicU32::new(0);
 static LIST_ID: AtomicU32 = AtomicU32::new(0);
+/// Id of the registered custom talk hotkey (slot 3, optional).
+static TALK_ID: AtomicU32 = AtomicU32::new(0);
 /// Id of the Esc hotkey, held only while Jarvis is on screen (0 when it isn't).
 static ESC_ID: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
-    // The hotkey manager must live on the main thread; it also owns the current show/hide hotkey.
-    static HOTKEYS: RefCell<Option<(global_hotkey::GlobalHotKeyManager, [Option<global_hotkey::hotkey::HotKey>; 3])>> = const { RefCell::new(None) };
+    // The hotkey manager must live on the main thread; it also owns the registered global hotkeys.
+    static HOTKEYS: RefCell<Option<(global_hotkey::GlobalHotKeyManager, [Option<global_hotkey::hotkey::HotKey>; 4])>> = const { RefCell::new(None) };
     // The overlays that have Jarvis (or its card, or its ask field) on screen right now.
     static ESC_UP: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
 }
@@ -36,8 +38,8 @@ pub(crate) fn start_voice(app: &AppHandle) {
     };
     let chord = app.state::<TalkChord>().0.lock().unwrap().join(",");
     let mut cmd = Command::new(bin);
-    cmd.arg("--chord").arg(chord);
-    if cfg!(target_os = "macos") {
+    cmd.arg("--chord").arg(if chord.is_empty() { "off".to_owned() } else { chord });
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
         let highlight = app.state::<HighlightChord>().0.lock().unwrap().join(",");
         cmd.arg("--highlight").arg(if highlight.is_empty() { "off".to_owned() } else { highlight });
     }
@@ -125,7 +127,7 @@ fn cancel_voice(app: &AppHandle) {
 pub(crate) fn init_hotkeys(app: &AppHandle) {
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
     match GlobalHotKeyManager::new() {
-        Ok(m) => HOTKEYS.with(|h| *h.borrow_mut() = Some((m, [None, None, None]))),
+        Ok(m) => HOTKEYS.with(|h| *h.borrow_mut() = Some((m, [None, None, None, None]))),
         Err(e) => return eprintln!("hotkeys unavailable: {e}"),
     }
     let app = app.clone();
@@ -136,6 +138,7 @@ pub(crate) fn init_hotkeys(app: &AppHandle) {
         let summon = e.id() == SUMMON_ID.load(Ordering::Relaxed);
         let snap = e.id() == SNAP_ID.load(Ordering::Relaxed);
         let list = e.id() == LIST_ID.load(Ordering::Relaxed);
+        let talk = e.id() != 0 && e.id() == TALK_ID.load(Ordering::Relaxed);
         let esc = e.id() != 0 && e.id() == ESC_ID.load(Ordering::Relaxed);
         if esc {
             // The panel has the keyboard: Esc closes it, as it would without this hotkey.
@@ -145,9 +148,15 @@ pub(crate) fn init_hotkeys(app: &AppHandle) {
                 if panel.is_some() {
                     hide_panel(&app2, "esc");
                 } else {
+                    to_voice(&app2, &json!({ "cmd": "clear_ink" }));
                     to_overlays(&app2, &json!({ "kind": "esc" }));
                 }
             });
+            return;
+        }
+        if talk {
+            let app2 = app.clone();
+            let _ = app.run_on_main_thread(move || to_voice(&app2, &json!({ "cmd": "toggle" })));
             return;
         }
         if !summon && !snap && !list {
@@ -168,12 +177,12 @@ pub(crate) fn init_hotkeys(app: &AppHandle) {
     }));
 }
 
-/// Swaps one global shortcut (0 = show/hide, 1 = ask about an area, 2 = show the list). On failure (bad format, or
-/// another app owns it) the old one stays.
+/// Swaps one global shortcut (0 = show/hide, 1 = ask about an area, 2 = show the list, 3 = custom talk key).
+/// On failure (bad format, or another app owns it) the old one stays.
 pub(crate) fn set_hotkey(slot: usize, accel: &str) -> Result<(), String> {
     use global_hotkey::hotkey::HotKey;
     let new: HotKey = accel.parse().map_err(|e| format!("{e}"))?;
-    let id_slot = [&SUMMON_ID, &SNAP_ID, &LIST_ID][slot];
+    let id_slot = [&SUMMON_ID, &SNAP_ID, &LIST_ID, &TALK_ID][slot];
     HOTKEYS.with(|h| {
         let mut h = h.borrow_mut();
         let Some((manager, keys)) = h.as_mut() else { return Err("hotkeys unavailable".to_string()) };
@@ -182,7 +191,7 @@ pub(crate) fn set_hotkey(slot: usize, accel: &str) -> Result<(), String> {
             return Ok(());
         }
         if keys.iter().enumerate().any(|(i, k)| i != slot && k.map(|c| c.id()) == Some(new.id())) {
-            return Err("already used by the other Jarvis shortcut".to_string());
+            return Err("already used by another Jarvis shortcut".to_string());
         }
         if let Some(old) = current {
             let _ = manager.unregister(old);
@@ -201,6 +210,19 @@ pub(crate) fn set_hotkey(slot: usize, accel: &str) -> Result<(), String> {
             }
         }
     })
+}
+
+/// Unregisters an optional global shortcut slot (such as slot 3, custom talk key).
+pub(crate) fn clear_hotkey(slot: usize) {
+    let id_slot = [&SUMMON_ID, &SNAP_ID, &LIST_ID, &TALK_ID][slot];
+    HOTKEYS.with(|h| {
+        let mut h = h.borrow_mut();
+        let Some((manager, keys)) = h.as_mut() else { return };
+        if let Some(old) = keys[slot].take() {
+            let _ = manager.unregister(old);
+        }
+        id_slot.store(0, Ordering::Relaxed);
+    });
 }
 
 /// Esc stops Jarvis's answer, or sends it away when it's idle (overlay host.js decides which). Global, so it
@@ -404,5 +426,14 @@ mod tests {
     #[test]
     fn other_helper_lines_take_the_usual_path() {
         assert_eq!(live_line(&json!({ "type": "final", "text": "hi" })), None);
+    }
+
+    #[test]
+    fn global_hotkey_parses_function_keys_and_combos() {
+        use global_hotkey::hotkey::HotKey;
+        assert!("F9".parse::<HotKey>().is_ok());
+        assert!("F12".parse::<HotKey>().is_ok());
+        assert!("Alt+KeyJ".parse::<HotKey>().is_ok());
+        assert!("Control+Shift+Space".parse::<HotKey>().is_ok());
     }
 }

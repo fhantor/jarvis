@@ -1,7 +1,7 @@
 // What the model is told about each system, and which features each one gets. Run: npm test
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { canCircle, canSnap, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, highlightChord, samePair, seesPointer, writeChord, writeChords } from '../platform.mjs';
+import { canCircle, canSnap, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, highlightChord, highlightChords, samePair, seesPointer, writeChord, writeChords } from '../platform.mjs';
 
 const win = platformLine('win32', { arch: 'x64', release: '10.0.22631' });
 assert.match(win, /^Platform: Windows 11 on x64\./);
@@ -81,34 +81,38 @@ assert.deepEqual(writeChord('linux', TALK, undefined), ['control', 'shift']);
 assert.deepEqual(writeChord('darwin', TALK, ['shift', 'control']), ['control', 'shift'], 'a saved pair, in whichever order it was written');
 assert.deepEqual(writeChord('darwin', ['command', 'option'], undefined), ['control', 'command'], 'talk already has the default: the next one');
 assert.deepEqual(writeChord('darwin', TALK, ['option', 'control']), ['option', 'command'], 'saved the same as talk: never both on one pair');
-assert.deepEqual(writeChord('win32', ['control', 'shift'], ['control', 'shift']), ['control', 'option'], 'on a PC too, where there are only two');
+assert.deepEqual(writeChord('win32', ['control', 'shift'], ['control', 'shift']), ['control', 'option'], 'never the same pair as talk');
 for (const bad of ['option+command', ['option'], ['option', 'option'], ['command', 'shift'], ['control', 'hyper'], 7, null, {}]) {
   assert.deepEqual(writeChord('darwin', TALK, bad), ['option', 'command'], `a bad saved value (${JSON.stringify(bad)}) falls back to the default`);
 }
-assert.deepEqual(writeChord('win32', TALK, ['option', 'command']), ['control', 'shift'], 'a Mac pair saved on a PC (no Win key there)');
+assert.deepEqual(writeChord('win32', null, undefined), ['control', 'shift'], 'talk off: still picks the default write chord');
 for (const p of ['darwin', 'win32', 'linux']) {
   for (const c of writeChords(p)) assert.ok(c.length === 2 && new Set(c).size === 2 && c.every((m) => ['control', 'option', 'shift', 'command'].includes(m)), `${p}: ${c} is two different modifiers`);
   for (const talk of writeChords(p)) assert.ok(!samePair(writeChord(p, talk, talk), talk), `${p}: never the talk pair (${talk})`);
 }
-assert.ok(!writeChords('win32').some((c) => c.includes('command')) && !writeChords('linux').some((c) => samePair(c, ['option', 'shift'])), 'no Win key and no Alt+Shift on a PC');
 assert.ok(samePair(['a', 'b'], ['b', 'a']) && !samePair(['a', 'b'], ['a', 'c']) && !samePair(['a', 'a'], ['a', 'b']) && !samePair(null, ['a', 'b']));
 
-// The highlight keys (held to circle part of the screen): ⌃⌘ on a Mac, never the talk or type-to-ask pair. A clash
-// falls back to ⌥⇧, and when that is taken too there is no highlight. Off the Mac there is none yet.
+// The highlight keys (held to circle part of the screen): ⌃⌘ on Mac & Windows, never the talk or type-to-ask pair.
 const CC = ['control', 'command'], OS = ['option', 'shift'];
 assert.deepEqual(highlightChord('darwin', TALK, ['option', 'command'], undefined), CC, 'the Mac default: Control+Command');
 assert.deepEqual(highlightChord('darwin', TALK, ['command', 'control'], undefined), OS, 'type-to-ask is ⌃⌘: falls back to ⌥⇧');
 assert.deepEqual(highlightChord('darwin', ['command', 'control'], ['option', 'command'], undefined), OS, 'talk is ⌃⌘: falls back to ⌥⇧');
-assert.equal(highlightChord('darwin', ['option', 'shift'], ['control', 'command'], undefined), null, 'both taken: no highlight');
+assert.deepEqual(highlightChord('win32', TALK, ['control', 'shift'], undefined), CC, 'Windows default: Ctrl+Win');
+assert.deepEqual(highlightChord('win32', CC, ['control', 'shift'], undefined), OS, 'Windows falls back when Ctrl+Win is taken');
 assert.deepEqual(highlightChord('darwin', TALK, null, undefined), CC, 'type-to-ask off: still ⌃⌘');
 assert.deepEqual(highlightChord('darwin', TALK, ['option', 'command'], ['shift', 'option']), OS, 'a saved pair is kept');
+assert.deepEqual(highlightChord('win32', TALK, ['control', 'shift'], ['shift', 'option']), OS, 'Windows keeps a saved pair');
 assert.deepEqual(highlightChord('darwin', TALK, ['option', 'command'], ['option', 'control']), CC, 'saved as the talk pair: never both');
 assert.equal(highlightChord('darwin', TALK, ['option', 'command'], 'off'), null, "saved as 'off'");
+assert.equal(highlightChord('win32', TALK, ['control', 'shift'], 'off'), null, "Windows saved as 'off'");
 for (const bad of ['control+command', ['control'], ['command', 'hyper'], 7, null]) assert.deepEqual(highlightChord('darwin', TALK, ['option', 'command'], bad), CC, `bad saved value ${JSON.stringify(bad)}`);
-for (const p of ['win32', 'linux']) assert.equal(highlightChord(p, TALK, ['control', 'shift'], undefined), null, `${p}: no highlight keys yet`);
-for (const talk of writeChords('darwin')) for (const write of [...writeChords('darwin'), null]) {
-  const h = highlightChord('darwin', talk, write, undefined);
-  assert.ok(h === null || (!samePair(h, talk) && !samePair(h, write)), `never talk (${talk}) or type-to-ask (${write})`);
+assert.equal(highlightChord('linux', TALK, ['control', 'shift'], undefined), null, 'linux: no highlight keys');
+for (const p of ['darwin', 'win32']) {
+  assert.ok(highlightChords(p).length >= 5);
+  for (const talk of [...writeChords(p), null]) for (const write of [...writeChords(p), null]) {
+    const h = highlightChord(p, talk, write, undefined);
+    assert.ok(h === null || (!samePair(h, talk) && !samePair(h, write)), `${p}: never talk (${talk}) or type-to-ask (${write})`);
+  }
 }
 console.log('platform tests: passed');
 
@@ -127,10 +131,11 @@ assert.equal(writeChord('win32', TALK, 'off'), null);
   assert.deepEqual(cleanMics(null), { list: [], auto: '' });
 }
 
-// The talk pairs the panel's Shortcuts page offers: the setup guide's, the default first, never the Win key on a PC.
+// The talk pairs the panel's Shortcuts page offers: 5 pairs on every desktop platform.
 {
   const { talkChords } = await import('../platform.mjs');
   assert.deepEqual(talkChords('darwin')[0], ['control', 'option']);
   assert.equal(talkChords('darwin').length, 5);
-  for (const p of ['win32', 'linux']) assert.ok(talkChords(p).every((c) => !c.includes('command')), `${p}: no Win/Super key`);
+  assert.equal(talkChords('win32').length, 5);
+  assert.equal(talkChords('linux').length, 5);
 }

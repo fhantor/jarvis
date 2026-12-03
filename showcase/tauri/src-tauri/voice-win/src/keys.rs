@@ -21,6 +21,7 @@ pub fn mask(names: &[String]) -> Option<u8> {
     (names.len() == 2 && m.count_ones() == 2).then_some(m)
 }
 
+#[derive(Clone, Copy)]
 pub struct Held {
     pub mods: u8,
     // Right Alt is AltGr on many layouts (Windows reports it as Ctrl+Alt), used to type characters such
