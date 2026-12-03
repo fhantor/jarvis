@@ -16,7 +16,7 @@
   let state = null, tab = 'home', deferred = false;
   // What's open in the panel itself: a key field (provider id, 'fish' or 'gemini'), the row action waiting for its
   // Confirm, each long list's page (pg) and how many rows fit on one (per, measured), Memory's tab and its search.
-  const ui = { key: null, kind: {}, arm: null, add: { label: '', url: '', key: '', images: false }, addSent: null, pg: {}, per: {}, base: {}, rec: null, mtab: 'facts', tabs: {}, q: '', bindShown: new Set() };
+  const ui = { key: null, kind: {}, arm: null, add: { label: '', url: '', key: '', images: false, models: '', allowTextOnly: true }, addSent: null, customLiveModel: false, pg: {}, per: {}, base: {}, rec: null, mtab: 'facts', tabs: {}, q: '', bindShown: new Set() };
   let armTimer = 0;
   const disarm = () => { clearTimeout(armTimer); if (ui.arm) { ui.arm = null; return true; } return false; };
 
@@ -584,7 +584,7 @@
         modelOptgroups(model))) : null;
     // The accounts, then each local server (Ollama, LM Studio, the ones added) and the Add a server row.
     const servers = state.localServers ?? [];
-    if (ui.addSent != null && servers.length > ui.addSent) { ui.addSent = null; ui.add = { label: '', url: '', key: '', images: false }; if (ui.key === ADD) ui.key = null; }
+    if (ui.addSent != null && servers.length > ui.addSent) { ui.addSent = null; ui.add = { label: '', url: '', key: '', images: false, models: '', allowTextOnly: true }; if (ui.key === ADD) ui.key = null; }
     const accounts = [...state.providers.filter((p) => p.id !== 'local' && (p.on || p.method)), ...servers.map((x) => ({ ...x, server: true })), { id: ADD, add: true }];
     const { box, nav } = paged('accounts', accounts, (p) => (p.add ? addServerRow() : p.server ? serverRow(p) : el('li', { className: `acct${ui.key === p.id ? ' open' : ''}` },
       el('div', { className: 'setting' },
@@ -697,28 +697,54 @@
         el('span', { className: 'row-btns' }, x.on ? remove : x.custom ? el('span', { className: 'links' }, connect(x), remove) : connect(x))),
       x.note ? el('p', { className: 'empty note', textContent: x.note }) : null);
   }
-  // Any other OpenAI-compatible server (llama.cpp, vLLM, oMLX…): a name, its address, a key if it needs one, and
-  // whether its models can see images (most servers don't say). Saved once it answers; the sidecar says if it didn't.
+  // Any other OpenAI-compatible server (Command Code, OpenCode Zen, llama.cpp, vLLM…): a name, address, API key,
+  // optional model IDs (e.g. deepseek/deepseek-v4-flash), and whether text-only or vision models are served.
   const ADD = 'local-add';
+  const DEFAULT_PRESETS = [
+    { id: 'commandcode', label: 'Command Code', baseUrl: 'https://api.commandcode.ai/provider/v1', defaultModels: ['deepseek/deepseek-v4-flash'] },
+    { id: 'opencode-zen', label: 'OpenCode Zen', baseUrl: 'https://opencode.ai/zen/v1', defaultModels: ['deepseek-v4.1-flash-free'] },
+    { id: 'opencode-go-custom', label: 'OpenCode Go', baseUrl: 'https://opencode.ai/zen/go/v1', defaultModels: [] },
+  ];
   function addServerRow() {
     const a = ui.add, open = ui.key === ADD;
+    const presets = state.providerPresets ?? DEFAULT_PRESETS;
     const field = (id, prop, label, o = {}) => el('span', { className: 'px field' }, el('input', {
-      id, value: a[prop], 'aria-label': label, placeholder: o.placeholder ?? label, type: o.type ?? 'text', autocomplete: 'off', spellcheck: false, maxLength: o.max ?? 200,
+      id, value: a[prop] ?? '', 'aria-label': label, placeholder: o.placeholder ?? label, type: o.type ?? 'text', autocomplete: 'off', spellcheck: false, maxLength: o.max ?? 200,
       on: { input: (e) => { a[prop] = e.target.value; }, keydown: (e) => { if (e.key === 'Enter') save(); else if (e.key === 'Escape') { e.stopPropagation(); closeKey(); } } } }));
+    const applyPreset = (p) => {
+      a.label = p.label;
+      a.url = p.baseUrl;
+      a.models = (p.defaultModels ?? []).join(', ');
+      a.allowTextOnly = true;
+      render(`${ADD}-key`);
+    };
     const save = () => {
       const label = a.label.trim(), url = a.url.trim();
       if (!label) return $(`${ADD}-name`)?.focus() ?? $(`key-${ADD}`)?.focus();
       if (!url) return $(`${ADD}-url`)?.focus();
       ui.addSent = (state.localServers ?? []).length;
-      send({ type: 'panel_local_add', label, baseUrl: url, key: a.key.trim(), images: a.images });
+      send({
+        type: 'panel_local_add',
+        label,
+        baseUrl: url,
+        key: a.key.trim(),
+        images: !!a.images,
+        models: (a.models ?? '').trim(),
+        allowTextOnly: a.allowTextOnly !== false,
+      });
     };
     return el('li', { className: `acct${open ? ' open' : ''}` },
       el('div', { className: 'setting' },
-        el('span', { className: 'acct-label', 'data-tip': 'llama.cpp, vLLM, oMLX or any OpenAI-compatible server.' }, 'Another server'),
+        el('span', { className: 'acct-label', 'data-tip': 'Command Code, OpenCode Zen, llama.cpp, vLLM or any OpenAI-compatible API.' }, 'Another server / provider'),
         el('span', { className: 'row-btns' }, link(open ? 'Cancel' : 'Add server', () => toggleKey(ADD), { k: `addkey:${ADD}`, aria: open ? 'Cancel adding a server' : 'Add a server' }))),
       open ? el('div', { className: 'addserver', 'data-anim': `key-${ADD}` },
-        el('div', { className: 'keyform' }, field(`key-${ADD}`, 'label', 'Server name', { placeholder: 'Name', max: 40 }), field(`${ADD}-url`, 'url', 'Server address', { placeholder: 'http://127.0.0.1:8080', max: 500 })),
+        el('div', { className: 'links' },
+          el('span', { className: 'why', textContent: 'Presets: ' }),
+          presets.map((p) => link(p.label, () => applyPreset(p), { k: `preset:${p.id}`, aria: `Use ${p.label} preset` }))),
+        el('div', { className: 'keyform' }, field(`key-${ADD}`, 'label', 'Server name', { placeholder: 'Name', max: 40 }), field(`${ADD}-url`, 'url', 'Server address', { placeholder: 'https://api.commandcode.ai/provider/v1', max: 500 })),
+        el('div', { className: 'keyform' }, field(`${ADD}-models`, 'models', 'Model IDs (optional)', { placeholder: 'Model IDs (comma-separated, e.g. deepseek/deepseek-v4-flash)', max: 500 })),
         el('div', { className: 'keyform' }, field(`${ADD}-key`, 'key', 'API key (optional)', { type: 'password', max: 1000 }), btn('Save', save, { k: `save:${ADD}` })),
+        toggle('Allow text-only models (e.g. DeepSeek V4.1 Flash)', 'Screenshots are omitted automatically if the model has no vision.', a.allowTextOnly !== false, () => { a.allowTextOnly = a.allowTextOnly === false; render(`textonly:${ADD}`); }, `textonly:${ADD}`),
         toggle('Its models can see images', 'Most servers don\'t say, so tell me.', a.images, () => { a.images = !a.images; render(`img:${ADD}`); }, `img:${ADD}`)) : null);
   }
   function appearancePage() {
@@ -782,10 +808,42 @@
     const tts = TTS_NAMES[state.tts] ? state.tts : 'fish', T = TTS_NAMES[tts], local = tts === 'voicestudio', hasKey = local || !!state[`${tts}Key`];
     // Gemini can speak with the key the AI already has (the Model page), until the voice gets one of its own.
     const shared = tts === 'gemini' && hasKey && !!state.geminiShared;
+    const liveModels = state.liveModels ?? [{ id: 'gemini-4-live', name: 'Gemini 4 Live' }, { id: 'gemini-3.8-live', name: 'Gemini 3.8 Live' }];
+    const liveModel = state.liveModel ?? 'gemini-3.8-live';
+    const isPresetLive = liveModels.some((m) => m.id === liveModel);
+    const showCustomLive = ui.customLiveModel || !isPresetLive;
+    const customLiveRow = () => {
+      const input = el('input', {
+        type: 'text', id: 'live-model-custom', value: liveModel, autocomplete: 'off', spellcheck: false,
+        placeholder: 'gemini-4-live', 'aria-label': 'Custom Live model ID', maxLength: 120,
+        on: { keydown: (e) => { if (e.key === 'Enter') saveCustomLive(); } },
+      });
+      const saveCustomLive = () => {
+        const v = input.value.trim();
+        if (!v) return input.focus();
+        ui.customLiveModel = false;
+        act(`livemodel:${v}`);
+      };
+      return el('div', { className: 'keyform' }, el('span', { className: 'px field' }, input), btn('Save', saveCustomLive, { k: 'save:livemodel' }));
+    };
     return [
       group('Voice mode', 'How I talk with you.', null,
         picks('Voice mode', [['classic', 'Classic'], ['live', 'Live']], state.voiceMode ?? 'classic', (x) => act(`voicemode_${x}`), 'voicemode',
-          { classic: 'I listen, think, then speak, one sentence at a time.', live: 'A hands-free Gemini Live call: talk over me any time.' })),
+          { classic: 'I listen, think, then speak, one sentence at a time.', live: 'A hands-free Gemini Live call: talk over me any time.' }),
+        (state.voiceMode ?? 'classic') === 'live' ? el('div', { className: 'reveal', 'data-anim': 'live-model' },
+          el('p', { className: 'sub', textContent: 'Live model' }),
+          el('span', { className: 'px field select' },
+            el('select', {
+              'aria-label': 'Live model', 'data-k': 'livemodel',
+              on: { change: (e) => {
+                if (e.target.value === '__custom__') { ui.customLiveModel = true; render('live-model-custom'); }
+                else { ui.customLiveModel = false; act(`livemodel:${e.target.value}`); }
+              } },
+            },
+              liveModels.map((m) => el('option', { value: m.id, textContent: `${m.name} (${m.id})`, selected: !ui.customLiveModel && m.id === liveModel })),
+              el('option', { value: '__custom__', textContent: isPresetLive ? 'Custom…' : `Custom (${liveModel})`, selected: showCustomLive }))),
+          showCustomLive ? customLiveRow() : null,
+        ) : null),
       group('Spoken replies', 'Hear me as well as read me.', null,
         picks('Replies', [['text', 'Text only'], ['voice', 'Voice and text']], state.replies, (x) => {
           if (x === 'voice' && !hasKey) { ui.key = tts; render(`key-${tts}`); note(`Add a ${T} key to hear me talk.`); return; }
@@ -840,23 +898,32 @@
           v.mics.map((m) => el('option', { value: m.id, textContent: m.name, selected: m.id === v.mic })),
           gone ? el('option', { value: v.mic, textContent: 'Picked mic (unplugged, using automatic)', selected: true }) : null)));
   }
-  // The language I listen for (macOS). 'auto' follows the Mac's own languages; a locale id names one. langOnline: true when
-  // Apple's servers recognise it (the audio leaves this Mac); null when unknown, which is what Arabic and Hebrew do today.
-  const SPEAK_LANGS = [['auto', 'Automatic (my Mac\'s languages)'], ['en-US', 'English'], ['ar-SA', 'العربية · Arabic'], ['he-IL', 'עברית · Hebrew'],
+  // The language I listen for. 'auto' follows the system/Parakeet defaults; a locale id names one.
+  const SPEAK_LANGS = [['auto', 'Automatic'], ['en-US', 'English'], ['bn-BD', 'বাংলা · Bengali (Bangladesh)'], ['bn-IN', 'বাংলা · Bengali (India)'],
+    ['ar-SA', 'العربية · Arabic'], ['he-IL', 'עברית · Hebrew'],
     ['es-ES', 'Español · Spanish'], ['fr-FR', 'Français · French'], ['de-DE', 'Deutsch · German'], ['it-IT', 'Italiano · Italian'],
     ['pt-BR', 'Português · Portuguese'], ['ja-JP', '日本語 · Japanese'], ['ko-KR', '한국어 · Korean'], ['zh-CN', '中文 · Chinese'], ['hi-IN', 'हिन्दी · Hindi']];
   const SPEAK_ONLINE = 'This language goes to Apple\'s servers. Add it under Dictation in System Settings to keep it on this Mac.';
-  // The Speak in select, shown on a Mac while voice control is on, with the online hint under it when it applies.
+  const CLOUD_STT_LANGS = new Set(['bn-BD', 'bn-IN', 'hi-IN', 'ar-SA', 'he-IL', 'ja-JP', 'ko-KR', 'zh-CN']);
+  const SPEAK_CLOUD_WIN = 'Uses Gemini Audio for voice recognition in Classic mode (and native audio in Live mode).';
+  // The Speak in select, shown while voice control is on (or in Live mode), with the online/cloud hint under it when it applies.
   function speakPicker(v) {
     const lang = v.lang ?? 'auto';
-    const online = v.langOnline === true || (['ar-SA', 'he-IL'].includes(lang) && v.langOnline == null);
+    const online = v.mac && (v.langOnline === true || (['ar-SA', 'he-IL'].includes(lang) && v.langOnline == null));
+    const cloudWin = !v.mac && CLOUD_STT_LANGS.has(lang);
     return el('div', { className: 'reveal', 'data-anim': 'speakin' },
       el('p', { className: 'sub', textContent: 'Speak in' }),
       el('p', { className: 'why wrap', textContent: 'The language you talk to me in.' }),
       el('span', { className: 'px field select' },
         el('select', { 'aria-label': 'Language I speak', 'data-k': 'speechlang', on: { change: (e) => act(`speechlang:${e.target.value}`) } },
-          SPEAK_LANGS.map(([code, label]) => el('option', { value: code, textContent: label, dir: 'auto', selected: code === lang })))),
-      online ? el('p', { className: 'why wrap', role: 'status', textContent: SPEAK_ONLINE }) : null);
+          SPEAK_LANGS.map(([code, label]) => el('option', {
+            value: code,
+            textContent: code === 'auto' && v.mac ? "Automatic (my Mac's languages)" : label,
+            dir: 'auto',
+            selected: code === lang,
+          })))),
+      online ? el('p', { className: 'why wrap', role: 'status', textContent: SPEAK_ONLINE }) : null,
+      cloudWin ? el('p', { className: 'why wrap', role: 'status', textContent: SPEAK_CLOUD_WIN }) : null);
   }
   // Wayland: the commands to bind to keys in the desktop's settings (no app may hold its own shortcuts there).
   // A command shows only after copying it failed, so it can be copied by hand.
@@ -876,7 +943,7 @@
         v.download && v.download.status !== 'downloading' ? el('div', { className: 'links' }, link(v.download.status === 'error' ? 'Retry the download' : `Download (${v.download.size})`, () => act('voicedl'), { k: 'voicedl' })) : null,
         micPicker(v),
         v.mac ? toggle('Mute Mac while talking', 'Other sounds go quiet while you talk', v.mute, () => act('mutetalk'), 'mutetalk') : null,
-        v.mac && v.on ? speakPicker(v) : null)
+        (v.on || state.voiceMode === 'live') ? speakPicker(v) : null)
       : group(null, 'When the mic opens without a key.', null,
         toggle('Auto-listen', needs(v.listenEvery ? 'Mic opens after every spoken reply.' : 'Mic opens when I ask you something.'), v.autoListen, () => act('autolisten'), 'autolisten'),
         v.autoListen && v.listenChoices ? el('div', { className: 'reveal', 'data-anim': 'listen-more' },

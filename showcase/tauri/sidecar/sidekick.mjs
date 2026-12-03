@@ -34,7 +34,7 @@ import { briefNote } from './brief.mjs';
 import { CHECK_MS, DEFAULT_DISTRACTIONS, check as focusCheck, parseDistractions, startBlock } from './focus.mjs';
 import { saveCardImage } from './cardimage.mjs';
 import { cleanWakeName, wakeName } from './wakename.mjs';
-import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, liveVoiceOf, setLiveVoice, setVoiceMode, voiceModeOf } from './voicemode.mjs';
+import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, LIVE_MODELS, liveModelOf, liveVoiceOf, setLiveModel, setLiveVoice, setVoiceMode, voiceModeOf } from './voicemode.mjs';
 import { cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
@@ -60,13 +60,14 @@ import { showTrayIcon } from './wintray.mjs';
 import { createActivity } from './activity.mjs';
 import { canCircle, canSnap, cleanMics, highlightChord, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
 import { openAuth, accountKeys, fallbackModel, keyCards, keyKinds, seesImages, signInCards } from './providers.mjs';
-import { OLLAMA, connectLocal, contextNote, downNote, forgetLocal, isSmallModel, newServer, noModelsNote, serverFor, serverList, syncLocal as syncServers, withWindow } from './local.mjs';
+import { OLLAMA, PROVIDER_PRESETS, connectLocal, contextNote, downNote, forgetLocal, isSmallModel, newServer, noModelsNote, serverFor, serverList, syncLocal as syncServers, withWindow } from './local.mjs';
 import { activityLogs, buildReport, redact, reportDir, reportName, reveal, run, scrubConfig, tail } from './diagnostics.mjs';
 import { detailsText, explain } from './errors.mjs';
 import { aboutJarvis } from './about.mjs';
 import { whatsNewOnStart } from './whatsnew.mjs';
 import { createMcp, createMcpTools } from './mcp.mjs';
-import { createLiveBrain } from './livebrain.mjs';
+import { createLiveBrain, langLine } from './livebrain.mjs';
+import { transcribeWithGemini } from './cloudstt.mjs';
 import { guardTools } from './loopguard.mjs';
 import { deleteSkill, listSkills, readSkill, saveSkill, setExtraSkillsDir, skillIndex } from './skills.mjs';
 import { accountNames, brainLayout, brainName, checkForm, checkSecondBrain, createBrain, desktopBrainDir, KEYS as BRAIN_KEYS, layoutFound, makeDesktopBrain, migrateBrain, resolveBrain, secondBrainBlock } from './secondbrain.mjs';
@@ -139,7 +140,7 @@ const DEFAULTS = {
   fallbacks: ['', ''], // backup models, in order, for when the default hits its usage limit (limits.mjs)
   efforts: {}, // how hard each model slot thinks: default, each heavy job, backup1, backup2 ('' = automatic, 'off', or a level)
   notch: 'off', // where I appear: 'off' (beside the cursor, default), 'drop' (the capsule) or 'spread' (a Mac's notch; see notchMode)
-  onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, autoListen: false, listenEvery: false, listenSecs: 8, lite: false, wakeWord: false, setupVersion: 0, size: 'default', look: DEFAULT_LOOK, introDone: false,
+  onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, autoListen: false, listenEvery: false, listenSecs: 8, lite: false, allowTextOnly: true, wakeWord: false, setupVersion: 0, size: 'default', look: DEFAULT_LOOK, introDone: false,
   voiceMode: DEFAULT_VOICE_MODE, // how I talk: 'classic' (speech to text, the brain, text to speech) or 'live' (a Gemini Live call)
   liveVoice: null, // the Gemini Live voice (a prebuilt one); null follows the look's Gemini voice
   liveModel: DEFAULT_LIVE_MODEL, // the Gemini Live model
@@ -496,7 +497,7 @@ async function measureLocal(id) {
   if (note) { say(note, 'concerned'); panelNote(note, true); }
 }
 const HOW_TO_GET = { ollama: ' Open it (get it at ollama.com), then try again.', lmstudio: ' Open it (get it at lmstudio.ai), turn on its server (Developer → Start Server), then try again.' };
-const connectedNote = (s, r) => (r.models.length ? `${s.label} is connected: ${r.models.length} model${r.models.length === 1 ? '' : 's'} that can see your screen.`
+const connectedNote = (s, r) => (r.models.length ? `${s.label} is connected: ${r.models.length} model${r.models.length === 1 ? '' : 's'} ready.`
   : `${s.label} is connected, but I can't use any of its models yet. ${noModelsNote(s, r.all)}`);
 async function connectServer(id) {
   const s = servers().find((x) => x.id === id);
@@ -507,9 +508,9 @@ async function connectServer(id) {
   await refreshAuth(); ensureModel(); menu();
   panelNote(connectedNote(s, r), !r.models.length);
 }
-// The Add a server form: saved only once the server answers, with its key (if any) in auth.json.
-async function addServer({ label, baseUrl, key, images }) {
-  const made = newServer(config.localServers, { label, baseUrl, images });
+// The Add a server form: saved only once the server answers (or has manual models), with its key (if any) in auth.json.
+async function addServer({ label, baseUrl, key, images, models, allowTextOnly = true }) {
+  const made = newServer(config.localServers, { label, baseUrl, images, models, allowTextOnly: allowTextOnly !== false });
   if (made.error) return panelNote(made.error, true);
   const s = serverList([made.server]).at(-1);
   const r = await connectLocal(auth, s, { save: true, apiKey: key || undefined, windows: local.windows }).catch(() => ({ ok: false, models: [], all: 0 }));
@@ -535,7 +536,7 @@ async function removeServer(id) {
   panelNote(`${s.label} is ${s.custom ? 'removed' : 'disconnected'}.`);
 }
 // Some models run on only one kind of key (Kimi K2.8 Preview on a Kimi Code plan key, MiMo UltraSpeed on API Credits).
-const canRun = (p, id) => !!signedIn.get(p) && seesImages(p, id) && getAuthStorageKeys(p, id).some((k) => k === p || storedKeys.has(k));
+const canRun = (p, id) => !!signedIn.get(p) && (config.allowTextOnly !== false || seesImages(p, id)) && getAuthStorageKeys(p, id).some((k) => k === p || storedKeys.has(k));
 const runnable = (p) => getModelsForProvider(p).filter((m) => canRun(p, m.id));
 function ensureModel() {
   if (config.provider && getModel(config.model) && canRun(config.provider, config.model)) return true;
@@ -1024,16 +1025,22 @@ function makeAgent(cc) {
   agentRoute = cc ? 'claude-code' : 'api';
   const common = {
     model: config.model,
-    system: system(),
+    system: system() + langLine(speechLangId()),
     priorMessages: prior,
     tools: config.lite ? tools.filter((t) => LITE_TOOLS.has(t.name)) : tools,
     maxTurns: config.lite ? LITE_TURNS : 24,
     transformContext: (msgs, o) => {
       const fitted = fitContext(msgs, { budgetTokens: requestBudget(), force: o?.force });
       // Fresh live block every call, on the newest user message; older copies are dropped.
-      const out = withLive(fitted);
+      const withBlock = withLive(fitted);
       touchFacts(lastFactIds);
-      return out;
+      if (seesImages(config.provider, config.model)) return withBlock;
+      const stripParts = (c) => (Array.isArray(c) ? c.map((p) => {
+        if (p?.type === 'image') return { type: 'text', text: '[image omitted: selected model is text-only]' };
+        if (p && Array.isArray(p.content)) return { ...p, content: stripParts(p.content) };
+        return p;
+      }) : c);
+      return withBlock.map((m) => (Array.isArray(m.content) ? { ...m, content: stripParts(m.content) } : m));
     },
     thinking: thinkingFor(routed?.slot ?? 'default', config.provider, config.model),
     signal: controller.signal,
@@ -1416,7 +1423,7 @@ function holdWake(on) {
   if (WAKE_OK) send({ type: 'wake_hold', on });
 }
 const listenSecs = () => listenWait(config.listenSecs);
-const autoListenOn = () => VOICE_OK && !!config.voice && !!config.autoListen && voiceReady() && !intro;
+const autoListenOn = () => VOICE_OK && !!config.voice && !!config.autoListen && (voiceReady() || needsCloudStt()) && !intro;
 // The agents' news waits for a quiet moment (desk.tick): nothing running or queued, not listening, the last reply
 // typed out and said (reply_said, or 90 s), no field open, and none of that changing for 1.5 s.
 let voiceBusy = false, saidPending = false, saidCap = null;
@@ -1434,7 +1441,7 @@ const liveSystem = () => { const l = livePrompt('', { live: true }); return `${s
 const liveCall = createLiveCall({
   makeBrain: async (emit) => {
     const [key] = await voiceKey('gemini').catch(() => [null]);
-    return createLiveBrain({ emit, key, model: config.liveModel || DEFAULT_LIVE_MODEL, voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId });
+    return createLiveBrain({ emit, key, model: liveModelOf(config), voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId });
   },
   ui, send, ask, anim: (name) => anim(name),
   toClassic: () => switchVoiceMode('classic'),
@@ -1446,7 +1453,7 @@ const liveCall = createLiveCall({
   onEnd: (messages, why) => memoryPass({ id: 'live', messages }, `live_${why}`),
 });
 // news: the agent ids this system turn passes on.
-const snoozeListenOn = () => VOICE_OK && !!config.voice && !!config.snoozeListen && voiceReady() && !intro;
+const snoozeListenOn = () => VOICE_OK && !!config.voice && !!config.snoozeListen && (voiceReady() || needsCloudStt()) && !intro;
 async function prompt(text, image = null, note = '', byVoice = false, news = null, listenAfter = false) {
   // What they said, word for word, for the handoffs below (a heavy model, a background agent). System lines aren't theirs.
   turnWords = news || intro || String(text).startsWith('(') ? '' : String(text);
@@ -1524,8 +1531,13 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     const toAgent = agentish ? `${stamped}\n(They asked for an agent: call send_agent.)` : nudge ? `${stamped}\n${nudge}` : stamped;
     const asked = handoff ? `${toAgent}\n${handoffNote({ userName, assistant: lookName(), reason: handoff.reason, from: handoff.from, kind: handoff.kind, words: turnWords, untilText: handoff.untilText, because: handoff.because })}` : toAgent;
     const sent = brief ? `${asked}\n(${brief.note})` : asked;
-    // An area snap rides along as an image in the same message.
-    const content = image ? [{ type: 'text', text: `${sent}\n(Attached: the area of the screen I ${note ? 'marked' : 'selected'}.${note ? ` ${note}` : ''})` }, image] : sent;
+    // An area snap rides along as an image in the same message (omitted for text-only models).
+    const canSee = seesImages(config.provider, config.model);
+    const content = image
+      ? (canSee
+        ? [{ type: 'text', text: `${sent}\n(Attached: the area of the screen I ${note ? 'marked' : 'selected'}.${note ? ` ${note}` : ''})` }, image]
+        : `${sent}\n(Note: a screen image was attached, but ${modelName(config.model)} is text-only so the image was omitted.)`)
+      : sent;
     lastReply = ''; lastFailed = false; lastInput = null;
     let fresh = false; // the reply that matters is the last turn's text (after any tool calls)
     let writing = null; // the beat timer while a tool call is being written
@@ -2325,6 +2337,8 @@ function panelState() {
       return { id: x.id, label: x.label, custom: !!x.custom, baseUrl: x.custom ? x.baseUrl : null, images: !!x.supportsImages, on,
         note: !on || !r ? '' : !r.ok ? downNote(x, r.reason) : r.models.length ? '' : noModelsNote(x, r.all, true) };
     }),
+    providerPresets: PROVIDER_PRESETS,
+    allowTextOnly: config.allowTextOnly !== false,
     loggingIn,
     recent: activity.recent,
     usage: usageToday.requests ? { requests: usageToday.requests, tokens: usageToday.tokens } : null,
@@ -2335,7 +2349,7 @@ function panelState() {
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
-    voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
+    voiceMode: voiceModeOf(config), liveModel: liveModelOf(config), liveModels: LIVE_MODELS, replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
     geminiModel: config.geminiModel, geminiModels: GEMINI_CHOICES,
@@ -2344,7 +2358,7 @@ function panelState() {
       on: !!config.voice, lang: speechLangId(), langOnline: langInfo && langInfo.id === speechLangId() ? langInfo.online : null, studioSpeak: config.studioSpeak === 'full' || config.studioSpeak === 'medium' ? config.studioSpeak : 'short', keys: HOTKEYS_OK ? talkSymbols() : null, ready: voiceReady(), mac: MAC, mute: config.muteWhileTalking !== false, autoListen: !!config.autoListen, listenEvery: !!config.listenEvery, listenSecs: listenSecs(), listenChoices: LISTEN_SECS, snoozeListen: !!config.snoozeListen, wake: WAKE_OK, wakeWord: !!config.wakeWord, wakeName: wakeName(config),
       // The mic picker: what the voice helper lists, the pick ('' is automatic) and the mic automatic uses now.
       mics: mics.list, mic: config.mic ?? '', micAuto: mics.list.find((x) => x.id === mics.auto)?.name ?? '',
-      download: NEEDS_MODEL && config.voice && !voiceReady() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
+      download: NEEDS_MODEL && config.voice && !voiceReady() && !needsCloudStt() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
     } : null,
     sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
     login: login.supported ? { on: login.on } : null,
@@ -2356,15 +2370,18 @@ function panelState() {
 }
 
 
-// The languages talking can be recognised in (macOS). 'auto' follows the Mac's own language list.
-const SPEECH_LANGS = ['auto', 'en-US', 'ar-SA', 'he-IL', 'es-ES', 'fr-FR', 'de-DE', 'it-IT', 'pt-BR', 'ja-JP', 'ko-KR', 'zh-CN', 'hi-IN'];
+// The languages talking can be recognised in. 'auto' follows the system/Parakeet defaults.
+const SPEECH_LANGS = ['auto', 'en-US', 'bn-BD', 'bn-IN', 'ar-SA', 'he-IL', 'es-ES', 'fr-FR', 'de-DE', 'it-IT', 'pt-BR', 'ja-JP', 'ko-KR', 'zh-CN', 'hi-IN'];
+const CLOUD_STT_LANGS = new Set(['bn-BD', 'bn-IN', 'hi-IN', 'ar-SA', 'he-IL', 'ja-JP', 'ko-KR', 'zh-CN']);
 const speechLangId = () => (SPEECH_LANGS.includes(config.speechLang) ? config.speechLang : 'auto');
+const needsCloudStt = (lang = speechLangId()) => !MAC && CLOUD_STT_LANGS.has(lang);
 let langInfo = null; // what the voice helper settled on for it: { id, engine, online }
-// Live mode on the Mac runs the helper even with Classic talking off: a call needs its chord and its mic, not the
+// Live mode runs the voice helper even with Classic talking off: a call needs its chord and its mic, not the
 // speech model (in Live the helper has no takes; its wake word opens a call, live_wake).
-const liveTalk = () => MAC && voiceModeOf(config) === 'live';
+const liveTalk = () => VOICE_OK && voiceModeOf(config) === 'live';
 const voiceConfig = () => {
-  send({ type: 'voice_config', enabled: VOICE_OK && (liveTalk() || (config.voice && voiceReady())), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: MAC ? speechLangId() : 'auto', live: voiceModeOf(config) === 'live', ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
+  const cloudStt = needsCloudStt();
+  send({ type: 'voice_config', enabled: VOICE_OK && (liveTalk() || (config.voice && (voiceReady() || cloudStt))), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: speechLangId(), cloudStt, live: voiceModeOf(config) === 'live', ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
   // The native listening pill beside the cursor stays hidden while the notch capsule is where I appear.
   send({ type: 'pill', on: notchMode() === 'off' });
 };
@@ -2417,6 +2434,18 @@ function onVoice(m) {
     if (typeof m.ms === 'number') logLine('voice_final', { ms: m.ms, via: String(m.via ?? ''), chars: m.text.trim().length });
     onSpoken(m.text.trim(), m.area);
   }
+  else if (m.type === 'voice_audio_take' && typeof m.pcm === 'string') {
+    (async () => {
+      const [key] = await voiceKey('gemini').catch(() => [null]);
+      if (!key) return say('Bengali voice recognition in Classic mode needs a Gemini API key. Add one on the Model or Speaking page.', 'concerned');
+      const text = await transcribeWithGemini({ pcmBase64: m.pcm, rate: m.rate || 16_000, key, lang: speechLangId() });
+      if (text) onSpoken(text, m.area);
+      else say("I heard you but couldn't make out the words. Try again a little closer to the mic?", 'concerned');
+    })().catch((e) => {
+      const p = problem('hearing', e);
+      say(p.text, 'concerned');
+    });
+  }
   else if (m.type === 'voice_state' && m.state === 'idle' && snap?.waitingVoice) snap.waitingVoice = false;
   else if (m.type === 'voice_ready') { micPick(); liveCall.hangUp('helper'); voiceConfig(); } // a restarted helper has no call mic and none of the settings (the live mode among them)
   else if (m.type === 'voice_mics') { mics = cleanMics(m); panel(); }
@@ -2459,7 +2488,7 @@ async function onCli(action) {
   if (action === 'ask') return onMenu('ask');
   if (action !== 'talk' || !VOICE_OK) return;
   if (!config.voice) return say(`Voice is off. Switch it on on the Listening page in ${PANEL}.`, 'happy');
-  if (!voiceReady()) return startVoiceDownload();
+  if (!voiceReady() && !needsCloudStt()) return startVoiceDownload();
   send({ type: 'talk_toggle' });
 }
 
@@ -2531,11 +2560,11 @@ async function onMenu(id, via) {
       scheduleReminders();
     });
   }
-  // The language talking is recognised in (macOS): the helper switches engine when Apple's newer one lacks the language.
-  else if (id.startsWith('speechlang:') && MAC) {
+  // The language talking is recognised in (all platforms: macOS uses Apple Speech; Windows/Linux use Gemini Audio for non-Parakeet languages like Bengali).
+  else if (id.startsWith('speechlang:')) {
     const lang = id.slice(11);
     if (!SPEECH_LANGS.includes(lang)) return;
-    config.speechLang = lang; langInfo = null; saveConfig(); voiceConfig(); menu();
+    config.speechLang = lang; langInfo = null; agentStale = true; saveConfig(); voiceConfig(); menu();
   }
   else if (/^studiospeak_(short|medium|full)$/.test(id)) { config.studioSpeak = id.slice(12); speech.setStudioSpeak?.(config.studioSpeak); saveConfig(); menu(); }
   // The two master switches.
@@ -2596,6 +2625,9 @@ async function onMenu(id, via) {
   else if (id.startsWith('size:') && SIZES.some(([s]) => s === id.slice(5))) { config.size = id.slice(5); saveConfig(); ui({ kind: 'size', size: config.size }); menu(); }
   else if (id.startsWith('look:')) setLook(id.slice(5));
   else if (/^voicemode_(classic|live)$/.test(id)) switchVoiceMode(id.slice(10));
+  else if (id.startsWith('livemodel:')) {
+    if (setLiveModel(config, id.slice(10))) { liveCall.hangUp('switch'); saveConfig(); menu(); }
+  }
   else if (id === 'replies:text') setReplies('text');
   else if (id === 'replies:voice') setReplies('voice');
   else if (id.startsWith('fishmodel:') && FISH_CHOICES.some((c) => c.id === id.slice(10))) {
@@ -2718,7 +2750,7 @@ async function onMenu(id, via) {
   else if (id === 'voicedl') startVoiceDownload();
   else if (id === 'voice') {
     config.voice = !config.voice; saveConfig(); voiceConfig(); menu();
-    if (config.voice && !voiceReady()) return startVoiceDownload();
+    if (config.voice && !voiceReady() && !needsCloudStt()) return startVoiceDownload();
     say(config.voice ? `Voice is on. ${talkHow()} to talk to me.` : `Voice is off. You can still ask me from my ${TRAY} icon.`, 'happy');
   }
 }
@@ -2985,7 +3017,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     apiKeyLogin(id, m.key.slice(0, 1000)).then(() => panelNote(signedIn.get(m.provider) ? `${label} is connected.` : `That ${label} key didn't work.`, !signedIn.get(m.provider)))
       .catch((e) => { const p = problem('key', e, { store: KEY_STORE }); panelNote(p.text, true, p); });
   } else if (m.type === 'panel_local_add' && typeof m.label === 'string' && typeof m.baseUrl === 'string') {
-    addServer({ label: m.label.slice(0, 200), baseUrl: m.baseUrl.slice(0, 500), key: typeof m.key === 'string' ? m.key.trim().slice(0, 1000) : '', images: m.images === true }).catch((e) => console.error('add server', e));
+    addServer({
+      label: m.label.slice(0, 200),
+      baseUrl: m.baseUrl.slice(0, 500),
+      key: typeof m.key === 'string' ? m.key.trim().slice(0, 1000) : '',
+      images: m.images === true,
+      models: typeof m.models === 'string' || Array.isArray(m.models) ? m.models : undefined,
+      allowTextOnly: m.allowTextOnly !== false,
+    }).catch((e) => console.error('add server', e));
   } else if ((m.type === 'panel_fishkey' || m.type === 'panel_geminikey') && typeof m.key === 'string') voiceKeyLogin({ provider: m.type === 'panel_geminikey' ? 'gemini' : 'fish', given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('voice key', e));
   else if (m.type === 'answer') { pending.get(m.id)?.(m.text ?? null); pending.delete(m.id); }
   else if (m.type === 'ui_ready') {

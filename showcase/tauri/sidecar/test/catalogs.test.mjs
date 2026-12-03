@@ -10,7 +10,7 @@ import { flushWrites } from '../store.mjs';
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'jarvis-catalogs-'));
 const row = (id, o = {}) => ({ id, name: id, description: 'x'.repeat(500), context_length: 200_000, supported_parameters: ['tools'], architecture: { input_modalities: ['text', 'image'] }, ...o });
 const routerBody = { data: [row('anthropic/claude-x'), row('google/gemini-y'), row('meta/no-tools', { supported_parameters: [] })] };
-const codeBody = (ids) => ({ object: 'list', data: ids.map((id) => ({ id, name: id, type: 'chat', api: { 'chat-completions': {} }, capabilities: { tools: { supported: true } }, limit: { context: 200_000 }, cost: { text: { input: { price: 1 } } } })) });
+const codeBody = (ids, price = 1) => ({ object: 'list', data: ids.map((id) => ({ id, name: id, type: 'chat', api: { 'chat-completions': {} }, capabilities: { tools: { supported: true } }, limit: { context: 200_000 }, cost: { text: { input: { price } } } })) });
 
 let t = 1_000_000;
 const calls = [];
@@ -91,6 +91,11 @@ calls.length = 0;
 t += REFRESH_MS;
 await c.refreshStale(['opencode']);
 assert.equal(calls.length, 1, 'stale after six hours');
+
+// Free OpenCode models (price: 0, e.g. deepseek-v4.1-flash-free) are also included.
+answers = { [zen]: { body: { object: 'list', data: [...codeBody(['kimi-k3']).data, ...codeBody(['deepseek-v4.1-flash-free'], 0).data] } } };
+assert.equal(await c.refresh('opencode'), true);
+assert.deepEqual(getModelsForProvider('opencode').map((m) => m.id), ['opencode/kimi-k3', 'opencode/deepseek-v4.1-flash-free']);
 
 await fs.rm(dir, { recursive: true, force: true });
 console.log('catalogs ok');

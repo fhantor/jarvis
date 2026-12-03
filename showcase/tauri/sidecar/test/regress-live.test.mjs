@@ -350,12 +350,19 @@ await cp('CP-10 Live mode switch, crop and mic: voiceMode flips, a look opens th
   brain.stop();
 }
 
-{ // langLine: 'auto' and nothing add no line; a locale is named in English; a bad code falls back to the code.
+{ // langLine: 'auto' and nothing add no line; a locale is named in English; a bad code falls back to the code; Bengali has dedicated guidance.
   assert.equal(langLine('auto'), '');
   assert.equal(langLine(''), '');
   assert.equal(langLine(undefined), '');
   assert.match(langLine('zh-CN'), /Chinese/);
+  assert.match(langLine('bn-BD'), /Bengali \(বাংলা\)/);
   assert.match(langLine('not a locale!!'), /not a locale!!/);
+  const t = fakeTransport();
+  const b = createLiveBrain({ emit: () => {}, connect: t.connect, key: 'k', tools: [], system: () => 'Base', speechLang: 'bn-BD' });
+  await b.start();
+  assert.match(t.calls[0].params.config.systemInstruction, /Bengali \(বাংলা\)/);
+  assert.doesNotMatch(t.calls[0].params.config.systemInstruction, /If you're not sure, use English\./);
+  b.stop();
 }
 
 // ---------- livecall.mjs ----------

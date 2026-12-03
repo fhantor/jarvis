@@ -11,7 +11,46 @@ export const REFRESH_MS = 6 * 3600_000;
 export const RETRY_MS = 10 * 60_000;
 
 const OPENROUTER_FIELDS = ['id', 'name', 'context_length', 'supported_parameters', 'architecture', 'reasoning', 'top_provider', 'pricing'];
-const parse = (p, body) => (p === 'openrouter' ? parseOpenRouterCatalog(body) : parseOpenCodeCatalog(p, body)).models;
+const EFFORT_LADDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+function freeOpenCodeModels(body, existing) {
+  const data = body?.data;
+  if (!Array.isArray(data)) return [];
+  const seen = new Set(existing.map((m) => m.id));
+  const out = [];
+  for (const raw of data) {
+    const rawId = typeof raw?.id === 'string' ? raw.id.trim() : '';
+    const contextWindow = typeof raw?.limit?.context === 'number' && Number.isSafeInteger(raw.limit.context) && raw.limit.context > 0 ? raw.limit.context : 0;
+    const price = raw?.cost?.text?.input?.price;
+    const id = `opencode/${rawId}`;
+    if (!rawId || !/^[\w.:-]+$/.test(rawId) || seen.has(id) || raw.type !== 'chat' || !raw.api?.['chat-completions'] || raw.capabilities?.tools?.supported !== true || !contextWindow || price !== 0) continue;
+    seen.add(id);
+    const efforts = Array.isArray(raw.capabilities?.reasoning?.effort) ? raw.capabilities.reasoning.effort.filter((v) => typeof v === 'string') : [];
+    const ladder = EFFORT_LADDER.filter((r) => efforts.includes(r));
+    const defaultEffort = raw.capabilities?.reasoning?.default?.type === 'effort' ? raw.capabilities.reasoning.default.value : null;
+    const limitOut = typeof raw?.limit?.output === 'number' && Number.isSafeInteger(raw.limit.output) && raw.limit.output > 0 ? raw.limit.output : 16384;
+    out.push({
+      id,
+      name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : rawId,
+      provider: 'opencode',
+      contextWindow,
+      maxOutputTokens: Math.max(1, Math.min(limitOut, Math.floor(contextWindow / 2))),
+      supportsThinking: ladder.length > 0,
+      supportsImages: Array.isArray(raw.modalities?.input) && raw.modalities.input.some((m) => typeof m === 'string' && m.startsWith('image')),
+      supportsVideo: false,
+      costTier: 'low',
+      maxThinkingLevel: ladder[ladder.length - 1] ?? 'low',
+      ...(ladder.length > 0 ? { thinkingLevels: ladder } : {}),
+      ...(typeof defaultEffort === 'string' && ladder.includes(defaultEffort) ? { defaultThinkingLevel: defaultEffort } : {}),
+    });
+  }
+  return out;
+}
+
+const parse = (p, body) => {
+  const models = (p === 'openrouter' ? parseOpenRouterCatalog(body) : parseOpenCodeCatalog(p, body)).models;
+  return p === 'opencode' ? [...models, ...freeOpenCodeModels(body, models)] : models;
+};
 
 /** → { load, refresh(provider), refreshStale(connected) }; the last two resolve true when the menu's list changed. */
 export function createCatalogs({ auth, dir, fetch: doFetch = (...a) => fetch(...a), now = Date.now, timeoutMs = 15_000 }) {

@@ -10,6 +10,11 @@ export const OLLAMA = DEFAULT_LOCAL_ENDPOINTS.find((e) => e.id === 'ollama');
 export const OLLAMA_KEY = localAuthStorageKey(OLLAMA.id);
 export const LMSTUDIO = { id: 'lmstudio', label: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', kind: 'lmstudio' };
 export const BUILT_IN = [OLLAMA, LMSTUDIO];
+export const PROVIDER_PRESETS = [
+  { id: 'commandcode', label: 'Command Code', baseUrl: 'https://api.commandcode.ai/provider/v1', defaultModels: ['deepseek/deepseek-v4-flash'], allowTextOnly: true },
+  { id: 'opencode-zen', label: 'OpenCode Zen', baseUrl: 'https://opencode.ai/zen/v1', defaultModels: ['deepseek-v4.1-flash-free'], allowTextOnly: true },
+  { id: 'opencode-go-custom', label: 'OpenCode Go', baseUrl: 'https://opencode.ai/zen/go/v1', defaultModels: [], allowTextOnly: true },
+];
 export const MAX_SERVERS = 8;
 // Requests are fitted to half the window, and the system prompt and tools alone are about 12.6k tokens.
 export const MIN_CONTEXT = 32_768;
@@ -17,19 +22,51 @@ export const MIN_CONTEXT = 32_768;
 // The window gg-core gives a model of this size (room for the prompt on small windows).
 export const withWindow = (info, contextWindow) => ({ ...info, contextWindow, maxOutputTokens: Math.max(512, Math.min(4096, Math.floor(contextWindow / 4))) });
 
-/** Models Jarvis can run: it reads screenshots and drives tools, so both are needed. `windows`: measured contexts by id. */
-export const localModels = (probes, windows = new Map()) => probes.filter((p) => p.reachable).flatMap((p) => p.models
-  .filter((m) => m.supportsImages && m.supportsTools)
-  .map((m) => { const info = toModelInfo(m, p.endpoint); return !m.contextWindowKnown && windows.has(info.id) ? withWindow(info, windows.get(info.id)) : info; }));
+export function parseCustomModels(input) {
+  const items = Array.isArray(input) ? input : typeof input === 'string' ? input.split(/[,\n]/) : [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of items) {
+    const id = String(raw ?? '').trim();
+    if (!id || id.length > 160 || !/^[a-zA-Z0-9._:/-]+$/.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+
+/** Models Jarvis can run: tools are required; images are required unless the endpoint allows text-only models. */
+export const localModels = (probes, windows = new Map()) => probes.filter((p) => p.reachable).flatMap((p) => {
+  const allowText = p.endpoint?.allowTextOnly === true;
+  const fromProbe = p.models
+    .filter((m) => (m.supportsImages || allowText) && m.supportsTools)
+    .map((m) => { const info = toModelInfo(m, p.endpoint); return !m.contextWindowKnown && windows.has(info.id) ? withWindow(info, windows.get(info.id)) : info; });
+  const seen = new Set(fromProbe.map((m) => m.id));
+  const manual = (Array.isArray(p.endpoint?.models) ? p.endpoint.models : [])
+    .map((rawId) => toModelInfo({
+      rawId,
+      endpointId: p.endpoint.id,
+      contextWindow: 128_000,
+      contextWindowKnown: true,
+      supportsTools: true,
+      supportsImages: p.endpoint.supportsImages === true,
+      supportsThinking: false,
+    }, p.endpoint))
+    .filter((info) => !seen.has(info.id) && (seen.add(info.id), true));
+  return [...fromProbe, ...manual];
+});
 
 const okServer = (s) => s && typeof s === 'object' && typeof s.id === 'string' && /^[a-z0-9][a-z0-9-]{0,39}$/.test(s.id)
   && !BUILT_IN.some((b) => b.id === s.id) && typeof s.label === 'string' && typeof s.baseUrl === 'string';
 
-/** Ollama, LM Studio, then the servers the user added (`config.localServers`: { id, label, baseUrl, images }). */
+/** Ollama, LM Studio, then the servers the user added (`config.localServers`: { id, label, baseUrl, images, models?, allowTextOnly? }). */
 export const serverList = (saved) => [...BUILT_IN, ...(Array.isArray(saved) ? saved : []).filter(okServer).slice(0, MAX_SERVERS).map((s) => ({
   id: s.id, label: s.label, baseUrl: s.baseUrl, kind: 'custom', custom: true,
   // Off means "let the server say" (llama.cpp reports it), not "never".
   ...(s.images === true ? { supportsImages: true } : {}),
+  ...(s.allowTextOnly === true ? { allowTextOnly: true } : {}),
+  ...(Array.isArray(s.models) && s.models.length ? { models: parseCustomModels(s.models) } : {}),
 }))];
 
 /** The server a local model id runs on, from the list. */
@@ -45,7 +82,7 @@ export function serverUrl(text) {
 }
 
 /** A new server for `config.localServers`, from the Add a server form. → { server } or { error } in the user's words. */
-export function newServer(saved, { label, baseUrl, images } = {}) {
+export function newServer(saved, { label, baseUrl, images, models, allowTextOnly } = {}) {
   const list = Array.isArray(saved) ? saved.filter(okServer) : [];
   const name = String(label ?? '').trim().replace(/\s+/g, ' ').slice(0, 40);
   if (!name) return { error: 'Give the server a name.' };
@@ -57,7 +94,17 @@ export function newServer(saved, { label, baseUrl, images } = {}) {
   const taken = new Set([...BUILT_IN, ...list].map((s) => s.id));
   let id = base;
   for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
-  return { server: { id, label: name, baseUrl: url, images: images === true } };
+  const customModels = parseCustomModels(models);
+  return {
+    server: {
+      id,
+      label: name,
+      baseUrl: url,
+      images: images === true,
+      ...(allowTextOnly === true ? { allowTextOnly: true } : {}),
+      ...(customModels.length ? { models: customModels } : {}),
+    },
+  };
 }
 
 /** The key saved for a server, if it has a real one. */
@@ -78,13 +125,21 @@ export const forgetLocal = (id) => clearRuntimeModels(onServer(id));
  */
 export async function connectLocal(auth, server, { save = false, apiKey, windows, probe = probeEndpoint } = {}) {
   const key = apiKey || await storedKey(auth, server.id);
-  const p = await probe(key ? { ...server, apiKey: key } : server, { timeoutMs: 1500 });
-  if (!p.reachable) return { ok: false, reason: p.reason ?? 'not running', models: [], all: 0 };
+  const timeoutMs = server.custom ? 8000 : 1500;
+  let p = await probe(key ? { ...server, apiKey: key } : server, { timeoutMs });
+  if (!p.reachable) {
+    const rejected = /rejected the API key|HTTP 40[13]/i.test(p.reason ?? '');
+    if (server.custom && Array.isArray(server.models) && server.models.length && !rejected) {
+      p = { endpoint: server, reachable: true, models: [] };
+    } else {
+      return { ok: false, reason: p.reason ?? 'not running', models: [], all: 0 };
+    }
+  }
   const models = localModels([p], windows);
   clearRuntimeModels(onServer(server.id));
   registerRuntimeModels(models);
   if (save) await auth.setLocalEndpoint(server.id, server.baseUrl, key);
-  return { ok: true, models, all: p.models.length };
+  return { ok: true, models, all: p.models.length + (Array.isArray(server.models) ? server.models.length : 0) };
 }
 
 /** Refreshes every connected server at once; the models of servers not connected leave the menu. → Map id → result. */

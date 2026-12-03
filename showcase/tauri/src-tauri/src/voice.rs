@@ -320,6 +320,9 @@ fn handle_voice(app: &AppHandle, msg: Value) {
             // area: the part of the screen marked with the pen while talking (a PNG, its rect and the strokes).
             to_sidecar(app, &json!({ "type": "voice", "text": msg.get("text"), "area": msg.get("area"), "ms": msg.get("ms"), "via": msg.get("via") }));
         }
+        Some("audio_take") => {
+            to_sidecar(app, &json!({ "type": "voice_audio_take", "pcm": msg.get("pcm"), "rate": msg.get("rate"), "area": msg.get("area") }));
+        }
         Some("error") => {
             let mut m = msg.clone();
             m["type"] = json!("voice_error");

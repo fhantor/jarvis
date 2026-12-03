@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import { LOCAL_API_KEY_PLACEHOLDER, getAuthStorageKeys, getModel, getModelsForProvider } from '@kenkaiiii/gg-core';
 import {
-  LMSTUDIO, MAX_SERVERS, MIN_CONTEXT, OLLAMA, OLLAMA_KEY, connectLocal, contextNote, downNote, forgetLocal, localModels, newServer, noModelsNote,
-  serverFor, serverList, serverUrl, syncLocal,
+  LMSTUDIO, MAX_SERVERS, MIN_CONTEXT, OLLAMA, OLLAMA_KEY, PROVIDER_PRESETS, connectLocal, contextNote, downNote, forgetLocal, localModels, newServer, noModelsNote,
+  parseCustomModels, serverFor, serverList, serverUrl, syncLocal,
 } from '../local.mjs';
 
 const model = (rawId, o = {}) => ({ rawId, endpointId: 'ollama', contextWindow: 4096, contextWindowKnown: false, supportsTools: true, supportsImages: true, supportsThinking: true, ...o });
@@ -139,5 +139,35 @@ assert.match(downNote(gpu, 'http://10.0.0.5:8000/v1 rejected the API key (HTTP 4
 assert.match(contextNote(4096, LMSTUDIO), /LM Studio gives this model only 4k.*Context Length/);
 assert.match(contextNote(8192, gpu), /GPU box says this model has only 8k/);
 assert.equal(contextNote(MIN_CONTEXT, gpu), '');
+
+// Command Code & OpenCode Zen presets, custom model IDs, and allowTextOnly support.
+assert.ok(PROVIDER_PRESETS.some((p) => p.id === 'commandcode' && p.baseUrl === 'https://api.commandcode.ai/provider/v1'));
+assert.ok(PROVIDER_PRESETS.some((p) => p.id === 'opencode-zen' && p.baseUrl === 'https://opencode.ai/zen/v1'));
+assert.deepEqual(parseCustomModels('deepseek/deepseek-v4-flash, deepseek-v4.1-flash-free, bad id'), ['deepseek/deepseek-v4-flash', 'deepseek-v4.1-flash-free']);
+const ccMade = newServer([], { label: 'Command Code', baseUrl: 'https://api.commandcode.ai/provider/v1', models: 'deepseek/deepseek-v4-flash', allowTextOnly: true });
+assert.equal(ccMade.server.allowTextOnly, true);
+assert.deepEqual(ccMade.server.models, ['deepseek/deepseek-v4-flash']);
+const ccEndpoint = serverList([ccMade.server]).at(-1);
+// Probed text-only model + manual model both register when allowTextOnly is true.
+const ccConnected = await connectLocal(auth2, ccEndpoint, {
+  save: true,
+  apiKey: 'cc-key',
+  probe: async (e) => ({ endpoint: e, reachable: true, models: [model('deepseek-v4.1-flash', { endpointId: ccEndpoint.id, supportsImages: false })] }),
+});
+assert.equal(ccConnected.ok, true);
+assert.deepEqual(ccConnected.models.map((m) => m.id), [`local/${ccEndpoint.id}/deepseek-v4.1-flash`, `local/${ccEndpoint.id}/deepseek/deepseek-v4-flash`]);
+// Manual models still connect if /models returns 404, but 401 rejected key still fails.
+const cc404 = await connectLocal(auth2, ccEndpoint, {
+  apiKey: 'cc-key',
+  probe: async (e) => ({ endpoint: e, reachable: false, reason: 'HTTP 404', models: [] }),
+});
+assert.equal(cc404.ok, true);
+assert.deepEqual(cc404.models.map((m) => m.id), [`local/${ccEndpoint.id}/deepseek/deepseek-v4-flash`]);
+const cc401 = await connectLocal(auth2, ccEndpoint, {
+  apiKey: 'bad-key',
+  probe: async (e) => ({ endpoint: e, reachable: false, reason: 'rejected the API key (HTTP 401)', models: [] }),
+});
+assert.equal(cc401.ok, false);
+forgetLocal(ccEndpoint.id);
 
 console.log('local: ok');

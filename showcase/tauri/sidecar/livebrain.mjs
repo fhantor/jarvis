@@ -37,6 +37,9 @@ const parse = (tool, args) => {
 // A chosen speech language (a locale like 'ar-SA'), as a prompt line; '' for 'auto'.
 export const langLine = (code) => {
   if (!code || code === 'auto') return '';
+  if (code === 'bn-BD' || code === 'bn-IN') {
+    return `\nThey've set their language to Bengali (বাংলা): understand and reply in natural spoken Bengali, keeping common English technical terms naturally when they use them. Never switch to English unless they clearly switch to English themselves.`;
+  }
   let name = code;
   try { name = new Intl.DisplayNames(['en'], { type: 'language' }).of(code) || code; } catch {}
   return `\nThey've set their language to ${name}: reply in it unless they speak another.`;
@@ -56,7 +59,13 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
   const flush = () => { while (held.length && quiet()) live.pushNote(held.shift()); };
   const live = createLive({
     ...liveOpts,
-    systemInstruction: () => `${val(system) ?? ''}\n\n${LIVE_GUIDANCE}${langLine(val(speechLang))}`,
+    systemInstruction: () => {
+      const lang = val(speechLang);
+      const guidance = lang && lang !== 'auto'
+        ? LIVE_GUIDANCE.replace(/ If you're not sure, use English\.$/, '')
+        : LIVE_GUIDANCE;
+      return `${val(system) ?? ''}\n\n${guidance}${langLine(lang)}`;
+    },
     tools: () => liveDeclarations(val(tools), slow),
     emit: (e) => {
       if (e.type === 'toolCall') return batch(e.calls);

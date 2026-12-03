@@ -41,6 +41,31 @@ pub fn emit(v: Value) {
     let _ = out.flush();
 }
 
+pub fn f32_to_pcm16_le(samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        let v = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        out.push(TBL[b0 >> 2] as char);
+        out.push(TBL[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        out.push(if chunk.len() > 1 { TBL[((b1 & 0x0f) << 2) | (b2 >> 6)] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TBL[b2 & 0x3f] as char } else { '=' });
+    }
+    out
+}
+
 pub fn log(s: &str) {
     eprintln!("[voice] {s}");
 }
@@ -248,6 +273,11 @@ struct Voice {
     // This take was started by the phrase, which took this many words: they aren't part of what was said.
     woke: bool,
     wake_words: usize,
+    live_mode: bool,
+    live_capture: bool,
+    live_source: Option<Source>,
+    live_buf: Arc<Mutex<Vec<f32>>>,
+    cloud_stt: bool,
     tx: Sender<Ev>,
     t0: Instant,
 }
@@ -296,6 +326,11 @@ impl Voice {
             wake_reading: false,
             woke: false,
             wake_words: 0,
+            live_mode: false,
+            live_capture: false,
+            live_source: None,
+            live_buf: Arc::new(Mutex::new(Vec::new())),
+            cloud_stt: false,
             tx,
             t0: Instant::now(),
         }
@@ -320,6 +355,7 @@ impl Voice {
     fn tick(&mut self) {
         let now = self.now();
         self.tick_keys(now, keys::held());
+        self.flush_live_pcm();
         self.ink.set_armed(matches!(self.phase, Phase::Armed | Phase::Holding), now);
         self.ink.follow(now);
         match self.phase {
@@ -378,6 +414,11 @@ impl Voice {
                     log("not a talk: the chord was part of a shortcut");
                     self.cancel();
                     self.blocked = true;
+                } else if self.live_mode {
+                    if released {
+                        self.phase = Phase::Idle;
+                        emit(json!({ "type": "live_toggle" }));
+                    }
                 } else if released {
                     self.phase = Phase::HandsFree;
                     self.show_listening("handsfree", now);
@@ -404,7 +445,18 @@ impl Voice {
                 }
                 let quiet = now - self.heard_at.max(self.voice_at);
                 let stale = self.read_len.saturating_sub(self.heard_len) as f64 / RATE as f64;
-                if !self.best.is_empty() && quiet > PAUSE_ENDS {
+                if self.cloud_stt {
+                    if self.spoke && now - self.voice_at > PAUSE_ENDS {
+                        self.end("pause", now);
+                        self.finish();
+                    } else if !self.spoke && now - self.listen_at > self.nothing_wait && now - self.voice_at > PAUSE_ENDS {
+                        self.end("nothing heard", now);
+                        self.cancel();
+                    } else if now - self.listen_at > MAX_SESSION {
+                        self.end("max length", now);
+                        self.finish();
+                    }
+                } else if !self.best.is_empty() && quiet > PAUSE_ENDS {
                     self.end("pause", now);
                     self.finish();
                 } else if !self.best.is_empty() && stale > STALE_ENDS {
@@ -437,7 +489,7 @@ impl Voice {
         self.read_len = 0;
         self.heard_len = 0;
         // Start the mic now so the first word isn't lost (a shortcut cancels it a moment later).
-        if self.engine.is_some() && keys::mic_allowed() {
+        if !self.live_mode && (self.engine.is_some() || self.cloud_stt) && keys::mic_allowed() {
             self.start_audio();
         }
     }
@@ -447,7 +499,7 @@ impl Voice {
         self.heard_at = now;
         self.voice_at = now;
         self.read_at = now;
-        if self.engine.is_none() {
+        if self.engine.is_none() && !self.cloud_stt {
             let code = if self.engine_error.is_some() { "recognition" } else { "model_missing" };
             emit(json!({ "type": "error", "code": code, "message": self.engine_error.clone().unwrap_or_default() }));
             return self.cancel();
@@ -494,6 +546,9 @@ impl Voice {
 
     // While listening: re-read the whole take now and then, for live text and pause detection.
     fn maybe_read(&mut self, now: f64) {
+        if self.cloud_stt {
+            return;
+        }
         let Some(engine) = &self.engine else { return };
         if !self.spoke || self.reading || now - self.read_at < READ_EVERY {
             return;
@@ -528,6 +583,18 @@ impl Voice {
     fn close_take(&mut self, now: f64) {
         self.stop_audio();
         let audio = std::mem::take(&mut *self.buf.lock().unwrap());
+        if self.cloud_stt {
+            if self.spoke && audio.len() >= RATE as usize / 5 {
+                let pcm = f32_to_pcm16_le(&audio);
+                let mut msg = json!({ "type": "audio_take", "pcm": base64_encode(&pcm), "rate": RATE });
+                if let Some(a) = self.ink.take() {
+                    msg["area"] = a;
+                }
+                emit(msg);
+                self.report_empty = false;
+            }
+            return self.finalize();
+        }
         match &self.engine {
             Some(engine) if self.spoke && engine.send(Job { take: self.take, audio, last: true, wake: false }).is_ok() => self.final_until = Some(now + FINAL_TIMEOUT),
             _ => self.finalize(),
@@ -650,6 +717,10 @@ impl Voice {
     /// The talk shortcut where the keys can't be watched (`jarvis --talk`): the first one starts listening
     /// hands-free, the next one sends what was said (so does a pause).
     fn toggle(&mut self) {
+        if self.live_mode {
+            emit(json!({ "type": "live_toggle" }));
+            return;
+        }
         match self.phase {
             Phase::Idle | Phase::Wake => self.listen_now(None),
             Phase::Armed | Phase::Holding | Phase::HandsFree => {
@@ -659,6 +730,72 @@ impl Voice {
             }
             Phase::Finishing => {}
         }
+    }
+
+    fn set_live_mode(&mut self, on: bool) {
+        if on == self.live_mode {
+            return;
+        }
+        self.live_mode = on;
+        log(&format!("live mode {}", if on { "on" } else { "off" }));
+        if !on {
+            self.set_live_capture(false);
+        }
+    }
+
+    fn set_live_capture(&mut self, on: bool) {
+        if on == self.live_capture {
+            return;
+        }
+        if !on {
+            self.live_capture = false;
+            self.live_source = None;
+            self.live_buf.lock().unwrap().clear();
+            log("live capture off");
+            return;
+        }
+        if self.phase == Phase::Wake {
+            self.stop_wake();
+        } else if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
+            self.cancel();
+        }
+        if !keys::mic_allowed() {
+            emit(json!({ "type": "error", "code": "live_mic", "reason": "permission", "message": "microphone permission denied" }));
+            return;
+        }
+        self.live_buf.lock().unwrap().clear();
+        let sink = Sink::new(self.live_buf.clone(), self.tx.clone());
+        let started = match &self.test_audio {
+            Some(p) => audio::play_file(p, sink).map_err(|e| MicError::new("failed", e)),
+            None => audio::open_mic(sink),
+        };
+        match started {
+            Ok(src) => {
+                self.live_source = Some(src);
+                self.live_capture = true;
+                log("live capture on");
+            }
+            Err(e) => {
+                log(&format!("live capture failed: {} ({})", e.detail, e.reason));
+                let reason = if e.reason == "blocked" { "permission" } else { e.reason };
+                emit(json!({ "type": "error", "code": "live_mic", "reason": reason, "message": e.detail }));
+            }
+        }
+    }
+
+    fn flush_live_pcm(&mut self) {
+        if !self.live_capture {
+            return;
+        }
+        let samples = {
+            let mut buf = self.live_buf.lock().unwrap();
+            if buf.len() < 320 {
+                return;
+            }
+            std::mem::take(&mut *buf)
+        };
+        let pcm = f32_to_pcm16_le(&samples);
+        emit(json!({ "type": "pcm", "data": base64_encode(&pcm) }));
     }
 
     /// Jarvis saw its show/hide shortcut: that chord press was a shortcut, not a request to talk.
@@ -698,7 +835,7 @@ impl Voice {
 
     // Never asks for anything: wake listening starts only once the model is there and the mic is allowed.
     fn wake_allowed(&mut self, now: f64) -> bool {
-        if !self.wake_on || self.wake_hold || self.engine.is_none() || now < self.wake_cooldown_until || now < self.wake_retry_at {
+        if self.live_capture || !self.wake_on || self.wake_hold || self.engine.is_none() || now < self.wake_cooldown_until || now < self.wake_retry_at {
             return false;
         }
         if !keys::mic_allowed() {
@@ -844,6 +981,12 @@ impl Voice {
                     let mods: Vec<String> = msg.get("mods").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
                     self.set_chord(&mods);
                 }
+                Some("live_mode") => self.set_live_mode(msg.get("on").and_then(Value::as_bool) == Some(true)),
+                Some("live_capture") => self.set_live_capture(msg.get("on").and_then(Value::as_bool) == Some(true)),
+                Some("cloud_stt") => {
+                    self.cloud_stt = msg.get("on").and_then(Value::as_bool) == Some(true);
+                    log(&format!("cloud stt {}", if self.cloud_stt { "on" } else { "off" }));
+                }
                 // Muting the speakers while listening is macOS-only for now.
                 _ => {}
             },
@@ -851,7 +994,11 @@ impl Voice {
             Ev::Level(v) => self.on_level(v),
             Ev::AudioFailed(e) => {
                 log(&format!("audio stream: {} ({})", e.detail, e.reason));
-                if self.phase == Phase::Wake {
+                if self.live_capture {
+                    self.set_live_capture(false);
+                    let reason = if e.reason == "blocked" { "permission" } else { e.reason };
+                    emit(json!({ "type": "error", "code": "live_mic", "reason": reason, "message": e.detail }));
+                } else if self.phase == Phase::Wake {
                     // Wake listening never bothers the user: it tries again later.
                     self.stop_wake();
                     let now = self.now();

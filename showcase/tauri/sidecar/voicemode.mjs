@@ -3,6 +3,10 @@
 export const VOICE_MODES = ['classic', 'live'];
 export const DEFAULT_VOICE_MODE = 'classic';
 export const DEFAULT_LIVE_MODEL = 'gemini-3.8-live';
+export const LIVE_MODELS = [
+  { id: 'gemini-4-live', name: 'Gemini 4 Live' },
+  { id: 'gemini-3.8-live', name: 'Gemini 3.8 Live' },
+];
 
 // The active mode: anything but 'live' (a missing field, a hand-edit gone wrong) is Classic.
 export const voiceModeOf = (config) => (config?.voiceMode === 'live' ? 'live' : DEFAULT_VOICE_MODE);
@@ -11,6 +15,17 @@ export const voiceModeOf = (config) => (config?.voiceMode === 'live' ? 'live' : 
 export function setVoiceMode(config, mode) {
   if (!VOICE_MODES.includes(mode)) return false;
   config.voiceMode = mode;
+  return true;
+}
+
+// The Gemini Live model: the one in config, else DEFAULT_LIVE_MODEL.
+export const liveModelOf = (config) => (typeof config?.liveModel === 'string' && config.liveModel.trim()) || DEFAULT_LIVE_MODEL;
+
+// Sets the Gemini Live model (preset or custom ID); false for invalid IDs.
+export function setLiveModel(config, model) {
+  const id = String(model ?? '').trim();
+  if (!id || id.length > 120 || !/^[a-zA-Z0-9._:/-]+$/.test(id)) return false;
+  config.liveModel = id;
   return true;
 }
 

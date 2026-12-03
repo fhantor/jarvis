@@ -219,3 +219,7 @@ console.log('speech early and cap tests: passed');
   for (const f of Object.keys(FEELS)) assert.match(drawn, new RegExp(`\\n\\s+${f}: \\{`), `the face draws ${f}`);
   console.log('cue feeling tests: passed');
 }
+
+// Bengali dari (।) ends sentences cleanly for streaming speech.
+assert.deepEqual(said(['হ্যালো। কেমন আছেন? আমি ভালো আছি।']), ['হ্যালো।', 'কেমন আছেন?', 'আমি ভালো আছি।']);
+console.log('bengali speech split tests: passed');

@@ -1864,9 +1864,12 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 // The language takes are recognised in ("auto": the Mac's own language list). macOS helper only.
                 let lang = msg.get("lang").and_then(Value::as_str).unwrap_or("auto");
                 to_voice(app, &json!({ "cmd": "lang", "id": lang }));
-                // Live mode: the chord's tap opens or hangs up a Gemini Live call (macOS helper only).
+                // Live mode: the chord's tap opens or hangs up a Gemini Live call.
                 let live = msg.get("live").and_then(Value::as_bool) == Some(true);
                 to_voice(app, &json!({ "cmd": "live_mode", "on": live }));
+                // Cloud STT (Windows/Linux): forward audio takes for languages Parakeet lacks (e.g. Bengali).
+                let cloud_stt = msg.get("cloudStt").and_then(Value::as_bool) == Some(true);
+                to_voice(app, &json!({ "cmd": "cloud_stt", "on": cloud_stt }));
             } else {
                 stop_voice(app);
             }

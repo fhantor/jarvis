@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_VOICE_MODE, DEFAULT_LIVE_MODEL, voiceModeOf, setVoiceMode, liveVoiceOf, setLiveVoice } from '../voicemode.mjs';
+import { DEFAULT_VOICE_MODE, DEFAULT_LIVE_MODEL, LIVE_MODELS, liveModelOf, setLiveModel, voiceModeOf, setVoiceMode, liveVoiceOf, setLiveVoice } from '../voicemode.mjs';
 import { GEMINI_VOICES } from '../gemini.mjs';
 
 const src = (p) => readFileSync(fileURLToPath(new URL(p, import.meta.url)), 'utf8');
@@ -33,6 +33,19 @@ assert.equal(setLiveVoice(lv, 'Puck', GEMINI_VOICES), true);
 assert.equal(liveVoiceOf(lv, 'Charon'), 'Puck');
 assert.equal(setLiveVoice(lv, 'Nobody', GEMINI_VOICES), false);
 assert.equal(lv.liveVoice, 'Puck');
+
+// Live model presets and custom model validation.
+assert.ok(LIVE_MODELS.some((m) => m.id === 'gemini-4-live'), 'Gemini 4 Live is in LIVE_MODELS');
+assert.equal(liveModelOf({}), DEFAULT_LIVE_MODEL);
+assert.equal(liveModelOf({ liveModel: 'gemini-4-live' }), 'gemini-4-live');
+const lm = {};
+assert.equal(setLiveModel(lm, 'gemini-4-live'), true);
+assert.equal(liveModelOf(lm), 'gemini-4-live');
+assert.equal(setLiveModel(lm, '  gemini-4-live-custom  '), true);
+assert.equal(lm.liveModel, 'gemini-4-live-custom');
+assert.equal(setLiveModel(lm, ''), false);
+assert.equal(setLiveModel(lm, 'bad model with spaces'), false);
+assert.equal(lm.liveModel, 'gemini-4-live-custom');
 
 // Wiring (sidekick.mjs runs at import, so it is read as text): defaults, menu pick that saves, panel state, panel row.
 const side = src('../sidekick.mjs'), panel = src('../../../panel/panel.js');
