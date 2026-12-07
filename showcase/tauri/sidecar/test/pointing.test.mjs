@@ -98,4 +98,44 @@ console.log('screenshot shape tests: passed');
   assert.equal(pointScale('local/lmstudio/qwen3.5-27b'), 'norm1000');
   assert.equal(pointScale('claude-sonnet-5-5'), 'pixels');
   console.log('0–1000 grid tests: passed');
+
+// Exact bidirectional image <-> screen transforms, for both pixels and the 0–1000 grid.
+{
+  const { fromScreen } = await import('../pointing.mjs');
+  for (const scale of ['pixels', 'norm1000']) {
+    const map = shotMap([0, 39, 1800, 1066], 1568, 929, scale);
+    const gridEnd = scale === 'norm1000' ? 1000 : 1568;
+    for (const [x, y] of [[0, 0], [512, 301], [gridEnd, 929]]) {
+      const [sx, sy] = toScreen(map, x, y);
+      const [ix, iy] = fromScreen(map, sx, sy);
+      // toScreen rounds to whole screen points, so the inverse is exact within half a point / the scale.
+      assert.ok(Math.abs(ix - x) < 0.6 && Math.abs(iy - y) < 0.6, `${scale} round trip at ${x},${y}: ${ix},${iy}`);
+    }
+  }
+  console.log('image coordinate round-trip tests: passed');
+}
+
+// Mixed DPI: 100% primary at 0..1920 px, 150% secondary at 1920..3840 px, and a negative-origin monitor.
+// Their point rectangles overlap, so only a monitor-aware transform is invertible.
+{
+  const { dpiMon, dpiLayout } = await import('../pointing.mjs');
+  const layout = dpiLayout([
+    { originPx: [0, 0], sizePx: [1920, 1080], scale: 1 },
+    { originPx: [1920, 0], sizePx: [1920, 1080], scale: 1.5 },
+    { originPx: [-1200, -300], sizePx: [1200, 900], scale: 1.25 },
+  ]);
+  for (const [px, py, mon] of [[1500, 720, 0], [2000, 500, 1], [3840, 1080, 1], [-900, 200, 2], [-1200, -300, 2]]) {
+    const [x, y, got] = layout.pxToPt(px, py);
+    assert.equal(got, mon, `physical ${px},${py} is on monitor ${mon}`);
+    assert.deepEqual(layout.ptToPx(x, y, mon), [px, py], 'exact inverse');
+  }
+  // The same point lives on both monitors in the overlap: each monitor's own transform is still exact.
+  const [x, y] = layout.pxToPt(1500, 720);
+  assert.deepEqual(layout.ptToPx(x, y, 0), [1500, 720]);
+  assert.deepEqual(layout.ptToPx(x, y, 1), [2250, 1080]);
+  assert.deepEqual(layout.rectPtToPx([x, y, 400, 200], 1), layout.mons[1].rectPtToPx([x, y, 400, 200]));
+  assert.deepEqual(layout.pxToPt(-900, 200).slice(0, 2), [-720, 160], 'negative origin stays negative');
+  assert.equal(dpiMon({ scale: 0 }).scale, 1, 'bad scale falls back to 1');
+  console.log('mixed-DPI round-trip tests: passed');
+}
 }

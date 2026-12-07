@@ -1,5 +1,5 @@
 // Windows on screen, the monitors they're on, and which app they belong to.
-use crate::logic::{app_matches, hands_off, main_window, Rect, Win};
+use crate::logic::{app_matches, hands_off, main_window, DpiLayout, DpiMon, Rect, Win};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -43,6 +43,15 @@ impl Mon {
         let s = self.scale;
         Rect::new(self.px.left as f64 / s, self.px.top as f64 / s, (self.px.right - self.px.left) as f64 / s, (self.px.bottom - self.px.top) as f64 / s)
     }
+    /// The pure, testable DPI transform for this monitor (logical points = physical / scale).
+    pub fn dpi(&self) -> DpiMon {
+        DpiMon::new((self.px.left, self.px.top), ((self.px.right - self.px.left).max(0) as u32, (self.px.bottom - self.px.top).max(0) as u32), self.scale)
+    }
+}
+
+/// The per-monitor layout used by every physical <-> screen-point conversion in this helper.
+pub fn dpi_layout() -> DpiLayout {
+    DpiLayout::new(monitors().iter().map(Mon::dpi).collect())
 }
 
 fn mon_info(h: HMONITOR) -> Option<Mon> {
@@ -73,10 +82,30 @@ pub fn scale_at_px(x: i32, y: i32) -> f64 {
     mon_info(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) }).map_or(1.0, |m| m.scale)
 }
 
-/// A physical-pixel rect in screen points (by the monitor its middle is on).
+/// The layout index of the monitor containing a physical pixel (nearest one when it is outside every monitor).
+pub fn mon_index_for_px(x: i32, y: i32) -> Option<usize> {
+    dpi_layout().mon_for_px(x, y)
+}
+
+/// The layout index of the monitor a window is on, from its HWND. Sent to the sidecar on capture/ui responses so
+/// an ambiguous point in 100% + 150% space can be sent back with its monitor and land on the right physical pixel.
+pub fn mon_index_for_hwnd(h: HWND) -> Option<usize> {
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(h, &mut r) }.is_err() {
+        return None;
+    }
+    mon_index_for_px((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+}
+
+/// A physical-pixel rect in screen points (by the monitor its middle is on). The monitor's scale comes from the
+/// pure layout, so a rect spanning the boundary is still converted with the scale of the monitor it sits on.
 pub fn px_to_pt(r: RECT) -> Rect {
-    let s = scale_at_px((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-    Rect::new(r.left as f64 / s, r.top as f64 / s, (r.right - r.left) as f64 / s, (r.bottom - r.top) as f64 / s)
+    dpi_layout()
+        .rect_px_to_pt(r.left, r.top, r.right, r.bottom)
+        .unwrap_or_else(|| {
+            let s = scale_at_px((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            Rect::new(r.left as f64 / s, r.top as f64 / s, (r.right - r.left) as f64 / s, (r.bottom - r.top) as f64 / s)
+        })
 }
 
 /// The monitor a screen point is on (or the nearest one).
@@ -91,14 +120,21 @@ fn mon_at_pt(x: f64, y: f64) -> Mon {
     ms.into_iter().min_by(|a, b| d(a).total_cmp(&d(b))).unwrap_or_else(primary)
 }
 
-pub fn pt_to_px(x: f64, y: f64) -> (i32, i32) {
-    let s = mon_at_pt(x, y).scale;
-    ((x * s).round() as i32, (y * s).round() as i32)
+/// Screen points → physical pixels. `mon` is the monitor identity carried from the screenshot/window; when it is
+/// present the transform is exact even where two monitors' point rectangles overlap. None falls back to the layout's
+/// deterministic pick, which cannot distinguish an overlapping point on its own.
+pub fn pt_to_px(x: f64, y: f64, mon: Option<usize>) -> (i32, i32) {
+    dpi_layout().pt_to_px(x, y, mon).unwrap_or_else(|| {
+        let s = mon_at_pt(x, y).scale;
+        ((x * s).round() as i32, (y * s).round() as i32)
+    })
 }
 
 pub fn rect_to_px(r: Rect) -> RECT {
-    let s = mon_at_pt(r.mid_x(), r.mid_y()).scale;
-    RECT { left: (r.x * s).round() as i32, top: (r.y * s).round() as i32, right: (r.max_x() * s).round() as i32, bottom: (r.max_y() * s).round() as i32 }
+    dpi_layout().rect_pt_to_px(r, None).map(|(left, top, right, bottom)| RECT { left, top, right, bottom }).unwrap_or_else(|| {
+        let s = mon_at_pt(r.mid_x(), r.mid_y()).scale;
+        RECT { left: (r.x * s).round() as i32, top: (r.y * s).round() as i32, right: (r.max_x() * s).round() as i32, bottom: (r.max_y() * s).round() as i32 }
+    })
 }
 
 // ---------- processes ----------

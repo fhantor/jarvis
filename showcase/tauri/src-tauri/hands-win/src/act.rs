@@ -69,13 +69,16 @@ pub fn type_text(s: &str) {
     }
 }
 
-pub fn move_to(x: f64, y: f64) {
-    let (px, py) = pt_to_px(x, y);
+/// Position the real cursor using the monitor identity that produced the point, so overlapping 100%/150% points
+/// resolve to the right physical pixel instead of the nearest-monitor guess. `x, y` are screen points (never
+/// physical pixels), so when `mon` is None `pt_to_px` resolves via `DpiLayout::mon_for_pt`.
+pub fn move_to_mon(x: f64, y: f64, mon: Option<usize>) {
+    let (px, py) = pt_to_px(x, y, mon);
     let _ = unsafe { SetCursorPos(px, py) };
 }
 
-pub fn click(x: f64, y: f64) {
-    move_to(x, y);
+pub fn click_mon(x: f64, y: f64, mon: Option<usize>) {
+    move_to_mon(x, y, mon);
     ms(40);
     send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
     ms(40);
@@ -83,9 +86,9 @@ pub fn click(x: f64, y: f64) {
     ms(40);
 }
 
-/// Turns the wheel at a spot: notches up (positive) or down, and right (positive) or left.
-pub fn wheel(x: f64, y: f64, dy: i32, dx: i32) {
-    move_to(x, y);
+/// Turns the wheel at a spot on the target window's monitor: notches up (positive) or down, and right or left.
+pub fn wheel_mon(x: f64, y: f64, dy: i32, dx: i32, mon: Option<usize>) {
+    move_to_mon(x, y, mon);
     ms(30);
     if dy != 0 {
         send(&[mouse_input(MOUSEEVENTF_WHEEL, dy * 120)]);
@@ -201,6 +204,9 @@ impl Ctx {
     fn n(&self) -> usize {
         self.i + 1
     }
+    fn mon(&self) -> Option<usize> {
+        crate::win::mon_index_for_hwnd(crate::win::hwnd(self.w.id))
+    }
     fn busy(&self) -> String {
         format!("Step {}: needs the real mouse, but the user was typing or using the mouse, so I didn't take over (their keys would have gone into {}). Nothing after it ran. Tell them, and offer to finish when they're free.", self.n(), self.w.app)
     }
@@ -229,7 +235,7 @@ impl Ctx {
             return Err(format!("Blocked for safety: that spot is on {name}, and I never click in it."));
         }
         self.real()?;
-        click(x, y);
+        click_mon(x, y, self.mon());
         Ok(())
     }
     /// Presses an element, or clicks its middle if it can't be pressed. Scrolls it into view first.
@@ -279,7 +285,7 @@ impl Ctx {
             return (false, value(&e.el));
         }
         if let Some(f) = live_rect(&e.el) {
-            click(f.mid_x(), f.mid_y().min(f.y + 12.0));
+            click_mon(f.mid_x(), f.mid_y().min(f.y + 12.0), self.mon());
         }
         ms(80);
         let here = is_focused(&e.el)
@@ -478,7 +484,8 @@ impl Ctx {
                 last = sig;
                 // Most of a screenful, so a virtualized list never skips rows between looks.
                 let notches = ((bx.h * 0.7) / 40.0).max(1.0) as i32;
-                wheel(bx.mid_x(), bx.mid_y(), dir * notches, 0);
+                let mon = crate::win::mon_index_for_hwnd(crate::win::hwnd(self.w.id));
+                wheel_mon(bx.mid_x(), bx.mid_y(), dir * notches, 0, mon);
                 ms(70);
             }
         }
@@ -801,13 +808,14 @@ impl Ctx {
                 let to_end = s.get("to_end").and_then(Value::as_bool) == Some(true);
                 self.emit_step("scroll", None, Some(p), if to_end { format!("{dir} to the end") } else { dir.clone() }.as_str(), None);
                 self.real()?;
+                let mon = crate::win::mon_index_for_hwnd(crate::win::hwnd(self.w.id));
                 if to_end && (dir == "up" || dir == "down") {
                     // To the very end (or top): keep scrolling, giving a feed time to load more, until nothing changes.
                     let deadline = Instant::now() + Duration::from_secs(25);
                     let (mut last, mut same, mut rounds) = (String::new(), 0, 0);
                     while Instant::now() < deadline && same < 2 {
                         for _ in 0..4 {
-                            wheel(p.0, p.1, dy * 15, 0);
+                            wheel_mon(p.0, p.1, dy * 15, 0, mon);
                             ms(50);
                         }
                         ms(900);
@@ -824,7 +832,7 @@ impl Ctx {
                     self.done.push(format!("scrolled to the {}{more}", if dir == "up" { "top" } else { "end" }));
                 } else {
                     for _ in 0..count {
-                        wheel(p.0, p.1, dy, dx);
+                        wheel_mon(p.0, p.1, dy, dx, mon);
                         ms(40);
                     }
                     ms(250);
@@ -846,8 +854,11 @@ impl Ctx {
                 };
                 let global = s.get("global").and_then(Value::as_bool) == Some(true);
                 let (gx, gy) = if global { (x, y) } else { (self.w.r.x + x, self.w.r.y + y) };
+                // Step mon (from the screenshot) wins, then the planned window's monitor (never passing points to mon_index_for_px).
+                let mon = s.get("mon").and_then(Value::as_i64).map(|i| i as usize)
+                    .or_else(|| crate::win::mon_index_for_hwnd(crate::win::hwnd(self.w.id)));
                 self.emit_step("click_at", None, Some((gx, gy)), "", None);
-                click(gx, gy);
+                click_mon(gx, gy, mon);
                 self.done.push(format!("clicked at {},{}", x as i64, y as i64));
                 self.clicked_spot = true;
             }

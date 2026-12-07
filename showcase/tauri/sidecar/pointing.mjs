@@ -1,9 +1,11 @@
 // Screenshots reach the model resized (Retina pixels, then capped), so its x/y are image pixels, not screen points.
 // scale 'norm1000': the model answers on a 0–1000 grid over the image whatever its size (Qwen3-VL, Qwen3.5), so
 // size is that grid and the bounds checks match it.
-export function shotMap([x, y, w, h], imgW, imgH, scale = 'pixels') {
+export function shotMap([x, y, w, h], imgW, imgH, scale = 'pixels', mon = null) {
   const [gw, gh] = scale === 'norm1000' ? [1000, 1000] : [imgW, imgH];
-  return { origin: [x, y], sx: w / gw, sy: h / gh, size: [gw, gh], scale };
+  // Keep the monitor identity of the captured window: in mixed-DPI setups the same point can belong to two
+  // monitors, so click_at must be sent back with this mon to reach the original physical pixel.
+  return { origin: [x, y], sx: w / gw, sy: h / gh, size: [gw, gh], scale, mon };
 }
 
 /** What a screenshot's result says about giving x, y: its size, and image pixels or the 0–1000 grid. */
@@ -38,6 +40,82 @@ export function snapRect(rect, controls) {
 
 export function toScreen(map, x, y) {
   return [Math.round(map.origin[0] + x * map.sx), Math.round(map.origin[1] + y * map.sy)];
+}
+
+/** The exact inverse of toScreen, within the half-pixel rounding of the forward transform. */
+export function fromScreen(map, x, y) {
+  const sx = map.sx || 1, sy = map.sy || 1;
+  return [(x - map.origin[0]) / sx, (y - map.origin[1]) / sy];
+}
+
+// ---------- mixed-DPI monitors ----------
+// Screen points follow the overlays' convention: an absolute coordinate divided by the scale of the monitor it
+// belongs to. Point rectangles of a 100% and a 150% monitor overlap (0..1920 pt vs 1280..2560 pt), so a scale
+// guessed from a point alone is not invertible. Keep the monitor with the transform: with it both directions are
+// exact, even for negative origins and secondary monitors.
+
+export function dpiMon({ originPx = [0, 0], sizePx = [0, 0], scale = 1 } = {}) {
+  const s = Number.isFinite(Number(scale)) && Number(scale) > 0 ? Number(scale) : 1;
+  const ptRect = [originPx[0] / s, originPx[1] / s, sizePx[0] / s, sizePx[1] / s];
+  const pxRect = [originPx[0], originPx[1], sizePx[0], sizePx[1]];
+  const contains = (r, x, y) => x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3];
+  const dist = (r, x, y) => Math.hypot(Math.max(r[0] - x, 0, x - r[0] - r[2]), Math.max(r[1] - y, 0, y - r[1] - r[3]));
+  return {
+    originPx, sizePx, scale: s, ptRect, pxRect,
+    pxToPt: (x, y) => [x / s, y / s],
+    ptToPx: (x, y) => [Math.round(x * s), Math.round(y * s)],
+    rectPxToPt: ([l, t, r, b]) => [l / s, t / s, (r - l) / s, (b - t) / s],
+    rectPtToPx: ([x, y, w, h]) => [Math.round(x * s), Math.round(y * s), Math.round((x + w) * s), Math.round((y + h) * s)],
+    containsPx: (x, y) => contains(pxRect, x, y),
+    containsPt: (x, y) => contains(ptRect, x, y),
+    distancePx: (x, y) => dist(pxRect, x, y),
+    distancePt: (x, y) => dist(ptRect, x, y),
+  };
+}
+
+export function dpiLayout(monitors = []) {
+  const mons = monitors.map((m) => (m.pxToPt ? m : dpiMon(m)));
+  const monForPx = (x, y) => {
+    const i = mons.findIndex((m) => m.containsPx(x, y));
+    if (i >= 0) return i;
+    let best = -1, d = Infinity;
+    mons.forEach((m, j) => { const q = m.distancePx(x, y); if (q < d) { d = q; best = j; } });
+    return best >= 0 ? best : null;
+  };
+  const monForPt = (x, y) => {
+    const hits = mons.map((m, i) => (m.containsPt(x, y) ? i : -1)).filter((i) => i >= 0);
+    if (!hits.length) {
+      let best = -1, d = Infinity;
+      mons.forEach((m, j) => { const q = m.distancePt(x, y); if (q < d) { d = q; best = j; } });
+      return best >= 0 ? best : null;
+    }
+    const exact = hits.find((i) => { const [px, py] = mons[i].ptToPx(x, y); return mons[i].containsPx(px, py); });
+    if (exact !== undefined) return exact;
+    return hits.reduce((a, b) => (mons[b].originPx[0] >= mons[a].originPx[0] && mons[b].originPx[1] >= mons[a].originPx[1] ? b : a));
+  };
+  return {
+    mons,
+    monForPx,
+    monForPt,
+    /** Physical pixels → [point x, point y, monitor index]. */
+    pxToPt: (x, y, mon = null) => {
+      const i = mon ?? monForPx(x, y);
+      return i == null ? null : [...mons[i].pxToPt(x, y), i];
+    },
+    /** Screen points → physical pixels, exact when the monitor is supplied. */
+    ptToPx: (x, y, mon = null) => {
+      const i = mon ?? monForPt(x, y);
+      return i == null ? null : mons[i].ptToPx(x, y);
+    },
+    rectPxToPt: ([l, t, r, b], mon = null) => {
+      const i = mon ?? monForPx(Math.round((l + r) / 2), Math.round((t + b) / 2));
+      return i == null ? null : mons[i].rectPxToPt([l, t, r, b]);
+    },
+    rectPtToPx: ([x, y, w, h], mon = null) => {
+      const i = mon ?? monForPt(x + w / 2, y + h / 2);
+      return i == null ? null : mons[i].rectPtToPx([x, y, w, h]);
+    },
+  };
 }
 
 export function parseSipsSize(out) {

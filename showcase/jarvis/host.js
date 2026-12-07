@@ -546,6 +546,12 @@
       return;
     }
     if (m.kind === 'hands') {
+      // A short target ring for a decision-gated click: drawn on the overlay canvas, never on the screen beneath.
+      if (m.preview) {
+        const b = m.preview.bounds;
+        if (Array.isArray(b) && b.length === 4 && b.every(Number.isFinite)) R.pen?.({ ev: 'preview', bounds: b, ms: m.preview.ms ?? 200 });
+        return;
+      }
       // on/off: it is acting in another app. In between: where each step lands (global screen points) and when a
       // step takes the real cursor; the Sidekick hops there in its cursor form instead of chasing the cursor.
       const hand = getAgent().hand;

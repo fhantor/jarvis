@@ -11,8 +11,10 @@ import { z } from 'zod';
 import { ClaudeCodeAgent } from './claudecode.mjs';
 import { CodexAgent } from './codex.mjs';
 import { agentEvents } from './agentstream.mjs';
-import { createTools } from './tools.mjs';
+import { createTools, guardFetch } from './tools.mjs';
 import { createDecisionLayer, DECISION_MODEL } from './decision.mjs';
+import { createBrowserBridge } from './browser-bridge.mjs';
+import { createSom } from './som.mjs';
 import { createGatewayFetch } from './local.mjs';
 import { guardTools } from './loopguard.mjs';
 import { agentSystem, checkFinish, steersAfterTurn, toolsFor } from './agents.mjs';
@@ -80,6 +82,8 @@ async function run({ agent: a, model: md, content }) {
     getKey: async () => (await request({ t: 'decision_key' }))?.key ?? null,
   }) : null;
   const decisionThreshold = () => { const n = Number(dec?.threshold); return Number.isFinite(n) && n >= 0 && n <= 1 ? n : 0.7; };
+  const browserBridge = createBrowserBridge({ port: () => a.cdpPort ?? process.env.JARVIS_CDP_PORT ?? 9222, urlGuard: guardFetch });
+  const guiMarks = createSom({ bridge: browserBridge });
   const { tools: all } = createTools({
     // The overlay hears an operator take the cursor (and where each step lands), as it does for the chat's own act_in_app.
     allowActions: () => allow, ui: (m) => { if (m?.kind === 'hands') send({ t: 'ui', m }); }, openUrl: () => {}, onCommitments: () => {}, showList: () => {}, fmtWhen: (ms) => new Date(ms).toLocaleString(),
@@ -88,6 +92,9 @@ async function run({ agent: a, model: md, content }) {
     rememberAllow: false,
     // Operator and maker agents get the same decision-gated safety check as the chat's tools.
     decision: { enabled: () => gateOn, layer: () => decisionLayer, threshold: decisionThreshold },
+    som: guiMarks, browserBridge,
+    clickConfidence: () => { const n = Number(a.clickConfidence); return Number.isFinite(n) && n >= 0 && n <= 1 ? n : 0.75; },
+    postClickVerify: () => !!a.postClickVerify,
     ask: (opts, signal) => request({ t: 'ask', question: String(opts?.placeholder ?? '').slice(0, 300) }, signal).then((yes) => (yes ? 'yes' : null)),
     // web_search's side search runs on the same Anthropic sign-in as this agent; other providers use the keyless engines.
     sideSearch: async () => {

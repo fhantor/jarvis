@@ -1,0 +1,270 @@
+// Layer A: CDP browser bridge, fully mocked (no browser, no network). Run: npm test
+import assert from 'node:assert/strict';
+import { allowedPageUrl, allowedWsUrl, cdpBase, createBrowserBridge, DEFAULT_CDP_PORT } from '../browser-bridge.mjs';
+
+const TARGETS = [
+  { id: 'p1', type: 'page', title: 'Cards', url: 'https://example.org/cards', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/p1' },
+  { id: 'w1', type: 'worker', url: 'x', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/worker/w1' },
+];
+const PAGE = {
+  url: 'https://example.org/cards', title: 'Cards', dpr: 1.5, offset: [100, -40], viewport: [1200, 800],
+  elements: [
+    { id: 1, tag: 'button', role: 'button', label: 'Delete card', bounds: [200, 100, 120, 40], selector: '#delete', disabled: false },
+    { id: 2, tag: 'input', role: 'textbox', label: 'Search', bounds: [20, 20, 300, 30], selector: 'input[name=q]', disabled: false },
+  ],
+};
+const sockets = [];
+class FakeWS {
+  constructor(url) { this.url = url; this.sent = []; this.readyState = 1; sockets.push(this); }
+  send(json) {
+    const m = JSON.parse(json); this.sent.push(m);
+    const reply = (result) => queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: m.id, result }) }));
+    if (m.method === 'Runtime.evaluate') {
+      if (String(m.params.expression).includes('querySelectorAll')) reply({ result: { value: PAGE } });
+      else reply({ result: { value: true } });
+    } else if (m.method === 'DOM.getDocument') reply({ root: { nodeId: 1 } });
+    else if (m.method === 'DOM.querySelector') reply({ nodeId: 7 });
+    else if (m.method === 'DOM.getBoxModel') reply({ model: { content: [100, 200, 300, 200, 300, 260, 100, 260] } });
+    else reply({});
+  }
+  addEventListener() {}
+  close() { this.readyState = 3; }
+}
+const mockFetch = (list = TARGETS) => async (url) => {
+  if (!String(url).endsWith('/json/list')) throw new Error('unexpected URL');
+  return list ? { ok: true, json: async () => list } : { ok: false, json: async () => null };
+};
+const bridge = (fetchImpl = mockFetch()) => createBrowserBridge({ port: 9222, fetchImpl, WebSocketImpl: FakeWS });
+
+assert.equal(DEFAULT_CDP_PORT, 9222);
+assert.equal(cdpBase(9333), 'http://127.0.0.1:9333');
+{
+  const b = bridge();
+  assert.equal(await b.available(), true, 'a page is listening');
+  assert.deepEqual((await b.targets()).map((t) => t.id), ['p1'], 'workers are ignored');
+  b.close();
+}
+{
+  const b = bridge(mockFetch(null));
+  assert.equal(await b.available(), false, 'no browser: unavailable, not an error');
+  assert.equal(await b.interactive(), null);
+  assert.equal(await b.click(1), null);
+  b.close();
+}
+{
+  const b = bridge(mockFetch([]));
+  assert.equal(await b.available(), false, 'no pages');
+  b.close();
+}
+console.log('CDP discovery tests: passed');
+
+{
+  const b = bridge();
+  const page = await b.interactive('example.org');
+  assert.equal(page.id, 'p1');
+  assert.equal(page.dpr, 1.5);
+  assert.deepEqual(page.offset, [100, -40]);
+  // Both CSS getBoundingClientRect() and window.screenX/Y are global screen points (= UIA/OCR units); physical pixels are in screenPx.
+  assert.deepEqual(page.elements[0].screen, [300, 60, 120, 40], 'screen points match UIA/OCR coordinates');
+  assert.deepEqual(page.elements[0].screenPx, [450, 90, 180, 60], 'physical pixels preserved in screenPx');
+  assert.deepEqual(page.elements[0].cssBounds, [200, 100, 120, 40], 'CSS box kept for CDP actions');
+  assert.equal(page.elements[1].role, 'textbox');
+  const ws = sockets.at(-1);
+  const extract = ws.sent.find((m) => m.method === 'Runtime.evaluate');
+  assert.equal(extract.params.returnByValue, true, 'DOM data comes back as JSON, not handles');
+  assert.match(extract.params.expression, /querySelectorAll/, 'only interactive elements are extracted');
+  b.close();
+}
+console.log('CDP DOM extraction tests: passed');
+
+{
+  const b = bridge();
+  await b.interactive(); // resolves mark id 1 → the page's real selector
+  const r = await b.click(1);
+  assert.deepEqual(r.bounds, [100, 200, 200, 60]);
+  assert.equal(r.x, 200, 'clicks the box centre');
+  assert.equal(r.y, 230);
+  const ws = sockets.at(-1);
+  const methods = ws.sent.map((m) => m.method);
+  assert.deepEqual(methods.filter((m) => m !== 'Runtime.evaluate').slice(0, 3), ['DOM.getDocument', 'DOM.querySelector', 'DOM.getBoxModel']);
+  assert.deepEqual(methods.slice(-2), ['Input.dispatchMouseEvent', 'Input.dispatchMouseEvent'], 'press and release');
+  assert.deepEqual(ws.sent.find((m) => m.method === 'DOM.querySelector').params.selector, '#delete');
+  b.close();
+}
+{
+  const b = bridge();
+  assert.deepEqual(await b.focus('#q'), { ok: true });
+  assert.deepEqual(await b.type('#q', 'hello'), { ok: true, chars: 5 });
+  const ws = sockets.at(-1);
+  assert.deepEqual(ws.sent.find((m) => m.method === 'Input.insertText').params, { text: 'hello' });
+  assert.equal(ws.sent.filter((m) => m.method === 'Runtime.evaluate').length, 2, 'type focuses first');
+  b.close();
+}
+{
+  const b = bridge();
+  assert.equal(await b.available(), true);
+  await b.interactive();
+  assert.equal(b.connected, true);
+  b.close();
+  assert.equal(b.connected, false);
+  assert.equal(await b.interactive(), null, 'a closed bridge never throws');
+}
+console.log('CDP click/type/focus tests: passed');
+
+// Only real web pages on the configured local debugging port may be read or acted on.
+{
+  for (const u of ['chrome://settings', 'edge://flags', 'about:blank', 'file:///C:/x.html', 'devtools://x', 'chrome-extension://x/a.html', 'javascript:alert(1)', 'data:text/html,x']) {
+    assert.equal(allowedPageUrl(u), false, `rejected: ${u}`);
+  }
+  assert.equal(allowedPageUrl('https://example.org/a'), true);
+  assert.equal(allowedPageUrl('http://localhost:3000/a'), true);
+  assert.equal(allowedWsUrl('ws://127.0.0.1:9222/devtools/page/p1', 9222), true);
+  assert.equal(allowedWsUrl('ws://localhost:9222/devtools/page/p1', 9222), true);
+  assert.equal(allowedWsUrl('ws://evil.example:9222/x', 9222), false, 'remote socket rejected');
+  assert.equal(allowedWsUrl('ws://127.0.0.1:9333/x', 9222), false, 'wrong port rejected');
+  assert.equal(allowedWsUrl('wss://127.0.0.1:9222/x', 9222), false);
+  const bad = [{ ...TARGETS[0], url: 'chrome://settings' }, { ...TARGETS[0], webSocketDebuggerUrl: 'ws://evil.example:9222/x' }, TARGETS[1]];
+  const b = createBrowserBridge({ port: 9222, fetchImpl: mockFetch(bad), WebSocketImpl: FakeWS, urlGuard: async (u) => (u.includes('blocked') ? 'Blocked' : null) });
+  assert.equal(await b.available(), false, 'no allowed targets remain');
+  assert.equal(await b.interactive(), null);
+  b.close();
+  const guarded = createBrowserBridge({ port: 9222, fetchImpl: mockFetch([{ ...TARGETS[0], url: 'https://blocked.example/a' }]), WebSocketImpl: FakeWS, urlGuard: async () => 'Blocked for safety' });
+  assert.equal(await guarded.available(), false, 'the safety guard can veto a page');
+  guarded.close();
+}
+console.log('CDP target/URL safety tests: passed');
+
+// A socket that never opens, or closes mid-command, must not hang a turn.
+{
+  class NeverOpens {
+    constructor(url) { this.url = url; this.readyState = 0; }
+    addEventListener() {}
+    send() {}
+    close() { this.readyState = 3; }
+  }
+  const b = createBrowserBridge({ port: 9222, timeoutMs: 40, fetchImpl: mockFetch(), WebSocketImpl: NeverOpens });
+  const t0 = Date.now();
+  assert.equal(await b.interactive(), null, 'open handshake times out cleanly');
+  assert.ok(Date.now() - t0 < 300, `returned in the handshake budget (${Date.now() - t0} ms)`);
+  b.close();
+}
+{
+  class DiesMidCommand {
+    constructor(url) { this.url = url; this.readyState = 1; this.sent = []; }
+    send(json) {
+      const m = JSON.parse(json); this.sent.push(m);
+      queueMicrotask(() => { if (m.method === 'DOM.getDocument') this.onclose?.(); });
+    }
+    addEventListener() {}
+    close() { this.readyState = 3; }
+  }
+  const b = createBrowserBridge({ port: 9222, timeoutMs: 200, fetchImpl: mockFetch(), WebSocketImpl: DiesMidCommand });
+  const t0 = Date.now();
+  assert.equal(await b.click(1), null, 'a close rejects the pending command instead of hanging');
+  assert.ok(Date.now() - t0 < 300, `returned promptly (${Date.now() - t0} ms)`);
+  b.close();
+}
+{
+  // Switching targets when the replaced socket's onclose arrives late must not tear down the new connection.
+  const two = [
+    TARGETS[0],
+    { id: 'p2', type: 'page', title: 'Docs', url: 'https://example.org/docs', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/p2' },
+  ];
+  const created = [];
+  class DelayedCloseWS extends FakeWS {
+    constructor(url) { super(url); created.push(this); }
+    close() {
+      this.readyState = 3;
+      queueMicrotask(() => this.onclose?.());
+    }
+  }
+  const b = createBrowserBridge({ port: 9222, fetchImpl: mockFetch(two), WebSocketImpl: DelayedCloseWS });
+  await b.interactive('cards');
+  assert.equal(created.length, 1);
+  const page2 = await b.interactive('docs');
+  assert.equal(page2.id, 'p2');
+  assert.equal(b.connected, true, 'late close of old socket does not drop new target');
+  assert.deepEqual(await b.focus('#q'), { ok: true }, 'in-flight/subsequent command on new target succeeds');
+  b.close();
+}
+{
+  // Late handshake failure on an old socket must not drop a replacement connection.
+  const two = [
+    TARGETS[0],
+    { id: 'p2', type: 'page', title: 'Docs', url: 'https://example.org/docs', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/p2' },
+  ];
+  const created = [];
+  class StallingThenFailingFirstWS extends FakeWS {
+    constructor(url) {
+      super(url);
+      created.push(this);
+      if (created.length === 1) this.readyState = 0;
+    }
+  }
+  const b = createBrowserBridge({ port: 9222, timeoutMs: 200, fetchImpl: mockFetch(two), WebSocketImpl: StallingThenFailingFirstWS });
+  const first = b.interactive('cards');
+  await new Promise((r) => setTimeout(r, 10));
+  const second = await b.interactive('docs');
+  assert.equal(second.id, 'p2');
+  assert.equal(b.connected, true);
+  // Trigger the old handshake error now that the new socket is active.
+  created[0].onerror?.(new Error('late handshake failure'));
+  assert.equal(await first, null, 'the abandoned first connect returns null');
+  assert.equal(b.connected, true, 'late failure on old handshake does not drop replacement socket');
+  assert.deepEqual(await b.focus('#q'), { ok: true });
+  b.close();
+}
+{
+  // Late handshake SUCCESS on an abandoned socket must return null and not borrow the replacement socket.
+  const two = [
+    TARGETS[0],
+    { id: 'p2', type: 'page', title: 'Docs', url: 'https://example.org/docs', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/p2' },
+  ];
+  const created = [];
+  class LateOpenFirstWS extends FakeWS {
+    constructor(url) {
+      super(url);
+      this._listeners = {};
+      created.push(this);
+      if (created.length === 1) this.readyState = 0;
+    }
+    addEventListener(type, fn) { (this._listeners[type] ??= []).push(fn); }
+    removeEventListener(type, fn) { if (this._listeners[type]) this._listeners[type] = this._listeners[type].filter((f) => f !== fn); }
+    fireOpen() { this.readyState = 1; this.onopen?.(); for (const fn of [...(this._listeners.open ?? [])]) fn(); }
+  }
+  const b = createBrowserBridge({ port: 9222, timeoutMs: 200, fetchImpl: mockFetch(two), WebSocketImpl: LateOpenFirstWS });
+  const first = b.interactive('cards');
+  await new Promise((r) => setTimeout(r, 10));
+  const second = await b.interactive('docs');
+  assert.equal(second.id, 'p2');
+  // Now the abandoned first handshake succeeds late via the registered open listener.
+  created[0].fireOpen();
+  assert.equal(await first, null, 'abandoned handshake opening late returns null instead of using p2 socket');
+  assert.equal(created[0].readyState, 3, 'abandoned socket is closed');
+  assert.equal(b.connected, true, 'replacement p2 socket remains active');
+  assert.deepEqual(await b.focus('#q'), { ok: true });
+  b.close();
+}
+{
+  // Secondary-monitor browser window: screen-local screenX/Y adds screen.availLeft/Top without double-adding global coords.
+  const b = createBrowserBridge({ port: 9222, fetchImpl: mockFetch(), WebSocketImpl: FakeWS });
+  await b.interactive();
+  const ws = sockets.at(-1);
+  const expr = ws.sent.find((m) => m.method === 'Runtime.evaluate').params.expression;
+  const evalOffset = (screenX, screenY, availLeft, availTop, width, height) => {
+    const fn = new Function('window', 'screen', 'location', 'document', 'innerWidth', 'innerHeight',
+      `const window_screenX = ${screenX}; return (${expr.replace('window.screenX', String(screenX)).replace('window.screenY', String(screenY))});`);
+    return fn(
+      { devicePixelRatio: 1.5, screenX, screenY, screen: { availLeft, availTop, width, height } },
+      { availLeft, availTop, width, height },
+      { href: 'https://example.org', pathname: '/' },
+      { title: 'T', querySelectorAll: () => [] },
+      1200, 800,
+    ).offset;
+  };
+  assert.deepEqual(evalOffset(100, 40, 1280, 0, 1280, 720), [1380, 40], 'screen-local secondary coords gain availLeft');
+  assert.deepEqual(evalOffset(1380, 40, 1280, 0, 1280, 720), [1380, 40], 'already-global coords are not double-offset');
+  assert.deepEqual(evalOffset(100, 40, -1280, 0, 1280, 720), [-1180, 40], 'left-of-primary monitor coords gain negative availLeft');
+  b.close();
+}
+console.log('CDP timeout/close tests: passed');

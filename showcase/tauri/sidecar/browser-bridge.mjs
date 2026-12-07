@@ -1,0 +1,321 @@
+// Layer A — Browser Bridge (CDP). Uses Node 24's built-in fetch and WebSocket: no new npm dependencies.
+// Reads interactive DOM elements (viewport and screen bounds, role, label, tag, selector) from a local Chrome/Edge
+// debugging port and clicks/types/focuses them directly over CDP. When no browser is listening, every call returns
+// null / unavailable instead of throwing, so the agent quietly falls back to UIA/OCR and the hands helper.
+//
+// Protocol: GET http://127.0.0.1:<port>/json/list → [{id,type,url,title,webSocketDebuggerUrl}, …].
+// Each page's WebSocket speaks CDP JSON: {id, method, params} → {id, result|error}. All reads use Runtime.evaluate;
+// clicks resolve a selector through DOM.getDocument/DOM.querySelector and dispatch real mouse events at the box centre.
+
+export const DEFAULT_CDP_PORT = 9222;
+export const CDP_HOST = '127.0.0.1';
+export const cdpBase = (port = DEFAULT_CDP_PORT) => `http://${CDP_HOST}:${Number(port) || DEFAULT_CDP_PORT}`;
+
+// Browser-internal and script/data URLs are never agent-controlled. Only real web pages may be read or acted on.
+const BAD_PAGE_SCHEME = /^(?:chrome|edge|about|file|devtools|chrome-extension|chrome-search|javascript|data|view-source|blob):/i;
+
+export function allowedPageUrl(url) {
+  try {
+    const u = new URL(String(url));
+    return !BAD_PAGE_SCHEME.test(u.protocol) && (u.protocol === 'http:' || u.protocol === 'https:');
+  } catch { return false; }
+}
+
+/** CDP sockets must stay on this machine and on the configured debugging port. */
+export function allowedWsUrl(ws, port = DEFAULT_CDP_PORT) {
+  try {
+    const u = new URL(String(ws));
+    const p = Number(port) || DEFAULT_CDP_PORT;
+    return u.protocol === 'ws:' && ['127.0.0.1', 'localhost'].includes(u.hostname.toLowerCase()) && Number(u.port) === p;
+  } catch { return false; }
+}
+
+const INTERACTIVE = 'a,button,input,select,textarea,summary,[role],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
+
+// The page-side function, kept as source so Runtime.evaluate can return by value (no CDP object handles).
+const EXTRACT = `(() => {
+  const visible = (e) => { const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+    return r.width > 1 && r.height > 1 && s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) > 0; };
+  const label = (e) => (e.getAttribute('aria-label') || e.getAttribute('title') || e.getAttribute('placeholder') || e.value || e.innerText || e.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+  const role = (e) => e.getAttribute('role') || ({ A: 'link', BUTTON: 'button', INPUT: e.type === 'checkbox' ? 'checkbox' : 'textbox', SELECT: 'combobox', TEXTAREA: 'textbox', SUMMARY: 'button' }[e.tagName] || e.tagName.toLowerCase());
+  const selector = (e) => {
+    if (e.id && /^[A-Za-z][\\w-]*$/.test(e.id)) return '#' + e.id;
+    const parts = []; let n = e;
+    while (n && n.nodeType === 1 && parts.length < 5) {
+      let p = n.tagName.toLowerCase();
+      if (n.id && /^[A-Za-z][\\w-]*$/.test(n.id)) { parts.unshift('#' + n.id); break; }
+      const same = n.parentElement ? [...n.parentElement.children].filter((x) => x.tagName === n.tagName) : [];
+      if (same.length > 1) p += ':nth-of-type(' + (same.indexOf(n) + 1) + ')';
+      parts.unshift(p); n = n.parentElement;
+    }
+    return parts.join(' > ');
+  };
+  const els = [...document.querySelectorAll(${JSON.stringify(INTERACTIVE)})].filter(visible).slice(0, 200);
+  const sx = window.screenX || 0, sy = window.screenY || 0;
+  const al = window.screen?.availLeft || 0, at = window.screen?.availTop || 0;
+  const sw = window.screen?.width || 0, sh = window.screen?.height || 0;
+  // Some browsers/platforms report screenX/Y relative to the current screen instead of the virtual desktop.
+  // When screen.availLeft/Top places this screen off the primary origin and screenX/Y lies inside [0, sw/sh)
+  // outside [availLeft, availLeft + sw), add the screen's virtual-desktop origin without double-adding global coords.
+  const gx = al && sx >= 0 && (!sw || (sx < sw && !(sx >= al && sx < al + sw))) ? al + sx : sx;
+  const gy = at && sy >= 0 && (!sh || (sy < sh && !(sy >= at && sy < at + sh))) ? at + sy : sy;
+  return {
+    url: location.href, title: document.title, dpr: window.devicePixelRatio || 1,
+    offset: [gx, gy],
+    screenOrigin: [al, at],
+    viewport: [innerWidth, innerHeight],
+    elements: els.map((e, i) => {
+      const r = e.getBoundingClientRect();
+      return { id: i + 1, tag: e.tagName.toLowerCase(), role: role(e), label: label(e),
+        bounds: [r.left, r.top, r.width, r.height], selector: selector(e),
+        disabled: !!e.disabled || e.getAttribute('aria-disabled') === 'true' };
+    }),
+  };
+})()`;
+
+/**
+ * A CDP bridge. `fetchImpl`, `WebSocketImpl`, `port` and `timeoutMs` are injectable so tests run offline.
+ */
+export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketImpl = null, timeoutMs = 3000, now = () => Date.now(), urlGuard = null } = {}) {
+  const get = fetchImpl || ((...a) => fetch(...a));
+  const WS = WebSocketImpl || (() => WebSocket);
+  const portOf = () => Number(port ?? process.env.JARVIS_CDP_PORT ?? DEFAULT_CDP_PORT) || DEFAULT_CDP_PORT;
+  let socket = null, pending = new Map(), seq = 0, closed = false, disposed = false, selectorsById = new Map(), connectedTarget = null;
+
+  const targetsUrl = () => `${cdpBase(portOf())}/json/list`;
+  const drop = () => {
+    const old = socket; socket = null; connectedTarget = null;
+    for (const p of pending.values()) p.reject(Object.assign(new Error('CDP bridge closed'), { name: 'AbortError' }));
+    pending = new Map();
+    try { old?.close?.(); } catch { /* already gone */ }
+  };
+  /** Terminal shutdown: a closed bridge never silently reconnects behind the caller's back. */
+  const close = () => { disposed = true; drop(); };
+
+  async function targets() {
+    if (disposed) return null;
+    try {
+      const r = await get(targetsUrl(), { signal: AbortSignal.timeout(timeoutMs) });
+      if (!r?.ok) return null;
+      const list = await r.json();
+      if (!Array.isArray(list)) return null;
+      const pages = list.filter((t) => t?.type === 'page' && allowedPageUrl(t.url) && allowedWsUrl(t.webSocketDebuggerUrl, portOf()))
+        .map((t) => ({ id: t.id, title: t.title ?? '', url: t.url ?? '', ws: t.webSocketDebuggerUrl }));
+      if (!pages.length || typeof urlGuard !== 'function') return pages;
+      const allowed = [];
+      for (const p of pages) {
+        try { if (!(await urlGuard(p.url))) allowed.push(p); } catch { /* a guard that fails blocks the page */ }
+      }
+      return allowed;
+    } catch { return null; }
+  }
+
+  async function connect(target) {
+    if (disposed) return null;
+    if (socket && target && socket.__jarvisTarget === target.id) return socket;
+    drop(); closed = false;
+    // Never attach to a browser-internal page or a socket outside the configured local debugging port.
+    if (!target?.ws || !allowedPageUrl(target.url) || !allowedWsUrl(target.ws, portOf())) return null;
+    let ws = null;
+    try {
+      ws = new (typeof WS === 'function' ? WS : WebSocket)(target.ws);
+      ws.__jarvisTarget = target.id;
+      const failPending = (why) => {
+        if (ws !== socket) return; // a replaced/dropped socket closing later must never clear the new connection
+        for (const p of pending.values()) { clearTimeout(p.t); p.reject(new Error(why)); }
+        pending.clear(); socket = null; connectedTarget = null;
+      };
+      ws.onmessage = (ev) => {
+        if (ws !== socket) return;
+        let m; try { m = JSON.parse(ev.data); } catch { return; }
+        if (m.id == null) return; // events are not replies
+        const p = pending.get(m.id);
+        if (!p) return;
+        pending.delete(m.id);
+        clearTimeout(p.t);
+        if (m.error) p.reject(Object.assign(new Error(m.error.message || 'CDP error'), { cdp: m.error }));
+        else p.resolve(m.result ?? {});
+      };
+      const onError = (e) => failPending(String(e?.message ?? 'CDP socket error'));
+      ws.onerror = onError;
+      ws.onclose = () => failPending('CDP socket closed'); // a command in flight must not hang on a dead socket
+      socket = ws; connectedTarget = target;
+      if (ws.readyState === 1 && ws.send) return ws;
+      // Bound the open handshake: a browser that accepts the TCP socket but never opens must not stall a turn.
+      await new Promise((resolve, reject) => {
+        let done = false;
+        const finish = (err) => {
+          if (done) return; done = true;
+          clearTimeout(timer);
+          try { ws.removeEventListener?.('open', opened); ws.removeEventListener?.('error', errored); } catch { /* no listeners */ }
+          if (ws.onopen === opened) ws.onopen = null;
+          if (ws.onerror === errored) ws.onerror = onError;
+          if (err) { failPending(String(err?.message ?? 'CDP open failed')); reject(err); }
+          else resolve();
+        };
+        const opened = () => finish(null);
+        const errored = (e) => finish(e);
+        const timer = setTimeout(() => { try { ws.close?.(); } catch {} finish(Object.assign(new Error('CDP open timed out'), { name: 'TimeoutError' })); }, timeoutMs);
+        if (typeof ws.addEventListener === 'function') { ws.addEventListener('open', opened, { once: true }); ws.addEventListener('error', errored, { once: true }); }
+        else { ws.onopen = opened; ws.onerror = errored; }
+      });
+      if (ws !== socket) { try { ws.close?.(); } catch {} return null; }
+      return ws;
+    } catch { if (ws === socket) drop(); return null; }
+  }
+
+  /** Before any action, make sure the connected page is still an allowed target and the socket is live. */
+  async function safe() {
+    if (disposed || !socket || !connectedTarget) return false;
+    const list = await targets();
+    if (!list?.some((t) => t.id === connectedTarget.id && t.ws === connectedTarget.ws && t.url === connectedTarget.url)) {
+      drop();
+      return false;
+    }
+    return true;
+  }
+
+  async function send(method, params = {}) {
+    if (!socket || closed) return null;
+    const id = ++seq;
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => { pending.delete(id); reject(Object.assign(new Error(`CDP ${method} timed out`), { name: 'TimeoutError' })); }, timeoutMs);
+      pending.set(id, { resolve, reject, t });
+      try { socket.send(JSON.stringify({ id, method, params })); }
+      catch (e) { clearTimeout(t); pending.delete(id); reject(e); }
+    });
+  }
+
+  /** Connect on first use, so click/focus/type work without an explicit interactive() call. */
+  async function ensure(target = null) {
+    if (disposed) return null;
+    if (socket && !closed && (!target || socket.__jarvisTarget === target.id)) return socket;
+    const list = await targets();
+    if (!list?.length) return null;
+    return connect(target && typeof target === 'object' ? target : list[0]);
+  }
+
+  async function evaluate(expression) {
+    const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, userGesture: true });
+    if (r?.exceptionDetails) return null;
+    return r?.result?.value ?? null;
+  }
+
+  async function interactive(target = null) {
+    const list = await targets();
+    if (!list?.length) return null;
+    const page = target && typeof target === 'object' ? target
+      : list.find((t) => (typeof target === 'number' ? t.id === String(target) : String(t.url ?? '').includes(String(target)))) ?? list[0];
+    const conn = await connect(page);
+    if (!conn) return null;
+    const data = await evaluate(EXTRACT);
+    if (conn !== socket) return null;
+    if (!data || !Array.isArray(data.elements)) return null;
+    selectorsById = new Map(data.elements.map((e) => [e.id, e.selector]));
+    const [ox, oy] = data.offset ?? [0, 0], dpr = data.dpr || 1;
+    return {
+      id: page.id, title: page.title, url: page.url, dpr,
+      viewport: data.viewport ?? [0, 0], offset: data.offset ?? [0, 0],
+      elements: data.elements.map((e) => ({
+        ...e,
+        // Both getBoundingClientRect() and window.screenX/Y are CSS/DIP coordinates (= global screen points used by
+        // UIA, OCR and pen.js). Keep physical pixels in screenPx and viewport CSS in cssBounds for CDP actions.
+        cssBounds: [...e.bounds],
+        screen: [e.bounds[0] + ox, e.bounds[1] + oy, e.bounds[2], e.bounds[3]],
+        screenPx: [(e.bounds[0] + ox) * dpr, (e.bounds[1] + oy) * dpr, e.bounds[2] * dpr, e.bounds[3] * dpr],
+      })),
+    };
+  }
+
+  async function nodeFor(selector) {
+    const doc = await send('DOM.getDocument', { depth: 0, pierce: true });
+    const root = doc?.root?.nodeId;
+    if (!root) return null;
+    const found = await send('DOM.querySelector', { nodeId: root, selector });
+    return found?.nodeId ?? null;
+  }
+
+  async function boxFor(idOrSelector) {
+    if (!(await ensure())) return null;
+    const sel = typeof idOrSelector === 'number'
+      ? (selectorsById.get(idOrSelector) ?? `[data-jarvis-cdp="${idOrSelector}"]`) : idOrSelector;
+    let node = await nodeFor(sel);
+    if (!node && typeof idOrSelector !== 'number') return null;
+    const model = await send('DOM.getBoxModel', { nodeId: node });
+    const q = model?.model?.content ?? model?.model?.border;
+    if (!Array.isArray(q) || q.length < 8) return null;
+    const xs = [q[0], q[2], q[4], q[6]], ys = [q[1], q[3], q[5], q[7]];
+    const x = Math.min(...xs), y = Math.min(...ys);
+    return [x, y, Math.max(...xs) - x, Math.max(...ys) - y];
+  }
+
+  const mouse = (type, x, y) => send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+
+  async function click(idOrSelector) {
+    if (!(await ensure()) || !(await safe())) return null;
+    const box = await boxFor(idOrSelector);
+    if (!box) return null;
+    const x = box[0] + box[2] / 2, y = box[1] + box[3] / 2;
+    const down = await mouse('mousePressed', x, y);
+    if (!down) return null;
+    await mouse('mouseReleased', x, y);
+    return { ok: true, x, y, bounds: box };
+  }
+
+  async function focus(idOrSelector) {
+    if (!(await ensure()) || !(await safe())) return null;
+    const sel = typeof idOrSelector === 'number'
+      ? (selectorsById.get(idOrSelector) ?? `[data-jarvis-cdp="${idOrSelector}"]`) : idOrSelector;
+    const r = await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) return false; e.focus(); return true; })()`);
+    return r === true ? { ok: true } : null;
+  }
+
+  async function type(idOrSelector, text) {
+    if (!(await ensure()) || !(await safe()) || !(await focus(idOrSelector))) return null;
+    const r = await send('Input.insertText', { text: String(text ?? '') });
+    return r ? { ok: true, chars: String(text ?? '').length } : null;
+  }
+
+  const selOf = (idOrSelector) => typeof idOrSelector === 'number'
+    ? (selectorsById.get(idOrSelector) ?? `[data-jarvis-cdp="${idOrSelector}"]`) : idOrSelector;
+
+  /** Replace a field's existing value (select-all first) and fire the events a user typing would fire. */
+  async function fill(idOrSelector, text) {
+    if (!(await ensure()) || !(await safe()) || !(await focus(idOrSelector))) return null;
+    const sel = JSON.stringify(selOf(idOrSelector));
+    const ready = await evaluate(`(() => { const e=document.querySelector(${sel}); if(!e) return false; e.focus();
+      if (e.select) e.select(); else if (e.setSelectionRange) e.setSelectionRange(0, String(e.value ?? '').length);
+      else if (e.isContentEditable) document.execCommand?.('selectAll'); return true; })()`);
+    if (!ready) return null;
+    const r = await send('Input.insertText', { text: String(text ?? '') });
+    if (!r) return null;
+    await evaluate(`(() => { const e=document.querySelector(${sel}); if(!e) return false;
+      e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); return true; })()`);
+    return { ok: true, chars: String(text ?? '').length };
+  }
+
+  /** Pick an option in a <select> or an ARIA listbox and fire input/change so the page sees a real choice. */
+  async function choose(idOrSelector, option) {
+    if (!(await ensure()) || !(await safe())) return null;
+    const sel = JSON.stringify(selOf(idOrSelector)), want = JSON.stringify(String(option ?? ''));
+    const r = await evaluate(`(() => { const e=document.querySelector(${sel}); if(!e) return false; const want=${want};
+      if (e.tagName === 'SELECT') { const o=[...e.options].find(o=>o.text.trim()===want||o.value===want); if(!o) return false; e.value=o.value; }
+      else { const o=[...e.querySelectorAll('[role=option],option')].find(o=>(o.textContent||'').trim()===want); if(!o) return false; o.click?.(); }
+      e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); return true; })()`);
+    return r === true ? { ok: true, option: String(option ?? '') } : null;
+  }
+
+  // A stalled/closed socket rejects in-flight CDP calls; public methods stay null-returning so list_marks and
+  // act_on_mark can fall back to UIA/OCR without special-casing a transport error.
+  const guarded = (fn) => async (...args) => { try { return await fn(...args); } catch { return null; } };
+  return {
+    port: portOf, targets, interactive: guarded(interactive), click: guarded(click), focus: guarded(focus),
+    type: guarded(type), fill: guarded(fill), choose: guarded(choose), close,
+    /** Drop the socket and use the (possibly changed) port again, without retiring the bridge. */
+    reset: () => { drop(); closed = false; disposed = false; selectorsById = new Map(); },
+    available: async () => !!(await targets())?.length,
+    get connected() { return !!socket; },
+  };
+}
+
+export default createBrowserBridge;

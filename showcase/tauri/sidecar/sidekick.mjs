@@ -40,7 +40,7 @@ import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream, ThoughtFilter } from './reply.mjs';
 import { downloadModel, isReady, modelDir, sizeLabel, totalBytes } from './voicemodel.mjs';
-import { SLOW_TOOLS, copyText, createTools, expand, fitImage, imageBlock, oneYesNoAtATime, winOpen } from './tools.mjs';
+import { SLOW_TOOLS, copyText, createTools, expand, fitImage, guardFetch, imageBlock, oneYesNoAtATime, winOpen } from './tools.mjs';
 import { describeMarks } from './marks.mjs';
 import { faviconFor } from './draw.mjs';
 import { QUESTIONS, openNote, answerTurn, wantsSkip, endsChat, splitTurn, plain, stripNote, tourBeats, goalFrom, showcaseBeats } from './intro.mjs';
@@ -62,6 +62,8 @@ import { canCircle, canSnap, cleanMics, highlightChord, highlightChords, talkCho
 import { openAuth, accountKeys, fallbackModel, keyCards, keyKinds, seesImages, signInCards } from './providers.mjs';
 import { OLLAMA, PROVIDER_PRESETS, connectLocal, contextNote, createGatewayFetch, downNote, forgetLocal, isSmallModel, newServer, noModelsNote, serverFor, serverList, syncLocal as syncServers, withWindow } from './local.mjs';
 import { createDecisionLayer, DECISION_MODEL } from './decision.mjs';
+import { createBrowserBridge } from './browser-bridge.mjs';
+import { createSom } from './som.mjs';
 import { activityLogs, buildReport, redact, reportDir, reportName, reveal, run, scrubConfig, tail } from './diagnostics.mjs';
 import { detailsText, explain } from './errors.mjs';
 import { aboutJarvis } from './about.mjs';
@@ -158,6 +160,9 @@ const DEFAULTS = {
   clickConfidenceThreshold: 0.75, // below this, a click is highlighted and confirmed instead of taken
   safetyBlockThreshold: 0.70, // at or above it, a risky action needs an explicit yes even with Skip Allow on
   ambientSpeechThreshold: 0.65, // confidence needed to treat overheard speech as a request
+  pointAndSpeak: false, // add the words/control under the pointer to the request (Point & Speak)
+  postClickVerify: false, // check a compact noul after a mark click that changed nothing on screen
+  cdpPort: 9222, // local Chrome/Edge DevTools port for the browser bridge (JARVIS_CDP_PORT overrides)
 };
 const LINUX = process.platform === 'linux';
 // Linux: "x11" or "wayland" (the app says which). Wayland keeps apps from seeing the pointer over other apps and
@@ -737,6 +742,10 @@ const decisionLayer = createDecisionLayer({
   model: () => config.decisionModel ?? DECISION_MODEL,
   getKey: decisionKey,
 });
+// Layer A/B: one CDP bridge per sidecar and one ephemeral mark set, shared by the chat's tools.
+const browserBridge = createBrowserBridge({ port: () => config.cdpPort ?? process.env.JARVIS_CDP_PORT ?? 9222, urlGuard: guardFetch });
+const guiMarks = createSom({ bridge: browserBridge });
+let lastCursorContext = '';
 const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn } = createTools({
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
   firedReminders: () => firedReminders,
@@ -760,6 +769,9 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn 
     layer: () => decisionLayer,
     threshold: () => clampThreshold(config.safetyBlockThreshold),
   },
+  som: guiMarks, browserBridge,
+  clickConfidence: () => clampThreshold(config.clickConfidenceThreshold, 0.75),
+  postClickVerify: () => !!config.postClickVerify,
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
   skills: { changed: () => panel(), used: (s) => { skillsUsed.add(s.slug); } },
   // web_search's side search runs on the chat's own Anthropic sign-in; other providers use the keyless engines.
@@ -789,6 +801,7 @@ const agents = createAgents({
     // Background/operator agents get the same prompt-injection, destructive and exfiltration gate as the chat.
     // The layer itself stays in this process; the worker asks for the key over IPC when it needs one.
     decision: { enabled: () => config.decisionLayer !== false, model: () => config.decisionModel ?? DECISION_MODEL, threshold: () => clampThreshold(config.safetyBlockThreshold), key: decisionKey },
+    cdpPort: () => config.cdpPort ?? 9222, clickConfidence: () => clampThreshold(config.clickConfidenceThreshold, 0.75), postClickVerify: () => !!config.postClickVerify,
     open: (p) => (process.platform === 'win32' ? winOpen(p) : new Promise((r) => execFile(MAC ? 'open' : 'xdg-open', [p], () => r()))),
     reveal: async (p) => reveal(p),
   },
@@ -942,7 +955,7 @@ const livePrompt = (context = '', { live = false } = {}) => {
   if (!live) lastFactIds = facts.map((f) => f.id);
   const open = commitmentsText(), done = doneTodayText(), working = agents.liveText(), scheduled = jobsText(fmtWhen), learned = skillIndex(), linked = mcp.liveText();
   const turn = `Live state (current as of this moment):
-${frontNow ? `${frontNow}\n` : ''}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow File Edits & Commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
+${frontNow ? `${frontNow}\n` : ''}${config.pointAndSpeak && lastCursorContext ? `${lastCursorContext}\n` : ''}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow File Edits & Commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
 ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? `; ${circleHow()}` : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Jarvis app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
   const memory = `${open ? `Open commitments:\n${open}` : 'No open commitments.'}${done ? `\nDone today (ticked off on the list or by you; still shown struck through until midnight):\n${done}` : ''}
@@ -1509,15 +1522,29 @@ const stir = desk.stir;
 // Live mode (livecall.mjs): a tap of the talk chord opens a Gemini Live call with this same prompt and these same
 // tools; Classic never makes one. The key is the Gemini voice key (or the Model page's Gemini key).
 const liveSystem = () => { const l = livePrompt('', { live: true }); return `${system()}\n\n${l.turn}\n${l.memory}`; };
+let cursorSeq = 0;
+async function refreshCursorContext() {
+  const seq = ++cursorSeq;
+  lastCursorContext = ''; // never leak an earlier turn's cursor context while a new read is in flight
+  if (!config.pointAndSpeak) return '';
+  try {
+    const ctx = await tools.cursorContext?.() ?? '';
+    if (seq === cursorSeq && config.pointAndSpeak) lastCursorContext = ctx;
+  } catch {
+    if (seq === cursorSeq) lastCursorContext = '';
+  }
+  return lastCursorContext;
+}
 const liveCall = createLiveCall({
   makeBrain: async (emit) => {
+    await refreshCursorContext();
     const [key] = await voiceKey('gemini').catch(() => [null]);
     return createLiveBrain({ emit, key, model: liveModelOf(config), voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId });
   },
   ui, send, ask, anim: (name) => anim(name),
   toClassic: () => switchVoiceMode('classic'),
   hangUpHint: () => (HOTKEYS_OK && (keys().talk || keys().talkKey) ? `tap ${talkWords()} or Esc to hang up` : 'Esc to hang up'),
-  newTurn: startRequest,
+  newTurn: () => { const n = startRequest(); refreshCursorContext().catch(() => {}); return n; },
   log: logLine,
   inkStarted: (id, seg) => ink.started(id, seg),
   cutIn: MAC ? undefined : null,
@@ -1528,6 +1555,9 @@ const liveCall = createLiveCall({
 // news: the agent ids this system turn passes on.
 const snoozeListenOn = () => VOICE_OK && !!config.voice && !!config.snoozeListen && (voiceReady() || needsCloudStt()) && !intro;
 async function prompt(text, image = null, note = '', byVoice = false, news = null, listenAfter = false) {
+  // Point & Speak: one compact context read per request (also in Live turns), never a screen capture or cursor move.
+  // Never query the helper or inject a context block when Point & Speak is off, in Classic or Live turns.
+  await refreshCursorContext();
   // What they said, word for word, for the handoffs below (a heavy model, a background agent). System lines aren't theirs.
   turnWords = news || intro || String(text).startsWith('(') ? '' : String(text);
   nextMessageLearn(turnWords);
@@ -2441,7 +2471,10 @@ function panelState() {
       on: config.decisionLayer !== false, model: config.decisionModel ?? DECISION_MODEL,
       safety: decisionLevel('safety', config.safetyBlockThreshold),
       click: decisionLevel('click', config.clickConfidenceThreshold),
+      clickValue: clampThreshold(config.clickConfidenceThreshold, 0.75),
       ambient: decisionLevel('ambient', config.ambientSpeechThreshold),
+      pointAndSpeak: !!config.pointAndSpeak, postClickVerify: !!config.postClickVerify, cdpPort: Number(config.cdpPort) || 9222,
+      browser: browserBridge.connected,
     },
     lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
     login: login.supported ? { on: login.on } : null,
@@ -2811,6 +2844,15 @@ async function onMenu(id, via) {
   } else if (id === 'decisionlayer') {
     config.decisionLayer = config.decisionLayer === false; saveConfig(); menu();
     say(config.decisionLayer ? 'Quick decision checks are on.' : 'Quick decision checks are off; I fall back to the usual safety rules.', config.decisionLayer ? 'determined' : 'happy');
+  } else if (id === 'pointandspeak') {
+    config.pointAndSpeak = !config.pointAndSpeak; saveConfig(); menu();
+    say(config.pointAndSpeak ? 'Point and Speak is on: I will notice what your pointer is over.' : 'Point and Speak is off.', config.pointAndSpeak ? 'determined' : 'happy');
+  } else if (id === 'postclickverify') {
+    config.postClickVerify = !config.postClickVerify; saveConfig(); menu();
+    say(config.postClickVerify ? 'I will check a click that changed nothing.' : 'Post-click checks are off.', 'determined');
+  } else if (id.startsWith('cdpport:')) {
+    const n = Number(id.slice(8));
+    if (Number.isInteger(n) && n > 0 && n <= 65535) { config.cdpPort = n; saveConfig(); browserBridge.reset(); menu(); say(`Browser bridge port is ${n}.`, 'determined'); }
   } else if (id.startsWith('decisionmodel:')) {
     const m = id.slice(14);
     if (m === DECISION_MODEL || m === `models/${DECISION_MODEL}`) { config.decisionModel = DECISION_MODEL; saveConfig(); menu(); }
@@ -3078,6 +3120,9 @@ async function onGuide(m) {
   else if (m.type === 'ob_files') ob({ kind: 'files', status: await filesStatus(!!m.request) });
   else if (m.type === 'set_actions') { config.allowActions = !!m.on; agents.setAllow(config.allowActions); saveConfig(); menu(); obState(); }
   else if (m.type === 'set_decisionlayer') { config.decisionLayer = !!m.on; saveConfig(); menu(); obState(); }
+  else if (m.type === 'set_pointandspeak') { config.pointAndSpeak = !!m.on; saveConfig(); menu(); obState(); }
+  else if (m.type === 'set_postclickverify') { config.postClickVerify = !!m.on; saveConfig(); menu(); obState(); }
+  else if (m.type === 'set_cdpport') { const n = Number(m.port); if (Number.isInteger(n) && n > 0 && n <= 65535) { config.cdpPort = n; browserBridge.reset(); saveConfig(); menu(); obState(); } }
   else if (m.type === 'set_login') setLogin(!!m.on);
   else if (m.type === 'ob_brain') obBrain(m);
   else if (m.type === 'ob_lite') { config.lite = !!m.on; saveConfig(); agentStale = true; menu(); obState(); }
@@ -3132,7 +3177,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     ui({ kind: 'look', look: config.look ?? DEFAULT_LOOK });
     if (config.onboarded) ui({ kind: 'greet' });
     agents.sync();
-  } else if (m.type?.startsWith('ob_') || m.type?.startsWith('chat_') || m.type === 'set_keys' || m.type === 'set_actions' || m.type === 'set_decisionlayer' || m.type === 'set_login' || m.type === 'keybind_error') onGuide(m).catch((e) => console.error('guide', e));
+  } else if (m.type?.startsWith('ob_') || m.type?.startsWith('chat_') || m.type === 'set_keys' || m.type === 'set_actions' || m.type === 'set_decisionlayer' || m.type === 'set_pointandspeak' || m.type === 'set_postclickverify' || m.type === 'set_cdpport' || m.type === 'set_login' || m.type === 'keybind_error') onGuide(m).catch((e) => console.error('guide', e));
   else if (m.type?.startsWith('voice')) onVoice(m);
   else if (m.type === 'snap') areaSnap();
   else if (m.type === 'highlight') { if (voiceModeOf(config) !== 'live') onHighlight(m.area); else if (typeof m.area?.file === 'string') fs.unlink(m.area.file).catch(() => {}); }

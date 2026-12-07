@@ -80,6 +80,15 @@
       cur = null;
     } else if (m.ev === 'drop' && cur) { fade(cur, 350); cur = null; }
     else if (m.ev === 'fade') { cur = null; for (const s of strokes) if (s.fadeAt == null) fade(s, 450, (+m.after || 0) * 1000); }
+    else if (m.ev === 'preview' && Array.isArray(m.bounds) && m.bounds.length === 4) {
+      // A short target ring before a low-confidence/agent click: global screen points, drawn only on this
+      // overlay canvas (never on the user's screen content), gone after ~200 ms.
+      canvas();
+      const [x, y, w, h] = m.bounds, [lx, ly] = loc(x, y);
+      const cx = lx + w / 2, cy = ly + h / 2, rx = Math.max(10, w / 2 + 7), ry = Math.max(10, h / 2 + 7), pts = [];
+      for (let i = 0; i <= 32; i++) { const a = (i / 32) * Math.PI * 2; pts.push([cx + Math.cos(a) * rx, cy + Math.sin(a) * ry]); }
+      strokes.push({ pts, closed: true, fadeAt: performance.now() + Math.max(80, +m.ms || 200), fadeMs: reducedMQ.matches ? 120 : 180 });
+    }
     redraw();
   };
 })();

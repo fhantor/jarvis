@@ -98,6 +98,18 @@ const safe = fakeLayer({ injection: no(0.9), destructive: no(0.9), exfiltration:
   assert.equal((await decisionGate({ untrustedText: 'page', decision: layer, threshold: 0.6 })).level, ASK);
   assert.equal((await decisionGate({ untrustedText: 'page', decision: layer, threshold: NaN })).level, SAFE);
 }
+{
+  // A mark's page URL and element words are part of the checked surface, not invisible to the gate.
+  let seen = '';
+  const spy = { decide: async (o) => { seen = String(o.input?.text ?? ''); return { answers: { injection: no(0.9), destructive: no(0.9), exfiltration: no(0.9) } }; } };
+  await decisionGate({
+    kind: 'act_on_mark', untrustedText: '',
+    action: { url: 'https://example.org/cards', marks: [{ url: 'https://example.org/cards', role: 'button', label: 'Delete card' }] },
+    decision: spy, threshold: 0.7,
+  });
+  assert.match(seen, /example\.org\/cards/, 'the page URL reaches the Decision Layer');
+  assert.match(seen, /Delete card/, 'the element label reaches the Decision Layer');
+}
 console.log('decision gate tests: passed');
 
 // ---- tools.mjs: a risk gate asks even when Skip Allow is on ----

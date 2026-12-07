@@ -84,8 +84,10 @@ fn main() {
 fn windows_main(cmd: &str, args: &[String]) -> ! {
     use logic::{app_matches, whole_match};
     use win::{no_window, resolve, win_info, windows};
+    use windows::Win32::Foundation::POINT;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -138,11 +140,11 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
             let (shot, mut o) = if target == "screen" {
                 let m = win::primary();
                 let Some(s) = capture::grab_screen(m.px) else { fail("Screen capture failed.") };
-                (s, json!({ "ok": true, "file": file, "what": "screen", "bounds": m.pt().ints() }))
+                (s, json!({ "ok": true, "file": file, "what": "screen", "bounds": m.pt().ints(), "mon": win::mon_index_for_px(m.px.left, m.px.top) }))
             } else {
                 let Some(w) = resolve(target) else { fail(&no_window(target)) };
                 let Some((s, _)) = capture::grab_window(win::hwnd(w.id)) else { fail("Window capture failed.") };
-                (s, json!({ "ok": true, "file": file, "window": win_info(&w) }))
+                (s, json!({ "ok": true, "file": file, "window": win_info(&w), "mon": win::mon_index_for_hwnd(win::hwnd(w.id)) }))
             };
             match capture::save(&shot, file, max, 85) {
                 Ok(px) => o["pixels"] = json!(px),
@@ -166,12 +168,43 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
             let tree = uia::Tree::of_window(&w);
             let items: Vec<Value> = tree.walk(w.r, 260).into_iter().map(|c| c.1).collect();
             // ui <target> controls: just the controls (to re-find ids before acting), without the page's text.
+            let mon = win::mon_index_for_hwnd(win::hwnd(w.id));
             if arg(2) == Some("controls") {
-                out(json!({ "ok": true, "window": win_info(&w), "controls": items }));
+                out(json!({ "ok": true, "window": win_info(&w), "controls": items, "mon": mon }));
             }
             let (on, off) = tree.scan_text(w.r);
+            // Text hits with bounds for Set-of-Mark (page_text below is the model-facing string list, no boxes).
+            // scan_text returns (y, x, text) in screen points; the width is an estimate from the glyph count.
+            let ocr: Vec<Value> = on.iter().take(120).map(|(y, x, t)| json!({
+                "text": t, "bounds": [*x, *y, (t.chars().count().min(120) as f64 * 7.2).max(8.0), 16.0]
+            })).collect();
             let note = if items.is_empty() { "This app shares no controls. Use a screenshot plus click at coordinates instead." } else { "" };
-            out(json!({ "ok": true, "window": win_info(&w), "controls": items, "texts": logic::page_text(on, 5000), "elsewhere": logic::offscreen_text(off, 4000), "note": note }))
+            out(json!({ "ok": true, "window": win_info(&w), "controls": items, "texts": logic::page_text(on, 5000), "ocr": ocr, "elsewhere": logic::offscreen_text(off, 4000), "note": note, "mon": mon }))
+        }
+        "cursor" | "context_at_cursor" => {
+            // Point & Speak: the pointer in screen points (DPI-aware), plus the controls nearest to it in the
+            // window in front. The nearest-box math lives in logic.rs so cargo test checks it off Windows.
+            let mut p = POINT::default();
+            unsafe { let _ = GetCursorPos(&mut p); }
+            let pt = win::px_to_pt(windows::Win32::Foundation::RECT { left: p.x, top: p.y, right: p.x + 1, bottom: p.y + 1 });
+            let (x, y) = (pt.x, pt.y);
+            let w = resolve("front");
+            let mut near: Vec<Value> = vec![];
+            if let Some(w) = &w {
+                if x >= w.r.x && y >= w.r.y && x <= w.r.max_x() && y <= w.r.max_y() {
+                    let tree = uia::Tree::of_window(w);
+                    let items: Vec<(logic::Rect, Value)> = tree.walk(w.r, 260).into_iter().filter_map(|(_, c)| {
+                        let b = c.get("bounds")?.as_array()?;
+                        if b.len() < 4 { return None; }
+                        Some((logic::Rect::new(b[0].as_f64()?, b[1].as_f64()?, b[2].as_f64()?, b[3].as_f64()?), c))
+                    }).collect();
+                    let rects: Vec<logic::Rect> = items.iter().map(|(r, _)| *r).collect();
+                    near = logic::nearby_indices((x, y), &rects, 140.0, 8).into_iter().map(|i| items[i].1.clone()).collect();
+                }
+            }
+            out(json!({ "ok": true, "x": x, "y": y, "px": [p.x, p.y], "mon": win::mon_index_for_px(p.x, p.y),
+                "app": w.as_ref().map(|w| w.app.clone()).unwrap_or_default(),
+                "title": w.as_ref().map(|w| w.title.clone()).unwrap_or_default(), "near": near }))
         }
         "locate-control" => {
             let (Some(w), Some(id)) = (arg(1).and_then(resolve), arg(2).and_then(|s| s.parse::<usize>().ok())) else { fail("usage: locate-control <target> <id>") };

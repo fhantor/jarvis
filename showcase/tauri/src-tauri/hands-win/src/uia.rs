@@ -96,9 +96,13 @@ impl Units {
         if r.right <= r.left || r.bottom <= r.top {
             return None;
         }
-        let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-        let s = self.0.iter().find(|m| cx >= m.px.left && cx < m.px.right && cy >= m.px.top && cy < m.px.bottom).or(self.0.iter().find(|m| m.primary)).map_or(1.0, |m| m.scale);
-        Some(Rect::new(r.left as f64 / s, r.top as f64 / s, (r.right - r.left) as f64 / s, (r.bottom - r.top) as f64 / s))
+        // The shared per-monitor transform picks the scale from the physical rect, not from an overlapping
+        // point rectangle (100% + 150% side by side), so the control bounds stay exact.
+        let layout = DpiLayout::new(self.0.iter().map(Mon::dpi).collect());
+        layout.rect_px_to_pt(r.left, r.top, r.right, r.bottom).or_else(|| {
+            let s = self.0.iter().find(|m| m.primary).map_or(1.0, |m| m.scale);
+            Some(Rect::new(r.left as f64 / s, r.top as f64 / s, (r.right - r.left) as f64 / s, (r.bottom - r.top) as f64 / s))
+        })
     }
 }
 

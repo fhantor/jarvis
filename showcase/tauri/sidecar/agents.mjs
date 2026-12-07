@@ -21,7 +21,7 @@ const returnsOf = (a) => (RETURNS.includes(a?.returns) ? a.returns : DEFAULT_RET
 // the exception: a long task in other apps, handed over from a Live call, with the chat's own screen tools (their
 // allowActions and Allow prompts come with them, through agentrun.mjs) and nothing else.
 const WORK_TOOLS = ['read_file', 'list_files', 'search_files', 'write_file', 'run_command', 'web_search', 'web_fetch'];
-export const OPERATOR_TOOLS = ['take_screenshot', 'list_windows', 'read_window', 'act_in_app', 'open'];
+export const OPERATOR_TOOLS = ['take_screenshot', 'list_windows', 'read_window', 'act_in_app', 'open', 'list_marks', 'act_on_mark', 'context_at_cursor'];
 export const TYPE_TOOLS = { maker: WORK_TOOLS, researcher: WORK_TOOLS, organizer: WORK_TOOLS, operator: OPERATOR_TOOLS };
 export const SCREEN_TOOLS = ['take_screenshot', 'list_windows', 'read_window', 'act_in_app', 'draw', 'open', 'see_photo',
   'remember_commitment', 'update_commitment', 'forget_fact', 'plan_steps', 'show_list', 'list_commitments', 'about_jarvis'];
@@ -376,7 +376,8 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     agents.set(a.id, a);
     spawn(a, { t: 'start', agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: LIMITS.turns,
       // The gate settings travel with the start message; the key is fetched over IPC when the worker needs it.
-      decision: { on: config.decision ? config.decision.enabled?.() !== false : false, model: config.decision?.model?.() ?? null, threshold: config.decision?.threshold?.() ?? null } }, model: md, content });
+      decision: { on: config.decision ? config.decision.enabled?.() !== false : false, model: config.decision?.model?.() ?? null, threshold: config.decision?.threshold?.() ?? null },
+      cdpPort: config.cdpPort?.() ?? null, clickConfidence: config.clickConfidence?.() ?? null, postClickVerify: !!config.postClickVerify?.() }, model: md, content });
     tell('launch', a);
     log('agent_start', { id: a.id, type: a.type, provider: md.provider, model: md.model, route: md.route, run: a.runs });
     return a;

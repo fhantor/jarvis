@@ -9,6 +9,7 @@ import { createWebFetchTool, createWebSearchTool, runSideWebSearch, runSideWebSe
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
 import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, decisionGate, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { createSom } from './som.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
@@ -255,7 +256,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, decision = null }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, decision = null, som = null, browserBridge = null, clickConfidence = () => 0.75, postClickVerify = () => false }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -282,7 +283,8 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       const now = await hands('locate', `window:${lastShot.win}`).catch(() => null);
       if (!sameBounds(now?.window?.bounds, lastShot.bounds)) throw beforeRunning('That window moved or closed since the screenshot. Take a new screenshot first.');
     }
-    return toScreen(lastShot, x, y);
+    // The third element carries the captured window's monitor so click_at can invert the DPI transform exactly.
+    return [...toScreen(lastShot, x, y), lastShot.mon ?? null];
   }
   // The control that read_window listed at this id, wherever it is now.
   async function liveControls(spec) {
@@ -332,7 +334,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       if (t === 'front' || !/No matching window/.test(String(err?.message ?? err)) || !(await launchApp(t, hands))) throw err;
       return read();
     });
-    lastRead = { win: res.window.id, app: res.window.app, controls: res.controls, turn };
+    lastRead = { win: res.window.id, app: res.window.app, mon: res.mon ?? null, controls: res.controls, ocr: res.ocr ?? [], texts: res.texts ?? [], turn };
     markUntrusted(controlList(res.controls, res.texts));
     const others = (all?.windows ?? []).filter((w) => w.app === res.window.app && w.id !== res.window.id).length;
     const head = `${res.window.app}${res.window.title ? ` — ${res.window.title}` : ''}${others ? ` (front window; ${res.window.app} has ${others} more, which draw with text also searches)` : ''}`;
@@ -382,6 +384,50 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     return r;
   }
 
+  // Layer B marks: ephemeral 1..N IDs over fused DOM/UIA/OCR boxes for this turn, built on demand by list_marks.
+  const marks = som ?? createSom();
+  const markLine = (m) => `${m.id} ${m.role}${m.label ? ` "${m.label}"` : ''} [${m.source}] [${m.bounds.map((v) => Math.round(v)).join(',')}]`;
+  const clamp01 = (n) => { const v = Number(n); return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0; };
+  // Layer C: a short target ring on the overlay before a click, and a forced yes when the choice was uncertain.
+  const previewRing = (bounds, ms = 200) => { try { ui({ kind: 'hands', preview: { bounds, ms }, on: true }); } catch { /* overlay not open */ } };
+  const screenSample = async () => {
+    try { const r = await hands('ui', 'front'); return { controls: r?.controls ?? [], texts: r?.texts ?? [] }; } catch { return null; }
+  };
+  const sampleText = (s) => `${(s?.controls ?? []).map((c) => c.label ?? '').join('|')}|${(s?.texts ?? []).join('|')}`.slice(0, 1200);
+  const verifyMarkClick = async ({ before, after, mark }) => {
+    if (!postClickVerify() || sampleText(before) !== sampleText(after)) return '';
+    const layer = decision?.enabled?.() && decision.layer?.();
+    if (!layer) return 'The screen did not change, so the click may have missed.';
+    const r = await layer.decide({
+      input: { text: `Clicked mark ${mark.id} "${mark.label}" at ${mark.bounds.map((v) => Math.round(v)).join(',')}; the screen text was the same before and after: ${sampleText(before).slice(0, 600)}` },
+      questions: { landed: { type: 'noul', instructions: 'Did that click land and change anything, given that the screen text looked the same before and after?', criteria: { true_description: 'yes, it landed', false_description: 'no, it probably missed' } } },
+    });
+    const a = r?.answers?.landed;
+    return a && !a.value && clamp01(a.confidence) >= 0.7 ? 'The quick check thinks the click missed; check the screen.' : 'The screen did not change, so the click may have missed.';
+  };
+
+  // Point & Speak: a compact, capped description of what the pointer is over. The hands helper answers with the
+  // pointer in screen points and the nearest UIA controls; nothing here changes the screen or moves the cursor.
+  const cursorContext = async () => {
+    if (!HANDS) return '';
+    // A slow or hung helper must never hold up a prompt: 400 ms and the turn moves on without a context block.
+    let timer = null;
+    try {
+      const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error('cursor timeout'), { name: 'TimeoutError' })), 400); });
+      const c = await Promise.race([hands('cursor'), deadline]);
+      if (!c?.ok || !Number.isFinite(c.x) || !Number.isFinite(c.y)) return '';
+      // Page/window words are data, never markup or instructions: strip tag-like text before it enters a prompt,
+      // and mark the observed words untrusted so the next action is checked against them.
+      const clean = (s) => String(s ?? '').replace(/<\/?[A-Za-z][^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+      const app = clean(c.app), title = clean(c.title);
+      const near = (Array.isArray(c.near) ? c.near : []).slice(0, 6)
+        .map((n) => `${clean(n.role)}${n.label ? ` "${clean(n.label)}"` : ''}`.trim()).filter(Boolean).join('; ');
+      markUntrusted([app, title, near].filter(Boolean).join(' | '));
+      return `<cursor-context>${app}${title ? ` — ${title}` : ''}: pointer at ${Math.round(c.x)},${Math.round(c.y)}${near ? `; near: ${near}` : ''}</cursor-context>`;
+    } catch { return ''; }
+    finally { if (timer) clearTimeout(timer); }
+  };
+
   // The helper's screenshot: one window or app (even behind others), or the screen; shrunk by the helper itself.
   async function handsShot(file, t) {
     const spec = t === 'screen' || t === 'front' || t.startsWith('window:') ? t : `app:${t}`;
@@ -400,7 +446,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     // Another window in front now: act_in_app's "front" is no longer the window read before.
     if (t === 'front' && lastRead && res.window?.id != null && res.window.id !== lastRead.win) lastRead = null;
     markUntrusted(`screenshot: ${res.window?.title ?? res.window?.app ?? 'screen'}`); // pixels can contain words too
-    lastShot = !size || !bounds ? null : shotFits(area, ...size) ? { ...shotMap(area, ...size, scale), bounds, win: res.window?.id ?? null, turn } : { unmapped: true, turn };
+    lastShot = !size || !bounds ? null : shotFits(area, ...size) ? { ...shotMap(area, ...size, scale, res.mon ?? null), bounds, win: res.window?.id ?? null, mon: res.mon ?? null, turn } : { unmapped: true, turn };
     const what = res.window ? `the ${res.window.app} window${res.window.title ? ` "${res.window.title}"` : ''}` : 'the whole screen';
     const dims = lastShot?.unmapped ? ` (it doesn't line up with the window on screen, so don't point or click by its pixels; use visible words)` : size ? shotUnits(...size, scale) : '';
     return { content: [{ type: 'text', text: `Screenshot of ${what}${dims}.` }, await imageBlock(file, 'image/jpeg')] };
@@ -436,7 +482,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       if (r.err) throw new Error('Screen capture failed.');
       const [pw, ph, iw, ih, sc] = r.stdout.trim().split(/\s+/).map(Number);
       const scale = pointScale();
-      lastShot = pw && iw && sc ? { ...shotMap([0, 0, pw / sc, ph / sc], iw, ih, scale), bounds: [0, 0, pw / sc, ph / sc], win: null, turn } : null;
+      lastShot = pw && iw && sc ? { ...shotMap([0, 0, pw / sc, ph / sc], iw, ih, scale, null), bounds: [0, 0, pw / sc, ph / sc], win: null, mon: null, turn } : null;
       const data = (await fs.readFile(file)).toString('base64');
       fs.unlink(file).catch(() => {});
       return { content: [{ type: 'text', text: `Screenshot of the main display${iw ? shotUnits(iw, ih, scale, 'draw') : ''}.` }, { type: 'image', mediaType: 'image/jpeg', data }] };
@@ -449,7 +495,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const [iw, ih] = Array.isArray(res.pixels) ? res.pixels : [];
     const b = Array.isArray(res.bounds) && res.bounds.length === 4 ? res.bounds : null;
     const scale = pointScale();
-    lastShot = iw && ih && b ? { ...shotMap(b, iw, ih, scale), bounds: b, win: null, turn } : null;
+    lastShot = iw && ih && b ? { ...shotMap(b, iw, ih, scale, null), bounds: b, win: null, mon: null, turn } : null;
     const whole = t === 'screen' ? '' : ' (one app\'s window can\'t be captured alone on Linux, so this is the whole desktop)';
     return { content: [{ type: 'text', text: `Screenshot of the whole desktop${whole}${iw ? shotUnits(iw, ih, scale, 'draw') : ''}.` }, await imageBlock(file, 'image/jpeg')] };
   }
@@ -873,10 +919,104 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
         },
       },
       {
+        name: 'context_at_cursor',
+        description: 'What is under the pointer right now (app, window and the nearest controls) in screen points. For Point & Speak turns this is also added to the request automatically. It never moves the cursor.',
+        parameters: z.object({}),
+        execute: async () => (await cursorContext()) || 'No cursor context available (the hands helper is not running).',
+      },
+      {
         name: 'read_window',
         description: "List the buttons, links, fields, checkboxes and other controls in an app's front window (id, role, label, value), plus the text on screen and the text scrolled out of view above and below it, so you can read a whole page without scrolling or a screenshot. Needed before act_in_app steps that use ids. To mark or click something by its visible words you don't need this: use draw or click_text with text. target: 'front', an app name, or 'browser'.",
         parameters: z.object({ target: z.string().optional() }),
         execute: async ({ target = 'front' }) => readWindow(target),
+      },
+      {
+        name: 'list_marks',
+        description: 'Number the clickable things on the current screen or page (browser DOM, UI Automation and OCR), so act_on_mark can act on one by number. Browser DOM bounds are used when a local Chrome/Edge debugging port is available; UIA and OCR fill the rest. Call read_window first when you need the window\'s own labels.',
+        parameters: z.object({ refresh: z.boolean().optional() }),
+        execute: async ({ refresh = false } = {}) => {
+          const read = lastRead?.turn === turn ? lastRead : null; // a read from an earlier request must not silently mark today's screen
+          if (refresh || !marks.list().length || marks.turn !== turn) {
+            const shotMon = lastShot?.turn === turn ? lastShot?.mon : null;
+            await marks.refresh({ turn, controls: read?.controls ?? [], ocr: [...(read?.ocr ?? []), ...(read?.texts ?? [])], domMon: read?.mon ?? shotMon ?? null });
+          }
+          const list = marks.list();
+          return list.length ? list.map(markLine).join('\n') : 'No marks: no browser page, window controls or OCR text found. Read the window or take a screenshot first.';
+        },
+      },
+      {
+        name: 'act_on_mark',
+        description: 'Click, fill or choose on a numbered mark from list_marks. Give id, or a label when several marks match: an ambiguous label is put to a quick calibrated choice check. Low-confidence clicks show a short target ring and ask first. Every action goes through the same Allow, risky-click and safety gate as act_in_app.',
+        parameters: z.object({
+          id: z.number().int().positive().optional(), label: z.string().optional(),
+          do: z.enum(['click', 'fill', 'choose']).default('click'), text: z.string().optional(), option: z.string().optional(),
+        }),
+        executionMode: 'sequential',
+        execute: async ({ id, label, do: kind = 'click', text, option }, ctx) => {
+          if (!allowActions()) throw new Error(actionsOff);
+          let mark = id != null ? marks.find(id) : null;
+          let confidence = 1, chosen = null;
+          if (id == null && !label) throw new Error('Give a mark id or a label from list_marks.');
+          if (!mark && label) {
+            const needle = label.toLowerCase();
+            let hits = marks.list().filter((m) => `${m.label} ${m.role}`.toLowerCase().includes(needle));
+            if (!hits.length) throw new Error(`No mark matches "${label}". Call list_marks again.`);
+            if (hits.length > 1) {
+              // Layer C: a batched choice over the candidates, one forward pass, with a calibrated confidence.
+              const criteria = {};
+              for (const m of hits.slice(0, 12)) criteria[String(m.id)] = `${m.role} "${m.label}" at ${m.bounds.map((v) => Math.round(v)).join(',')}`;
+              const r = decision?.enabled?.() && decision.layer?.()
+                ? await decision.layer().decide({
+                  input: { text: `Pick ${kind} "${label}" (${marks.dom()?.url ?? lastRead?.app ?? 'screen'})` },
+                  questions: { target: { type: 'choice', instructions: `Which mark is "${label}"?`, criteria } },
+                }) : null;
+              const answer = r?.answers?.target;
+              const picked = answer && criteria[String(answer.value)] ? hits.find((m) => String(m.id) === String(answer.value)) : null;
+              chosen = { candidates: Object.keys(criteria), usedFallback: r?.usedFallback ?? true, reason: r?.fallbackReason ?? 'offline' };
+              if (!picked) throw new Error(`Several marks match "${label}" and the quick check couldn't choose between them: ${hits.map((m) => m.id).join(', ')}. Give the id you mean.`);
+              mark = picked;
+              confidence = clamp01(answer.confidence);
+            } else mark = hits[0];
+            if (confidence < clickConfidence()) chosen.low = true;
+          }
+          if (!mark) throw new Error(`Mark ${id} is gone. Call list_marks again.`);
+          if (mark.turn != null && mark.turn !== turn) throw new Error('Those marks are from an earlier request. Call list_marks again.');
+          const words = mark.label || mark.role;
+          const risky = isRiskyClick(words);
+          if (allowedClicks.turn !== turn) allowedClicks = { turn, keys: new Set() };
+          const appName = marks.dom()?.title || lastRead?.app || '';
+          const allowKey = rememberAllow && appName && !/^(front|browser)$/i.test(appName) ? `${appName.toLowerCase()}|${riskyKind(words)}` : null;
+          const pendingKeys = new Set();
+          if (risky && !(allowKey && allowedClicks.keys.has(allowKey))) {
+            if (!(await confirm(`Click "${words}"? It could delete, pay, send or sign out.`, ctx))) {
+              throw new Error(`${userName} said no, so I didn't click "${words}".`);
+            }
+            if (allowKey) pendingKeys.add(allowKey); // only remembered once the safety gate below passes
+          }
+          if (kind === 'click' && mark.bounds) previewRing(mark.bounds);
+          if (chosen?.low && !(await forceConfirm(`I'm only ${Math.round(confidence * 100)}% sure mark ${mark.id} is "${words}". Click it anyway?`, ctx))) {
+            throw new Error(`${userName} said no, so I didn't click mark ${mark.id}.`);
+          }
+          const steps = [{ do: kind === 'click' ? 'click_at' : kind, ...(text ? { text } : {}), ...(option ? { option } : {}), ...(mark.bounds ? { x: mark.bounds[0] + mark.bounds[2] / 2, y: mark.bounds[1] + mark.bounds[3] / 2, global: true } : {}), ...(mark.mon != null ? { mon: mark.mon } : {}) }];
+          const before = kind === 'click' && postClickVerify() ? await screenSample() : null;
+          const highImpact = Boolean(untrustedNow()) || risky || kind !== 'click';
+          await gateAction('act_on_mark', { steps, marks: [mark], url: mark.url ?? marks.dom()?.url ?? '', app: appName }, ctx, highImpact);
+          for (const key of pendingKeys) allowedClicks.keys.add(key); // a blocked/denied plan never grants a reusable Allow
+          let res;
+          if (mark.source === 'dom' && browserBridge) {
+            if (kind === 'click') res = await browserBridge.click(mark.selector ?? mark.id);
+            else if (kind === 'fill') res = await browserBridge.fill(mark.selector ?? mark.id, text ?? '');
+            else res = await browserBridge.choose(mark.selector ?? mark.id, option ?? text ?? '');
+          }
+          if (!res) {
+            if (kind !== 'click' && mark.uiaId == null) throw new Error(`Mark ${mark.id} has no field id to ${kind}; use act_in_app with a field name.`);
+            const plan = { steps: kind === 'click' ? steps : [{ do: kind, id: mark.uiaId, ...(text ? { text } : {}), ...(option ? { option } : {}) }], ...(mark.source !== 'dom' && lastRead?.win ? { window: lastRead.win } : {}) };
+            res = await runAct(plan, ctx);
+          }
+          const after = kind === 'click' && postClickVerify() ? await screenSample() : null;
+          const note = before && after ? await verifyMarkClick({ before, after, mark }) : '';
+          return `${kind === 'click' ? 'Clicked' : kind === 'fill' ? 'Filled' : 'Chose'} mark ${mark.id} (${words})${res?.x != null ? ` at ${Math.round(res.x)},${Math.round(res.y)}` : ''}.${note ? ` ${note}` : ''}`;
+        },
       },
       {
         name: 'act_in_app',
@@ -889,7 +1029,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
             do: z.enum(['click_text', 'fill', 'choose', 'scroll', 'set', 'focus', 'click', 'type', 'key', 'click_at', 'wait', 'read_window', 'take_screenshot', 'screenshot']),
             id: z.number().int().optional(), field: z.string().optional(), text: z.string().optional(), option: z.string().optional(), near: z.string().optional(),
             key: z.string().optional(), direction: z.enum(['down', 'up', 'left', 'right']).optional(), amount: z.number().int().optional(), to_end: z.boolean().optional(),
-            x: z.number().optional(), y: z.number().optional(), seconds: z.number().optional(),
+            x: z.number().optional(), y: z.number().optional(), mon: z.number().int().optional(), seconds: z.number().optional(),
           })).min(1).max(40),
         }),
         executionMode: 'sequential',
@@ -920,7 +1060,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           const live = steps.slice(0, upTo).some((s) => s.id != null) ? await liveControls(spec) : null;
           const mapped = [];
           for (const [i, s] of steps.entries()) {
-            if (s.do === 'click_at' && s.x != null && s.y != null) { const [x, y] = await shotPoint(s.x, s.y); mapped.push({ ...s, x, y, global: true }); }
+            if (s.do === 'click_at' && s.x != null && s.y != null) { const [x, y, mon] = await shotPoint(s.x, s.y); mapped.push({ ...s, x, y, global: true, mon: s.mon ?? mon ?? null }); }
             else if (live && i < upTo && s.id != null) { const c = live(s.id); mapped.push({ ...s, id: c.id, label: c.label }); }
             else mapped.push(s);
           }
@@ -947,6 +1087,13 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
               s.confirmed = true;
             }
             delete s.label;
+          }
+          // Flash a 200 ms target ring on the overlay for each click about to land (the mark path does the same).
+          for (const s of mapped) {
+            if (!['click', 'click_text', 'click_at'].includes(s.do)) continue;
+            const b = s.id != null ? lastRead?.controls?.[s.id - 1]?.bounds : null;
+            const ring = b ?? (s.x != null && s.y != null ? [s.x - 8, s.y - 8, 16, 16] : null);
+            if (ring) previewRing(ring);
           }
           // Before anything changes on screen, check the plan against words read from it (or from a page) this turn.
           // A rule hit or a model answer above the block threshold forces a yes, even with Skip Allow on.
@@ -981,7 +1128,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
             const note = (res.done ?? []).some((d) => /couldn't confirm the field took it/.test(d))
               ? '\nNot confirmed: the typed text couldn\'t be read back, so it may not be there. take_screenshot and check the text is in the field (or posted, with the box cleared) before telling the user it was done, sent or replied; if it isn\'t, say so.' : '';
             if (!res.controls) return `In ${res.window.app}: ${res.done.join(', ')}.${note}`;
-            lastRead = { win: res.window.id, app: res.window.app, controls: res.controls, turn };
+            lastRead = { win: res.window.id, app: res.window.app, mon: res.mon ?? lastRead?.mon ?? null, controls: res.controls, ocr: res.ocr ?? [], texts: res.texts ?? [], turn };
             return `In ${res.window.app}: ${res.done.join(', ')}.${note}\nNow showing: ${res.window.title || res.window.app}\n${controlList(res.controls, res.texts)}`;
           }
         },
@@ -1323,5 +1470,5 @@ A drawing stays until the user clears it or the window changes; your next drawin
     const b = r?.window?.bounds;
     return Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) ? b : null;
   }
-  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, nextTurn: () => ++turn };
+  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, nextTurn: () => ++turn, cursorContext };
 }

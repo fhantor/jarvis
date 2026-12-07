@@ -1066,8 +1066,11 @@
         state.decision.on ? [
           el('div', { className: 'setting' }, el('span', {}, 'Model', el('small', { textContent: state.decision.model }))),
           picks('Action safety', [['relaxed', 'Relaxed'], ['balanced', 'Balanced'], ['strict', 'Strict']], state.decision.safety, (x) => act(`decision_safety_${x}`), 'decision_safety'),
-          picks('Click confidence', [['relaxed', 'Quick'], ['balanced', 'Balanced'], ['strict', 'Careful']], state.decision.click, (x) => act(`decision_click_${x}`), 'decision_click'),
+          picks('Click confidence', [['relaxed', 'Quick'], ['balanced', 'Balanced'], ['strict', 'Careful']], state.decision.click, (x) => act(`decision_click_${x}`), 'decision_click', `${Math.round((state.decision.clickValue ?? 0.75) * 100)}% needed before a click is taken without asking`),
           picks('Ambient speech', [['relaxed', 'Eager'], ['balanced', 'Balanced'], ['strict', 'Careful']], state.decision.ambient, (x) => act(`decision_ambient_${x}`), 'decision_ambient'),
+          toggle('Point & Speak', 'Add the words and control under your pointer to the request.', state.decision.pointAndSpeak, () => act('pointandspeak'), 'pointandspeak'),
+          toggle('Post-click check', 'If a click changed nothing on screen, ask the quick model whether it landed.', state.decision.postClickVerify, () => act('postclickverify'), 'postclickverify'),
+          picks('Browser bridge port', [['9222', '9222 (default)'], ['9223', '9223'], ['9333', '9333']], String(state.decision.cdpPort ?? 9222), (x) => act(`cdpport:${x}`), 'cdpport', 'Local Chrome/Edge debugging port used to read page controls'),
         ] : null) : null,
       // Help (it was on the About page): the setup guide, the logs and a diagnostics file to send.
       group('Help', null, null,
@@ -1481,7 +1484,7 @@
       efforts: { default: '', computer: 'high', code: '', agents: '', draw: '', web: '', backup1: 'high', backup2: '' },
       voice: { on: true, keys: '⌃⌥', ready: true, mac: true, lang: 'auto', langOnline: null, studioSpeak: 'short', mute: true, autoListen: q.has('listen'), listenEvery: false, listenSecs: 8, listenChoices: [3, 5, 8, 10, 15], mics: [{ id: 'BuiltIn', name: 'MacBook Pro Microphone' }, { id: 'airpods', name: 'AirPods Pro' }], mic: '', micAuto: 'MacBook Pro Microphone', wake: !q.has('nowake'), wakeWord: false, wakeName: 'Jarvis', download: null }, askKeys: '⌥⌘', brief: { on: true, todoist: false, canTodoist: true }, focus: { until: null, task: '', list: ['YouTube', 'Reddit', 'X', 'Steam', 'Netflix'], custom: false }, sync: { dir: '', at: null, error: null, paused: false }, secondBrain: { saved: null, using: null, missing: false, found: [], home: '/Users/you' }, shortcuts: { talk: { value: 'control+option', pairs: [['control+option', 'Control+Option'], ['option+command', 'Option+Command'], ['control+command', 'Control+Command'], ['control+shift', 'Control+Shift'], ['option+shift', 'Option+Shift']] }, keys: [{ id: 'summon', words: 'Control+Option+S' }, { id: 'snap', words: 'Control+Option+A' }, { id: 'list', words: 'Control+Option+L' }] }, writeKeys: { value: 'option+command', pairs: [['option+command', 'Option+Command'], ['control+command', 'Control+Command'], ['control+shift', 'Control+Shift'], ['option+shift', 'Option+Shift']] },
       sound: true, notch: q.has('notch') || q.has('capsule') ? 'drop' : null, notchReal: q.has('notch'), actions: false, skipAllow: false, login: { on: true },
-      decision: { on: true, model: 'gemini-decision-1', safety: 'balanced', click: 'balanced', ambient: 'balanced' },
+      decision: { on: true, model: 'gemini-decision-1', safety: 'balanced', click: 'balanced', clickValue: 0.75, ambient: 'balanced', pointAndSpeak: false, postClickVerify: false, cdpPort: 9222, browser: false },
       update: { available: new URLSearchParams(location.search).has('update') && new URLSearchParams(location.search).get('update') !== 'failed' ? '0.9.1' : null, installing: false, checking: false, result: null },
       intro: false,
     };

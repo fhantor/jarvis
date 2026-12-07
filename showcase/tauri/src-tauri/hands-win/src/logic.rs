@@ -58,6 +58,129 @@ impl Rect {
     }
 }
 
+// ---------- mixed-DPI monitors: exact, invertible physical <-> screen-point transforms ----------
+// Screen points follow the overlays' convention (safe_js in src-tauri/src/main.rs): an absolute coordinate divided
+// by the scale of the monitor it belongs to. Dividing by a scale picked from a point alone is ambiguous when two
+// monitors with different DPIs overlap in point space (100% at 0..1920 px and 150% at 1920..3840 px both cover
+// 1280..1920 pt), so the transform carries the monitor. With that context both directions are exact inverses.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DpiMon {
+    /// Top-left corner in physical pixels; negative for a monitor left of/above the primary one.
+    pub origin_px: (i32, i32),
+    pub size_px: (u32, u32),
+    pub scale: f64,
+}
+
+impl DpiMon {
+    pub fn new(origin_px: (i32, i32), size_px: (u32, u32), scale: f64) -> DpiMon {
+        DpiMon { origin_px, size_px, scale: if scale.is_finite() && scale > 0.0 { scale } else { 1.0 } }
+    }
+    /// This monitor's bounds in global screen points (dividing its absolute physical bounds by its scale).
+    pub fn pt_rect(&self) -> Rect {
+        let s = self.scale;
+        Rect::new(self.origin_px.0 as f64 / s, self.origin_px.1 as f64 / s, self.size_px.0 as f64 / s, self.size_px.1 as f64 / s)
+    }
+    pub fn px_rect(&self) -> Rect {
+        Rect::new(self.origin_px.0 as f64, self.origin_px.1 as f64, self.size_px.0 as f64, self.size_px.1 as f64)
+    }
+    pub fn px_to_pt(&self, x: i32, y: i32) -> (f64, f64) {
+        (x as f64 / self.scale, y as f64 / self.scale)
+    }
+    pub fn pt_to_px(&self, x: f64, y: f64) -> (i32, i32) {
+        ((x * self.scale).round() as i32, (y * self.scale).round() as i32)
+    }
+    pub fn rect_px_to_pt(&self, left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        let s = self.scale;
+        Rect::new(left as f64 / s, top as f64 / s, (right - left) as f64 / s, (bottom - top) as f64 / s)
+    }
+    pub fn rect_pt_to_px(&self, r: Rect) -> (i32, i32, i32, i32) {
+        let s = self.scale;
+        ((r.x * s).round() as i32, (r.y * s).round() as i32, (r.max_x() * s).round() as i32, (r.max_y() * s).round() as i32)
+    }
+    pub fn contains_px(&self, x: i32, y: i32) -> bool {
+        self.px_rect().contains(x as f64, y as f64)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DpiLayout {
+    pub mons: Vec<DpiMon>,
+}
+
+impl DpiLayout {
+    pub fn new(mons: Vec<DpiMon>) -> DpiLayout {
+        DpiLayout { mons }
+    }
+    /// The monitor that physically contains a pixel (nearest origin when the point is outside every monitor).
+    pub fn mon_for_px(&self, x: i32, y: i32) -> Option<usize> {
+        self.mons.iter().position(|m| m.contains_px(x, y)).or_else(|| {
+            self.mons.iter().enumerate().min_by(|(_, a), (_, b)| {
+                let d = |m: &DpiMon| {
+                    let dx = (m.origin_px.0 - x).max(0).max(x - m.origin_px.0 - m.size_px.0 as i32);
+                    let dy = (m.origin_px.1 - y).max(0).max(y - m.origin_px.1 - m.size_px.1 as i32);
+                    (dx as f64).hypot(dy as f64)
+                };
+                d(a).total_cmp(&d(b))
+            }).map(|(i, _)| i)
+        })
+    }
+    /// The monitor to use for a screen point. Point rectangles can overlap; prefer a monitor whose own
+    /// round-trip lands back inside it, then the rightmost/lowest origin, then the first in enumeration order.
+    pub fn mon_for_pt(&self, x: f64, y: f64) -> Option<usize> {
+        let containing: Vec<usize> = self.mons.iter().enumerate()
+            .filter(|(_, m)| m.pt_rect().contains(x, y)).map(|(i, _)| i).collect();
+        if containing.is_empty() {
+            return self.mons.iter().enumerate().min_by(|(_, a), (_, b)| {
+                let d = |m: &DpiMon| {
+                    let r = m.pt_rect();
+                    let dx = (r.x - x).max(0.0).max(x - r.max_x());
+                    let dy = (r.y - y).max(0.0).max(y - r.max_y());
+                    dx.hypot(dy)
+                };
+                d(a).total_cmp(&d(b))
+            }).map(|(i, _)| i);
+        }
+        containing.iter().copied()
+            .find(|&i| { let (px, py) = self.mons[i].pt_to_px(x, y); self.mons[i].contains_px(px, py) })
+            .or_else(|| containing.into_iter().max_by_key(|i| (self.mons[*i].origin_px.0, self.mons[*i].origin_px.1)))
+    }
+    pub fn px_to_pt(&self, x: i32, y: i32) -> Option<(f64, f64, usize)> {
+        let i = self.mon_for_px(x, y)?;
+        let (px, py) = self.mons[i].px_to_pt(x, y);
+        Some((px, py, i))
+    }
+    pub fn pt_to_px(&self, x: f64, y: f64, mon: Option<usize>) -> Option<(i32, i32)> {
+        let i = mon.or_else(|| self.mon_for_pt(x, y))?;
+        Some(self.mons[i].pt_to_px(x, y))
+    }
+    pub fn rect_px_to_pt(&self, left: i32, top: i32, right: i32, bottom: i32) -> Option<Rect> {
+        let (cx, cy) = ((left as i64 + right as i64) / 2, (top as i64 + bottom as i64) / 2);
+        let i = self.mon_for_px(cx as i32, cy as i32)?;
+        Some(self.mons[i].rect_px_to_pt(left, top, right, bottom))
+    }
+    pub fn rect_pt_to_px(&self, r: Rect, mon: Option<usize>) -> Option<(i32, i32, i32, i32)> {
+        let i = mon.or_else(|| self.mon_for_pt(r.mid_x(), r.mid_y()))?;
+        Some(self.mons[i].rect_pt_to_px(r))
+    }
+}
+
+/// Distance in screen points from a point to a rect (0 when the point is inside it).
+pub fn point_rect_distance(p: (f64, f64), r: Rect) -> f64 {
+    let dx = (r.x - p.0).max(0.0).max(p.0 - r.max_x());
+    let dy = (r.y - p.1).max(0.0).max(p.1 - r.max_y());
+    dx.hypot(dy)
+}
+
+/// The nearest boxes to the pointer (Point & Speak), in screen points. Pure, so cargo test checks it.
+pub fn nearby_indices(p: (f64, f64), rects: &[Rect], radius: f64, max: usize) -> Vec<usize> {
+    let mut hits: Vec<(usize, f64)> = rects.iter().enumerate()
+        .map(|(i, r)| (i, point_rect_distance(p, *r)))
+        .filter(|(_, d)| *d <= radius).collect();
+    hits.sort_by(|a, b| a.1.total_cmp(&b.1));
+    hits.into_iter().take(max).map(|(i, _)| i).collect()
+}
+
 /// One app window. `id` is its HWND, `exe` the program's file name without ".exe".
 #[derive(Clone, Debug, Default)]
 pub struct Win {
@@ -840,5 +963,75 @@ mod tests {
     fn self_test_passes() {
         let bad: Vec<_> = super::self_test().into_iter().filter(|c| !c.1).map(|c| c.0).collect();
         assert!(bad.is_empty(), "failed: {bad:?}");
+    }
+
+    // Two monitors side by side, one at 100% and the other at 150%: their point rectangles overlap
+    // (0..1920 pt and 1280..2560 pt), so a scale looked up from the point alone cannot be inverted.
+    fn mixed() -> super::DpiLayout {
+        super::DpiLayout::new(vec![
+            super::DpiMon::new((0, 0), (1920, 1080), 1.0),
+            super::DpiMon::new((1920, 0), (1920, 1080), 1.5),
+            super::DpiMon::new((-1200, -300), (1200, 900), 1.25), // negative/secondary monitor
+        ])
+    }
+
+    #[test]
+    fn mixed_dpi_points_round_trip_exactly_with_monitor_context() {
+        let l = mixed();
+        for &(px, py, mon) in &[(1500i32, 720i32, 0usize), (2000, 500, 1), (3840, 1080, 1), (-900, 200, 2), (-1200, -300, 2)] {
+            let (x, y, got) = l.px_to_pt(px, py).unwrap();
+            assert_eq!(got, mon, "physical ({px},{py}) belongs to monitor {mon}");
+            assert_eq!(l.pt_to_px(x, y, Some(mon)), Some((px, py)), "exact inverse for ({px},{py})");
+        }
+        // Points inside both point rectangles are only invertible once the monitor is known.
+        let overlap = l.mons[0].px_to_pt(1500, 720);
+        assert_eq!(l.mons[1].pt_to_px(overlap.0, overlap.1), (2250, 1080));
+        assert_eq!(l.mons[0].pt_to_px(overlap.0, overlap.1), (1500, 720));
+    }
+
+    #[test]
+    fn mixed_dpi_rects_and_auto_pick_stay_invertible() {
+        let l = mixed();
+        let r = super::Rect::new(1333.3333, 333.3333, 800.0, 600.0);
+        let px = l.rect_pt_to_px(r, Some(1)).unwrap();
+        let back = l.rect_px_to_pt(px.0, px.1, px.2, px.3).unwrap();
+        assert!((back.x - r.x).abs() < 0.01 && (back.w - r.w).abs() < 0.01, "rect round trip: {back:?}");
+        // Auto selection is deterministic and always lands inside some monitor's physical bounds; on an
+        // overlapping point the caller must pass the monitor to get the exact physical pixel back.
+        for &(x, y) in &[(1400.0, 400.0), (500.0, 400.0), (-700.0, 100.0)] {
+            let first = l.pt_to_px(x, y, None);
+            assert_eq!(first, l.pt_to_px(x, y, None), "deterministic");
+            let (px, py) = first.unwrap();
+            assert!(l.mons.iter().any(|m| m.contains_px(px, py)), "physical ({px},{py}) is on a monitor");
+        }
+        assert_eq!(l.pt_to_px(500.0, 400.0, None), Some((500, 400)));
+        assert_eq!(l.pt_to_px(-700.0, 100.0, None), Some((-875, 125)));
+    }
+
+    #[test]
+    fn cursor_context_picks_the_nearest_boxes() {
+        use super::{nearby_indices, point_rect_distance, Rect};
+        let boxes = [
+            Rect::new(100.0, 100.0, 80.0, 30.0),   // 0 away at (140,115)
+            Rect::new(150.0, 100.0, 80.0, 30.0),   // 10 away
+            Rect::new(900.0, 700.0, 80.0, 30.0),   // far away
+        ];
+        assert_eq!(point_rect_distance((140.0, 115.0), boxes[0]), 0.0);
+        assert_eq!(point_rect_distance((140.0, 115.0), boxes[1]), 10.0);
+        assert_eq!(nearby_indices((140.0, 115.0), &boxes, 60.0, 3), vec![0, 1]);
+        assert_eq!(nearby_indices((140.0, 115.0), &boxes, 60.0, 1), vec![0]);
+        assert_eq!(nearby_indices((140.0, 115.0), &boxes, 5.0, 3), vec![0], "a tight radius keeps only the box under the pointer");
+    }
+
+    #[test]
+    fn monitor_identity_disambiguates_overlapping_points() {
+        let l = mixed();
+        // 2000 px is on the 150% monitor, but its point (1333.33, 333.33) also falls inside the 100% monitor's
+        // point rectangle. Carrying the monitor keeps the round trip on the right physical pixel.
+        let (x, y, mon) = l.px_to_pt(2000, 500).unwrap();
+        assert_eq!(mon, 1);
+        assert!(l.mons[0].pt_rect().contains(x, y), "the point is ambiguous on its own");
+        assert_eq!(l.pt_to_px(x, y, Some(mon)), Some((2000, 500)));
+        assert_eq!(l.pt_to_px(x, y, Some(0)), Some((1333, 333)));
     }
 }

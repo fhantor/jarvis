@@ -687,6 +687,9 @@ export const ACTION_RISK_QUESTIONS = {
  */
 export async function decisionGate({ kind = '', action = {}, untrustedText = '', decision = null, threshold = 0.7, highImpact = false } = {}) {
   const parts = [untrustedText, action.command, action.path, action.content, action.url, action.typedAddress];
+  // A mark carries the page URL and the element's visible words; both are untrusted page content and must be
+  // checked by the rules and the Decision Layer before the click is allowed.
+  if (Array.isArray(action.marks)) for (const m of action.marks) parts.push([m?.url, m?.role, m?.label].filter(Boolean).join(' '));
   if (Array.isArray(action.steps)) for (const s of action.steps) parts.push([s?.do, s?.text, s?.field, s?.option, s?.key].filter(Boolean).join(' '));
   const surface = parts.filter(Boolean).join(' ');
   const rule = detectActionRisk(surface);
