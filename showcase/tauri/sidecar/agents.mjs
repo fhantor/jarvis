@@ -374,7 +374,9 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     const content = images.length ? [{ type: 'text', text }, ...images] : text;
     await saveState(a);
     agents.set(a.id, a);
-    spawn(a, { t: 'start', agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: LIMITS.turns }, model: md, content });
+    spawn(a, { t: 'start', agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: LIMITS.turns,
+      // The gate settings travel with the start message; the key is fetched over IPC when the worker needs it.
+      decision: { on: config.decision ? config.decision.enabled?.() !== false : false, model: config.decision?.model?.() ?? null, threshold: config.decision?.threshold?.() ?? null } }, model: md, content });
     tell('launch', a);
     log('agent_start', { id: a.id, type: a.type, provider: md.provider, model: md.model, route: md.route, run: a.runs });
     return a;
@@ -412,6 +414,10 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     } else if (m.t === 'ask_cancel') { if (a.ask?.id === m.id) resume(a); }
     else if (m.t === 'creds') {
       Promise.resolve().then(() => config.creds(a.model)).then((c) => ({ apiKey: c?.accessToken ?? c?.apiKey, accountId: c?.accountId }), (e) => ({ error: String(e?.message ?? e) }))
+        .then((value) => { if (p.child.connected) p.child.send({ t: 'reply', id: m.id, value }); });
+    } else if (m.t === 'decision_key') {
+      // The worker's decision layer asks for the same Gemini key the chat uses; no secret goes in the start message.
+      Promise.resolve().then(() => config.decision?.key?.()).then((key) => ({ key: key || null }), (e) => ({ error: String(e?.message ?? e) }))
         .then((value) => { if (p.child.connected) p.child.send({ t: 'reply', id: m.id, value }); });
     } else if (m.t === 'finish') a.result = m.result;
     else if (m.t === 'end') p.end = m;

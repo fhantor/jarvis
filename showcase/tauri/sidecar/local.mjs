@@ -36,8 +36,82 @@ export function parseCustomModels(input) {
   return out;
 }
 
-const THINKING_MODEL_RE = /(?:deepseek|reasoner|thinking|\br1\b|\bo1\b|\bo3\b|\bo4\b|qwq|qwen3|claude|gemini|kimi|glm|minimax)/i;
+// o1/o3/o4 with real word boundaries: `o1-mini` matches, `01`, `03`, `04` (a different model) never do.
+const THINKING_MODEL_RE = /(?:deepseek|reasoner|thinking|\br1\b|\bo[134]\b|qwq|qwen3|claude|gemini|kimi|glm|minimax)/i;
 export const supportsCustomThinking = (rawId) => THINKING_MODEL_RE.test(String(rawId ?? ''));
+
+// ---------- reasoning parameters on OpenAI-compatible gateways ----------
+// gg-ai sends `reasoning_effort` to local/OpenAI-style endpoints and `thinking` to DeepSeek/GLM/Kimi ones. Command
+// Code, OpenCode Go/Zen and hand-rolled servers often accept the model but reject one of those parameters with a
+// 400. Map the level per gateway, then retry once without the rejected parameter and remember that capability for
+// the endpoint+model so later turns (and agents) never keep hitting the same 400.
+export const THINKING_PARAMS = ['reasoning_effort', 'thinking', 'reasoning'];
+const THINKING_PARAM_BY_PROVIDER = {
+  deepseek: 'thinking', glm: 'thinking', moonshot: 'thinking', xiaomi: 'thinking',
+  openai: 'reasoning_effort', local: 'reasoning_effort', opencode: 'reasoning_effort', 'opencode-go': 'reasoning_effort',
+  commandcode: 'reasoning_effort', 'opencode-zen': 'reasoning_effort', 'opencode-go-custom': 'reasoning_effort',
+};
+const THINKING_NAME_RE = /(?:deepseek|glm|zhipu|kimi|moonshot|xiaomi|qwen)/i;
+
+/** Which wire parameter a gateway/model expects: an OpenAI-style `reasoning_effort` or a `thinking` block. */
+export function thinkingParamFor({ provider = '', model = '', baseUrl = '' } = {}) {
+  const p = String(provider || '').toLowerCase();
+  if (THINKING_PARAM_BY_PROVIDER[p]) return THINKING_PARAM_BY_PROVIDER[p];
+  if (THINKING_NAME_RE.test(String(model))) return 'thinking';
+  if (/opencode|commandcode|command-code|zen/i.test(String(baseUrl))) return 'reasoning_effort';
+  return 'reasoning_effort';
+}
+
+/** The value for that parameter, within what gateways actually accept (no `xhigh`/`max` on most of them). */
+export function thinkingValueFor(level, param = 'reasoning_effort') {
+  const l = String(level ?? 'medium');
+  if (param === 'thinking') return { type: l === 'off' || l === 'none' ? 'disabled' : 'enabled' };
+  if (l === 'off' || l === 'none') return undefined;
+  return ['low', 'medium', 'high'].includes(l) ? l : l === 'max' || l === 'ultra' || l === 'xhigh' ? 'high' : 'medium';
+}
+
+const REJECTION_RE = /(?:unsupported|unknown|unrecognized|not\s+(?:a\s+)?valid|invalid|unexpected|does\s+not\s+support|not\s+supported)[^\n]{0,80}(?:reasoning_effort|thinking|reasoning)|(?:reasoning_effort|thinking|reasoning)[^\n]{0,80}(?:not\s+supported|unsupported|unknown|unrecognized|invalid|unexpected)/i;
+export const thinkingParamRejected = (detail) => REJECTION_RE.test(String(detail ?? ''));
+
+const gatewayRejections = new Map(); // endpoint+model → Set of parameter names that endpoint refuses
+export const gatewayCacheKey = (url, model = '') => `${String(url ?? '').split(/[?#]/)[0].replace(/\/+$/, '')}|${String(model ?? '')}`;
+export const clearGatewayFetchCache = (cache = gatewayRejections) => cache.clear();
+
+const bodyOf = (init) => {
+  const b = init?.body;
+  if (typeof b !== 'string' || !b.trimStart().startsWith('{')) return null;
+  try { const v = JSON.parse(b); return v && typeof v === 'object' ? v : null; } catch { return null; }
+};
+const paramsIn = (body) => THINKING_PARAMS.filter((p) => body && Object.prototype.hasOwnProperty.call(body, p));
+
+/**
+ * A fetch wrapper for the agent's provider transport. Leaves every request alone except a 400 whose error text
+ * rejects a reasoning parameter: it retries once without it and caches that fact for the endpoint+model.
+ */
+export function createGatewayFetch(fetchImpl = fetch, cache = gatewayRejections) {
+  return async function gatewayFetch(url, init = {}) {
+    const body = bodyOf(init);
+    const key = gatewayCacheKey(url, body?.model);
+    const rejected = cache.get(key) ?? new Set();
+    let request = init, parsed = body;
+    if (body && rejected.size) {
+      parsed = Object.fromEntries(Object.entries(body).filter(([k]) => !rejected.has(k)));
+      request = { ...init, body: JSON.stringify(parsed) };
+    }
+    const response = await fetchImpl(url, request);
+    if (response?.status !== 400 || !parsed) return response;
+    const present = paramsIn(parsed);
+    if (!present.length) return response;
+    let detail = '';
+    try { detail = await response.clone().text(); } catch { return response; }
+    if (!thinkingParamRejected(detail)) return response;
+    const known = cache.get(key) ?? new Set();
+    for (const p of present) known.add(p);
+    cache.set(key, known);
+    const retry = Object.fromEntries(Object.entries(parsed).filter(([k]) => !present.includes(k)));
+    return fetchImpl(url, { ...init, body: JSON.stringify(retry) }).catch(() => response);
+  };
+}
 
 const withCustomThinking = (info, rawId, custom) => (custom && supportsCustomThinking(rawId)
   ? { ...info, supportsThinking: true, thinkingLevels: info.thinkingLevels ?? ['low', 'medium', 'high'], maxThinkingLevel: info.maxThinkingLevel ?? 'high' }

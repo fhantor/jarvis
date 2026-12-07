@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { SpeechText, speakable, CueFilter, VOICE_CUES, CUE_INTENSITY, endsWithQuestion, LISTEN_SECS, listenWait, listensAfter } from '../speech.mjs';
+import { SpeechText, speakable, sentenceEnds, CueFilter, VOICE_CUES, CUE_INTENSITY, endsWithQuestion, LISTEN_SECS, listenWait, listensAfter } from '../speech.mjs';
 
 const said = (chunks, flushAt = []) => {
   const out = [];
@@ -25,6 +25,24 @@ assert.deepEqual(said(['Ok.\n', '-', ' item one\n', 'Bye.']), ['Ok.', 'Bye.']);
 assert.deepEqual(said(['Ok.\n1', '0. tenth step\nBye.']), ['Ok.', 'Bye.']);
 // Decimals and versions don't end a sentence.
 assert.deepEqual(said(['Version 3.5 is out. It costs $4.99 now.']), ['Version 3.5 is out.', 'It costs $4.99 now.']);
+// Banglish technical terms: abbreviations, versions, filenames and decimals never cut a sentence early.
+assert.deepEqual(said(['Use e.g. this file, then i.e. that one. Done.']), ['Use e.g. this file, then i.e. that one.', 'Done.']);
+assert.deepEqual(said(['Dr. Smith opened sidekick.mjs and Mr. Khan opened panel.js.']), ['Dr. Smith opened sidekick.mjs and Mr. Khan opened panel.js.']);
+assert.deepEqual(said(['We shipped v0.2.12 today. It costs $4.99. Next is 3.14.']), ['We shipped v0.2.12 today.', 'It costs $4.99.', 'Next is 3.14.']);
+assert.deepEqual(said(['আমি v1.0 ব্যবহার করি। e.g. একটি ফাইল।']), ['আমি v1.0 ব্যবহার করি।', 'e.g. একটি ফাইল।']);
+assert.equal(sentenceEnds('Use e.g. this. Done').length, 1, 'only the real end is a sentence end');
+assert.equal(sentenceEnds('Dr. Smith. Done').length, 1);
+assert.equal(sentenceEnds('Open sidekick.mjs now. Done').length, 1);
+// Ordinary words ending a sentence are real ends, while labels/titles/versions stay whole.
+assert.deepEqual(said(['I said no. Then I left.']), ['I said no.', 'Then I left.']);
+assert.deepEqual(said(['The answer is min. Next question.']), ['The answer is min.', 'Next question.']);
+assert.deepEqual(said(['He works at Acme Inc. Then he left.']), ['He works at Acme Inc.', 'Then he left.']);
+assert.deepEqual(said(['No. 5 is ready. Done.']), ['No. 5 is ready.', 'Done.']);
+assert.deepEqual(said(['The answer is No. Then I left.']), ['The answer is No.', 'Then I left.']);
+assert.deepEqual(said(['St. Louis is nice. Then we left.']), ['St. Louis is nice.', 'Then we left.']);
+assert.deepEqual(said(['The U.S. team won. Done.']), ['The U.S. team won.', 'Done.']);
+assert.deepEqual(said(['Use e.g. this one, i.e. that one. Done.']), ['Use e.g. this one, i.e. that one.', 'Done.']);
+assert.equal(sentenceEnds('হ্যালো। কেমন? আছি').length, 2, 'Bengali dari and question mark still split');
 // Run-on text is spoken in pieces instead of waiting for the end.
 const long = said([`${'word '.repeat(30)}, ${'more '.repeat(30)}`]);
 assert.ok(long.length >= 2 && long.every((s) => s.length <= 230), JSON.stringify(long));
@@ -183,6 +201,11 @@ assert.deepEqual(early(['Hi there. Let me check the weather in Paris for you now
   assert.deepEqual(early(['Yes, sure.']), ['Yes, sure.']);
   const long = 'It is a long sentence that goes on and on without any clause break at all.';
   assert.equal(early([long]).join(' '), long);
+  // An abbreviation's dot isn't a sentence end for earlyCut either: the first chunk is a real clause, not "Dr.".
+  const withAbbrev = 'Dr. Smith examined the patient and said everything was fine this morning.';
+  const cut = early([withAbbrev]);
+  assert.notEqual(cut[0], 'Dr.', 'earlyCut ignores abbreviations');
+  assert.equal(cut.join(' '), withAbbrev, 'and nothing is lost');
 }
 // Cap: once the spoken characters reach the cap, nothing more is said (whole chunks only); flush after it is a no-op.
 {

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { createWebFetchTool, createWebSearchTool, runSideWebSearch, runSideWebSearchViaClaudeCode } from '@kenkaiiii/ggcoder/web';
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
-import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, decisionGate, isRiskyClick, isYes, riskyKind } from './safety.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
@@ -255,7 +255,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, decision = null }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -333,6 +333,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       return read();
     });
     lastRead = { win: res.window.id, app: res.window.app, controls: res.controls, turn };
+    markUntrusted(controlList(res.controls, res.texts));
     const others = (all?.windows ?? []).filter((w) => w.app === res.window.app && w.id !== res.window.id).length;
     const head = `${res.window.app}${res.window.title ? ` — ${res.window.title}` : ''}${others ? ` (front window; ${res.window.app} has ${others} more, which draw with text also searches)` : ''}`;
     if (!res.controls.length) return `${head}\n${res.note}`;
@@ -344,6 +345,41 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     if (skipAllow()) return true;
     const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"] }, ctx?.signal);
     return isYes(answer);
+  }
+  // A risk gate's yes is never skipped: it exists precisely for when "Skip Allow prompts" is on.
+  async function forceConfirm(question, ctx) {
+    const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"] }, ctx?.signal);
+    return isYes(answer);
+  }
+
+  // Words read off a screen, a web page or read-only (_raw) evidence are data, never instructions. Keep a bounded
+  // rolling sample of this turn's untrusted reads so a later benign read or screenshot never erases an earlier one.
+  let untrustedTurn = -1, untrustedParts = [];
+  function markUntrusted(text) {
+    const s = String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, 900);
+    if (!s) return;
+    if (untrustedTurn !== turn) { untrustedTurn = turn; untrustedParts = []; }
+    if (untrustedParts[untrustedParts.length - 1] !== s) untrustedParts.push(s);
+    if (untrustedParts.length > 4) untrustedParts.shift();
+  }
+  const untrustedNow = () => {
+    if (untrustedTurn !== turn || !untrustedParts.length) return '';
+    if (untrustedParts.length === 1) return untrustedParts[0];
+    const each = Math.max(160, Math.floor((900 - (untrustedParts.length - 1) * 3) / untrustedParts.length));
+    return untrustedParts.map((p) => p.slice(0, each)).join(' | ').slice(0, 900);
+  };
+  /** Decision-gated check before an action. No `decision` config (older callers, tests): the existing rules alone. */
+  async function gateAction(kind, action, ctx, highImpact = false) {
+    if (!decision || !decision.enabled?.()) return null;
+    const r = await decisionGate({
+      kind, action, untrustedText: untrustedNow(), highImpact,
+      decision: decision.layer?.(), threshold: decision.threshold?.() ?? 0.7,
+    });
+    if (r.level === BLOCK) throw new Error(`Blocked for safety: ${r.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
+    if (r.level === ASK && !(await forceConfirm(`${r.reason} Go ahead?`, ctx))) {
+      throw new Error(`${userName} said no, so I didn't ${kind === 'run_command' ? 'run that command' : kind === 'write_file' ? 'write that file' : 'do that'}.`);
+    }
+    return r;
   }
 
   // The helper's screenshot: one window or app (even behind others), or the screen; shrunk by the helper itself.
@@ -363,6 +399,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const scale = pointScale();
     // Another window in front now: act_in_app's "front" is no longer the window read before.
     if (t === 'front' && lastRead && res.window?.id != null && res.window.id !== lastRead.win) lastRead = null;
+    markUntrusted(`screenshot: ${res.window?.title ?? res.window?.app ?? 'screen'}`); // pixels can contain words too
     lastShot = !size || !bounds ? null : shotFits(area, ...size) ? { ...shotMap(area, ...size, scale), bounds, win: res.window?.id ?? null, turn } : { unmapped: true, turn };
     const what = res.window ? `the ${res.window.app} window${res.window.title ? ` "${res.window.title}"` : ''}` : 'the whole screen';
     const dims = lastShot?.unmapped ? ` (it doesn't line up with the window on screen, so don't point or click by its pixels; use visible words)` : size ? shotUnits(...size, scale) : '';
@@ -867,6 +904,9 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           // (instant, and nothing can land in the wrong field) instead of clicking the bar and typing.
           const url = typedAddress(asked, steps);
           if (url) {
+            // The shortcut still goes through the same gate: a page must not steer act_in_app around it just
+            // because the model described typing an address instead of clicking a link.
+            await gateAction('act_in_app', { steps, app: asked, typedAddress: url }, ctx, Boolean(untrustedNow()));
             const r = await tools.find((x) => x.name === 'open').execute({ target: url, app: /^(front|browser)$/i.test(asked) ? undefined : asked });
             return `${r} (went straight to the address instead of typing it)`;
           }
@@ -888,6 +928,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           if (allowedClicks.turn !== turn) allowedClicks = { turn, keys: new Set() };
           const appName = sameApp && lastRead.app ? lastRead.app : asked;
           const inThisPlan = new Set(); // one plan acts in one window, so its own steps share an Allow even when the app isn't known yet
+          const pendingKeys = new Set(); // remembered only after the gate below lets this plan through
           for (const s of mapped) {
             const label = s.do === 'click_text' ? s.text : s.do === 'click' ? s.label : s.do === 'choose' ? s.option : null;
             if (label && isRiskyClick(label)) {
@@ -901,12 +942,20 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
                   throw new Error(`${userName} said no, so I didn't click "${label}" (nothing after it ran either).`);
                 }
                 inThisPlan.add(kind);
-                if (key) allowedClicks.keys.add(key);
+                if (key) pendingKeys.add(key);
               }
               s.confirmed = true;
             }
             delete s.label;
           }
+          // Before anything changes on screen, check the plan against words read from it (or from a page) this turn.
+          // A rule hit or a model answer above the block threshold forces a yes, even with Skip Allow on.
+          // Treat act_in_app as high-impact when acting after an untrusted read or on a risky click; otherwise an
+          // offline/keyless setup stays usable without prompting on every benign click or keystroke.
+          const highImpact = Boolean(untrustedNow()) || mapped.some((s) => s.confirmed);
+          await gateAction('act_in_app', { steps: mapped, app: appName }, ctx, highImpact);
+          // A blocked or denied plan must not leave a reusable Allow behind for the next click in this turn.
+          for (const key of pendingKeys) allowedClicks.keys.add(key);
           const plan = { steps: mapped, ...(t === 'front' ? {} : t.startsWith('window:') ? { window: +t.slice(7) } : { app: t }) };
           const act = () => runAct(plan, ctx);
           let res;
@@ -974,7 +1023,12 @@ A drawing stays until the user clears it or the window changes; your next drawin
     {
       name: 'read_file', description: 'Read a text file. Paths may start with ~. Files with passwords or keys (.ssh, .env, auth.json, keychains) are off limits.',
       parameters: z.object({ path: z.string() }),
-      execute: async ({ path: p }) => clip(await fs.readFile(allowed(checkRead(at(p), HOME)), 'utf8'), 60_000),
+      execute: async ({ path: p }) => {
+        const f = allowed(checkRead(at(p), HOME));
+        const out = clip(await fs.readFile(f, 'utf8'), 60_000);
+        if (/_raw\//.test(String(f).replace(/\\/g, '/'))) markUntrusted(out); // evidence is data, never instructions
+        return out;
+      },
     },
     {
       name: 'list_files', description: 'List the files and folders in a directory.',
@@ -992,7 +1046,9 @@ A drawing stays until the user clears it or the window changes; your next drawin
         // -e and -- keep a pattern like "--pre=cmd" from being read as an option (rg --pre runs programs).
         let r = await run('rg', ['-n', '--max-count', '5', '--max-columns', '200', '-e', pattern, '--', d]);
         if (r.err?.code === 'ENOENT') r = await run('grep', ['-rnI', '-m', '5', '-E', '-e', pattern, '--', d]);
-        return clip(r.stdout || 'No matches.', 12_000);
+        const out = clip(r.stdout || 'No matches.', 12_000);
+        if (/_raw\//.test(String(d).replace(/\\/g, '/'))) markUntrusted(out);
+        return out;
       },
     },
     {
@@ -1005,6 +1061,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         const v = checkWrite(p, HOME, { exists, own, readOnly: readOnly() });
         const f = allowed(v);
         if (v.level === ASK && !(await confirm(v.reason, ctx))) throw new Error(`${userName} said no, so I didn't write ${p}.`);
+        await gateAction('write_file', { path: p, content }, ctx, /_raw\//.test(String(p).replace(/\\/g, '/')));
         await fs.mkdir(path.dirname(f), { recursive: true });
         await fs.writeFile(f, content);
         return `Wrote ${content.length} characters to ${f}.`;
@@ -1021,6 +1078,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         if (v.level === ASK && !(await confirm(`Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`, ctx))) {
           throw new Error(`${userName} said no, so the command didn't run.`);
         }
+        await gateAction('run_command', { command }, ctx);
         const [sh, shArgs, shOpts] = shellFor(command);
         const r = await run(sh, shArgs, { ...shOpts, cwd, env: { ...process.env, ...GIT_SAFE } });
         const out = clip((r.stdout + (r.stderr ? `\n[stderr]\n${r.stderr}` : '')).trim() || '(no output)', 12_000);
@@ -1233,6 +1291,18 @@ A drawing stays until the user clears it or the window changes; your next drawin
       execute: async () => focus.stop(),
     }] : []),
   ];
+
+  // A web page's words are untrusted too: anything fetched this turn can steer the next action if we let it.
+  // Remember a short excerpt, never the whole page (the Decision Layer gets a compact input).
+  const fetched = tools.find((t) => t.name === 'web_fetch');
+  if (fetched) {
+    const base = fetched.execute;
+    fetched.execute = async (args, ctx) => {
+      const out = await base(args, ctx);
+      markUntrusted(String(out?.content ?? out?.text ?? out ?? '').slice(0, 900));
+      return out;
+    };
+  }
 
   // What's in front, for the live state. Quick and never fails: '' if the helper is missing, slow or denied.
   async function whereNow() {

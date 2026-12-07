@@ -12,6 +12,8 @@ import { ClaudeCodeAgent } from './claudecode.mjs';
 import { CodexAgent } from './codex.mjs';
 import { agentEvents } from './agentstream.mjs';
 import { createTools } from './tools.mjs';
+import { createDecisionLayer, DECISION_MODEL } from './decision.mjs';
+import { createGatewayFetch } from './local.mjs';
 import { guardTools } from './loopguard.mjs';
 import { agentSystem, checkFinish, steersAfterTurn, toolsFor } from './agents.mjs';
 
@@ -69,12 +71,23 @@ async function run({ agent: a, model: md, content }) {
   allow = a.allow !== false;
   route = steersAfterTurn(md.route) ? md.route : 'api';
   let result = null;
+  // agents.mjs sends the gate settings with the start message; the key is fetched from the parent on demand.
+  const dec = a.decision ?? null;
+  const gateOn = dec ? dec.on !== false : false;
+  const decisionLayer = gateOn ? createDecisionLayer({
+    enabled: () => gateOn,
+    model: () => dec?.model ?? DECISION_MODEL,
+    getKey: async () => (await request({ t: 'decision_key' }))?.key ?? null,
+  }) : null;
+  const decisionThreshold = () => { const n = Number(dec?.threshold); return Number.isFinite(n) && n >= 0 && n <= 1 ? n : 0.7; };
   const { tools: all } = createTools({
     // The overlay hears an operator take the cursor (and where each step lands), as it does for the chat's own act_in_app.
     allowActions: () => allow, ui: (m) => { if (m?.kind === 'hands') send({ t: 'ui', m }); }, openUrl: () => {}, onCommitments: () => {}, showList: () => {}, fmtWhen: (ms) => new Date(ms).toLocaleString(),
     commitmentsText: () => '', userName: a.userName || 'The user', workdir: a.dir, own: a.dir, readOnly: () => a.readOnly ?? [], pointScale: () => pointScale(md.model ?? ''),
     // Its whole job is one request (nothing here starts a new one), so a yes covers one risky click, never the rest of the run.
     rememberAllow: false,
+    // Operator and maker agents get the same decision-gated safety check as the chat's tools.
+    decision: { enabled: () => gateOn, layer: () => decisionLayer, threshold: decisionThreshold },
     ask: (opts, signal) => request({ t: 'ask', question: String(opts?.placeholder ?? '').slice(0, 300) }, signal).then((yes) => (yes ? 'yes' : null)),
     // web_search's side search runs on the same Anthropic sign-in as this agent; other providers use the keyless engines.
     sideSearch: async () => {
@@ -121,6 +134,8 @@ async function run({ agent: a, model: md, content }) {
   else {
     agent = new Agent({
       ...common, provider: md.provider, maxTurnExtensions: 0, baseUrl: md.baseUrl, transportSessionId: a.id ? `jarvis-agent-${a.id}` : undefined,
+      // A gateway that rejects reasoning_effort/thinking is retried once without it and remembered for this endpoint.
+      fetch: createGatewayFetch(),
       resolveCredentials: async () => {
         const c = await request({ t: 'creds' });
         if (!c?.apiKey) throw new Error(c?.error || 'No sign-in for this model.');

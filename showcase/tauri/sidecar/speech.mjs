@@ -4,6 +4,29 @@
 //   "Sources:" line are for the screen only (lists and drafts show on screen, never read out).
 // - markdown, links, URLs, emoji, file paths and long code are dropped from what's said.
 const SENTENCE_END = /[.!?…।]+["'”’)\]]*(?=\s)/g;
+
+// A "." is not a sentence end when it belongs to an abbreviation or an initial: "e.g.", "i.e.", "Dr.", "Mr.",
+// "a.m.", "U.S.", "etc.". Versions (v0.2.12), filenames (sidekick.mjs, panel.js) and decimals ($4.99, 3.14) have
+// their dot *inside* a token, so SENTENCE_END's `(?=\s)` already leaves them alone. Ordinary words that can end a
+// sentence ("no", "min", "max", "Inc", "Co", "St") are deliberately not abbreviations here. "No. 5" is a numbered
+// label and is kept separately. Bengali দাড়ি (।), ?, ! and … always split.
+const ABBREV = /\b(?:e\.g|i\.e|a\.m|p\.m|u\.s|etc|vs|approx|Dr|Mr|Mrs|Ms|Prof|Sr|Jr|Mt|Fig|Ltd|Corp|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec|Mon|Tues?|Wed|Thurs?|Fri|Sat|Sun)\b$/i;
+const CASE_ABBREV = /\bSt$/;
+const NUMBER_LABEL = /\bNo$/i; // "No. 5" is a label only when a digit follows
+const INITIAL = /(?:^|[\s(“"'‘\[{])\p{L}$/u;
+/** Sentence-end candidate matches, with abbreviations/initials filtered out and the Bengali dari kept. */
+export function sentenceEnds(line) {
+  const out = [];
+  SENTENCE_END.lastIndex = 0;
+  let m;
+  while ((m = SENTENCE_END.exec(line))) {
+    const before = line.slice(0, m.index);
+    const after = line.slice(m.index + m[0].length);
+    if (/^\.+$/.test(m[0]) && (ABBREV.test(before) || CASE_ABBREV.test(before) || (NUMBER_LABEL.test(before) && /^\s+\d/.test(after)) || INITIAL.test(before))) continue;
+    out.push({ index: m.index, end: m.index + m[0].length, text: m[0] });
+  }
+  return out;
+}
 const SCREEN_ONLY = /^\s*(?:[-*•+]\s|\d{1,2}[.)]\s|>|#{1,6}\s|\||sources?\s*:)/i;
 const LONG = 220; // speak a run-on sentence in pieces rather than wait for its end
 
@@ -155,8 +178,8 @@ function earlyCut(line, nl, all) {
   for (const m of line.matchAll(/[,;:](?=\s)/g)) take(m.index + 1, m.index + 1);
   for (const m of line.matchAll(/\s[-–—](?=\s)/g)) take(m.index, m.index + m[0].length); // a spaced dash: not said
   let ended = false;
-  for (const m of line.matchAll(SENTENCE_END)) {
-    const end = m.index + m[0].length;
+  for (const m of sentenceEnds(line)) {
+    const end = m.end;
     if (end < line.length || nl >= 0 || all) { ended = true; take(end, end); } // at the end of a finished reply, its last sentence is complete
   }
   if (best) return best;
@@ -230,9 +253,7 @@ export class SpeechText {
       let cut = -1, from = -1;
       if (first) { cut = first.end; from = first.from; }
       else {
-        SENTENCE_END.lastIndex = 0;
-        let m;
-        while ((m = SENTENCE_END.exec(line))) { if (m.index + m[0].length < line.length || nl >= 0) { cut = m.index + m[0].length; break; } }
+        for (const m of sentenceEnds(line)) { if (m.end < line.length || nl >= 0) { cut = m.end; break; } }
         if (cut < 0 && nl >= 0) cut = nl;
         if (cut < 0 && line.length > LONG) { const sp = line.lastIndexOf(', ', LONG); cut = sp > 40 ? sp + 1 : line.lastIndexOf(' ', LONG); }
         if (cut <= 0) {

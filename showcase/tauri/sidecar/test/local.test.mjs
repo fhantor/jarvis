@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import { LOCAL_API_KEY_PLACEHOLDER, getAuthStorageKeys, getModel, getModelsForProvider, getSupportedThinkingLevels } from '@kenkaiiii/gg-core';
 import {
-  LMSTUDIO, MAX_SERVERS, MIN_CONTEXT, OLLAMA, OLLAMA_KEY, PROVIDER_PRESETS, connectLocal, contextNote, downNote, forgetLocal, localModels, newServer, noModelsNote,
-  parseCustomModels, serverFor, serverList, serverUrl, syncLocal,
+  LMSTUDIO, MAX_SERVERS, MIN_CONTEXT, OLLAMA, OLLAMA_KEY, PROVIDER_PRESETS, clearGatewayFetchCache, connectLocal, contextNote, createGatewayFetch, downNote, forgetLocal, gatewayCacheKey,
+  localModels, newServer, noModelsNote, parseCustomModels, serverFor, serverList, serverUrl, supportsCustomThinking, syncLocal, thinkingParamFor, thinkingParamRejected, thinkingValueFor,
 } from '../local.mjs';
 
 const model = (rawId, o = {}) => ({ rawId, endpointId: 'ollama', contextWindow: 4096, contextWindowKnown: false, supportsTools: true, supportsImages: true, supportsThinking: true, ...o });
@@ -174,4 +174,71 @@ const cc401 = await connectLocal(auth2, ccEndpoint, {
 assert.equal(cc401.ok, false);
 forgetLocal(ccEndpoint.id);
 
+// Custom reasoning models: o1/o3/o4 (not the unrelated 01/03/04), and thinking-effort mapping per gateway.
+assert.equal(supportsCustomThinking('o1'), true);
+assert.equal(supportsCustomThinking('o3-mini'), true);
+assert.equal(supportsCustomThinking('o4-mini'), true);
+assert.equal(supportsCustomThinking('01'), false, 'digits are not the OpenAI o-series');
+assert.equal(supportsCustomThinking('03'), false);
+assert.equal(supportsCustomThinking('04'), false);
+assert.equal(supportsCustomThinking('openai/o1-preview'), true);
+assert.equal(supportsCustomThinking('plain-llama:8b'), false);
+assert.equal(supportsCustomThinking('deepseek/deepseek-v4.1-flash'), true);
+assert.equal(thinkingParamFor({ provider: 'local' }), 'reasoning_effort');
+assert.equal(thinkingParamFor({ provider: 'commandcode', model: 'deepseek/deepseek-v4.1-flash' }), 'reasoning_effort', 'Command Code takes OpenAI-style effort even for DeepSeek model ids');
+assert.equal(thinkingParamFor({ provider: 'opencode-go', model: 'deepseek-v4.1-flash-free' }), 'reasoning_effort');
+assert.equal(thinkingParamFor({ provider: 'opencode-zen' }), 'reasoning_effort');
+assert.equal(thinkingParamFor({ provider: 'deepseek', model: 'deepseek-reasoner' }), 'thinking');
+assert.equal(thinkingParamFor({ provider: 'glm', model: 'glm-5' }), 'thinking');
+assert.equal(thinkingValueFor('high', 'reasoning_effort'), 'high');
+assert.equal(thinkingValueFor('max', 'reasoning_effort'), 'high', 'most gateways reject xhigh/max');
+assert.equal(thinkingValueFor('ultra', 'reasoning_effort'), 'high');
+assert.equal(thinkingValueFor('off', 'reasoning_effort'), undefined);
+assert.deepEqual(thinkingValueFor('medium', 'thinking'), { type: 'enabled' });
+assert.deepEqual(thinkingValueFor('off', 'thinking'), { type: 'disabled' });
+assert.equal(thinkingParamRejected('400 Bad Request: Unknown parameter: `reasoning_effort`'), true);
+assert.equal(thinkingParamRejected('400 Bad Request: `thinking` is not supported'), true);
+assert.equal(thinkingParamRejected('400 Bad Request: invalid api key'), false);
+
+// A gateway that 400s on reasoning_effort: one retry without it, then cached for that endpoint+model.
+{
+  const cache = new Map();
+  clearGatewayFetchCache(cache);
+  const calls = [];
+  const response = (status, detail = '') => ({ status, clone: () => ({ text: async () => detail }) });
+  const impl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push([url, body]);
+    return 'reasoning_effort' in body ? response(400, 'Unknown parameter: reasoning_effort') : response(200);
+  };
+  const fetch = createGatewayFetch(impl, cache);
+  const url = 'https://api.commandcode.ai/provider/v1/chat/completions';
+  const init = { method: 'POST', body: JSON.stringify({ model: 'deepseek/deepseek-v4.1-flash', reasoning_effort: 'low', messages: [] }) };
+  const r = await fetch(url, init);
+  assert.equal(r.status, 200, 'the retry succeeds');
+  assert.equal(calls.length, 2);
+  assert.equal('reasoning_effort' in calls[1][1], false, 'retry dropped the rejected parameter');
+  assert.deepEqual([...cache.get(gatewayCacheKey(url, 'deepseek/deepseek-v4.1-flash'))], ['reasoning_effort']);
+  calls.length = 0;
+  await fetch(url, init);
+  assert.equal(calls.length, 1, 'later turns never send it again to this endpoint+model');
+  assert.equal('reasoning_effort' in calls[0][1], false);
+  calls.length = 0;
+  await fetch(url, { method: 'POST', body: JSON.stringify({ model: 'another-model', reasoning_effort: 'low' }) });
+  assert.ok('reasoning_effort' in calls[0][1], 'a different model is still tried normally first');
+  assert.equal(calls.length, 2, 'and only that new endpoint+model is probed');
+}
+// A 400 that isn't about a reasoning parameter is left alone; so is a non-JSON body.
+{
+  const cache = new Map();
+  const calls = [];
+  const impl = async (url, init) => { calls.push(init.body); return { status: 400, clone: () => ({ text: async () => 'invalid api key' }) }; };
+  const fetch = createGatewayFetch(impl, cache);
+  const init = { body: JSON.stringify({ model: 'x', reasoning_effort: 'high' }) };
+  assert.equal((await fetch('https://x/v1/chat/completions', init)).status, 400);
+  assert.equal(calls.length, 1, 'no pointless retry for an auth error');
+  assert.equal(cache.size, 0);
+  await fetch('https://x/v1/chat/completions', { body: 'not json' });
+  assert.equal(calls.length, 2);
+}
 console.log('local: ok');
