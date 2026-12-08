@@ -315,6 +315,11 @@ html, body { height: 100%; background: transparent; }
 /* A longer hint (a setting's small line, or a whole sentence under a choice) wraps instead of cutting off. */
 .why.wrap, .setting > span small.wrap { white-space: normal; }
 .setting small.bad { color: var(--danger); white-space: normal; }
+/* Hybrid Memory: one quiet bar above the Memory tabs: engine badge, counts, last re-rank and rolling context. */
+.hybrid-memory { display: grid; gap: 3px; padding: 9px 11px; border: 1px solid var(--line); background: var(--bg); }
+.hybrid-memory .hm-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.hybrid-memory .pill { padding: 3px 8px; border: 1px solid var(--accent); font: 700 var(--t-small)/1.4 var(--mono); color: var(--accent); white-space: nowrap; }
+.hybrid-memory .hm-counts { font: var(--t-small)/1.4 var(--mono); color: var(--ink-2); }
 
 /* ---------- effort: how hard a model thinks, a slider under its model choice ---------- */
 /* A slot's block: its model row, then its Effort slider, full width like the rows. --t: the thumb's width, which the

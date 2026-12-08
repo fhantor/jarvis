@@ -431,10 +431,29 @@
   }
 
   // ---------------------------------------------------------------- Memory
+  // A compact hybrid-memory bar: engine, counts, the last re-rank's candidate→selected, and rolling context.
+  function hybridMemoryCard() {
+    const h = state.hybridMemory;
+    if (!h) return null;
+    const rank = h.lastRerank ?? {}, episodes = Array.isArray(h.episodes) ? h.episodes : [];
+    const count = h.episodeCount ?? (Array.isArray(h.episodes) ? h.episodes.length : h.episodes ?? 0);
+    const counts = `Active ${h.activeFacts ?? 0} · Superseded ${h.supersededFacts ?? 0} · Episodes ${count}`;
+    const rerank = rank.candidates ? `${rank.candidates} → ${rank.selected} re-ranked${rank.usedDecision ? ' · decided' : ''}` : null;
+    const handoff = String(h.handoff?.summary ?? '').trim().slice(0, 240);
+    const episode = String(episodes[0]?.summary ?? '').trim().slice(0, 240);
+    return el('div', { className: 'hybrid-memory', 'data-k': 'hybrid-memory', role: 'status' },
+      el('div', { className: 'hm-head' },
+        el('span', { className: 'pill', textContent: h.sqlite ? 'SQLite FTS5 + Embeddings' : 'File memory' }),
+        el('span', { className: 'hm-counts', textContent: counts })),
+      rerank ? el('p', { className: 'why wrap', textContent: rerank }) : null,
+      handoff ? el('p', { className: 'why wrap', textContent: `Working handoff: ${handoff}` }) : null,
+      episode ? el('p', { className: 'why wrap', textContent: `Workspace episode: ${episode}` }) : null);
+  }
   // Two tabs, What I remember and Commitments, each a page at a time; Get to know me at the end of the tab row.
   function memory() {
     const on = ui.mtab === 'commits' ? 'commits' : 'facts';
     return [
+      hybridMemoryCard(),
       el('div', { className: 'mhead' },
         tabRow('Memory', 'mem-panel', [['facts', 'What I remember'], ['commits', 'Commitments']], on, (id) => { ui.mtab = id; }),
         link('Get to know me', () => act('intro', true), { k: 'intro', disabled: state.intro })),
@@ -1112,7 +1131,9 @@
           toggle('Point & Speak', 'Add the words and control under your pointer to the request.', state.decision.pointAndSpeak, () => act('pointandspeak'), 'pointandspeak'),
           toggle('Post-click check', 'If a click changed nothing on screen, ask the quick model whether it landed.', state.decision.postClickVerify, () => act('postclickverify'), 'postclickverify'),
           picks('Browser bridge port', [['9222', '9222 (default)'], ['9223', '9223'], ['9333', '9333']], String(state.decision.cdpPort ?? 9222), (x) => act(`cdpport:${x}`), 'cdpport', 'Local Chrome/Edge debugging port used to read page controls'),
-        ] : null) : null,
+        ] : null,
+        toggle('Decision memory re-ranking', 'Pick the most relevant facts before each turn, with a stable prompt-cache signature.', state.hybridMemory?.rerank !== false, () => act('memoryrerank'), 'memoryrerank'),
+        toggle('Background consolidation', 'Supersede old facts quietly instead of stacking new ones.', state.hybridMemory?.consolidation !== false, () => act('memoryconsolidation'), 'memoryconsolidation')) : null,
       // Help (it was on the About page): the setup guide, the logs and a diagnostics file to send.
       group('Help', null, null,
         el('div', { className: 'links' },
@@ -1540,6 +1561,14 @@
       callState: ['standby', 'active_call', 'soft_sleep', 'acting'].includes(q.get('call')) ? q.get('call') : 'standby',
       smartRouting: q.get('routing') !== 'off', windowWatch: q.get('window') !== 'off',
       routing: { on: q.get('routing') !== 'off', route: q.get('route') ?? null, effort: q.get('effort') ?? null, usedDecision: q.has('decided') },
+      // Phase 4: ?hybrid=off shows the file-memory badge; ?rerank=18:6 mocks a re-rank; ?handoff=… sets the card.
+      hybridMemory: {
+        sqlite: q.get('hybrid') !== 'off', activeFacts: 3, supersededFacts: 2, episodeCount: 1,
+        rerank: q.get('memoryrerank') !== 'off', consolidation: q.get('memoryconsolidation') !== 'off',
+        lastRerank: (() => { const [c, n] = String(q.get('rerank') ?? '18:6').split(':').map(Number); return { candidates: c || 0, selected: n || 0, usedDecision: q.has('decided'), at: Date.now() }; })(),
+        handoff: q.has('handoff') ? { summary: String(q.get('handoff')), openThreads: ['Q3 launch'] } : null,
+        episodes: q.has('episode') ? [{ summary: String(q.get('episode')) }] : [],
+      },
     });
     const slotLabels = { ptt: 'Push to talk', liveToggle: 'Toggle live call', quickMute: 'Quick mute', highlight: 'Highlight / ink', emergencyAbort: 'Emergency abort' };
     s.shortcuts.voiceSlots = Object.entries(s.voiceHotkeys).map(([id, accel]) => ({ id, label: slotLabels[id] ?? id, words: accel ? accel.replace(/Key([A-Z])/g, '$1').replace(/\+/g, ' + ') : 'Not set', value: accel || 'off' }));
@@ -1585,6 +1614,12 @@
       if (id === 'ambientgating') { s.ambientGating = !s.ambientGating; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'smartrouting') { s.smartRouting = !s.smartRouting; s.routing.on = s.smartRouting; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'windowwatch') { s.windowWatch = !s.windowWatch; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id === 'memoryrerank' || id === 'memoryconsolidation') {
+        const key = id === 'memoryrerank' ? 'rerank' : 'consolidation';
+        s.hybridMemory[key] = !s.hybridMemory[key];
+        if (key === 'rerank' && !s.hybridMemory.rerank) s.hybridMemory.lastRerank = { candidates: 0, selected: 0, usedDecision: false };
+        setTimeout(() => window.__panel({ kind: 'state', state: s }), 120);
+      }
       if (id.startsWith('vhotkey:')) {
         const [, slot, accel] = id.split(':');
         s.voiceHotkeys[slot] = accel === 'off' ? '' : accel;

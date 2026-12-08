@@ -2,8 +2,9 @@
 // Writes are atomic (temp file, fsync, rename) and serialised per file, files are private (0600),
 // and a file that fails to parse is kept aside as *.corrupt-<time> instead of being overwritten.
 import { dataPaths, jarvisDir } from './datadir.mjs';
+import { BACKUP_SUFFIX, createMemDb, factsDigest } from './memdb.mjs';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, renameSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, renameSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -15,7 +16,65 @@ const MEMORY = path.join(DIR, 'memory.json');
 const SESSION_FILE = /^\d{8}-\d{6}-[a-z0-9]{6}\.json$/;
 const KEEP_SESSIONS = 60;
 
+// Local SQLite memory is optional: it backs up memory.json before the first migration, and every JSON write stays
+// authoritative so sync and older versions keep working. Nothing here touches Second Brain _raw/ folders.
+let memoryDb = null, memoryDbPromise = null;
+let pendingMemOps = 0, migratedOnce = false, reconciledOnce = false;
 const chains = new Map();
+
+export const ensureMemDb = () => {
+  if (!memoryDbPromise) {
+    memoryDb = createMemDb({ dir: DIR, jsonPath: MEMORY });
+    memoryDbPromise = memoryDb.open().then((ok) => {
+      if (!ok) memoryDb = null;
+      return ok;
+    }).catch(() => { memoryDb = null; return false; });
+  }
+  return memoryDbPromise;
+};
+
+/**
+ * Serialise SQLite work on the 'memdb' chain and release the file as soon as the queue drains. Windows refuses to
+ * delete a temp folder while memory.sqlite is still open, so a handle that stayed open across turns broke tests that
+ * cleaned up in an 'exit' handler. Each awaited call (and flushWrites()) now leaves the handle closed again.
+ */
+const withMemDb = (fn) => {
+  const run = async () => {
+    pendingMemOps++;
+    try {
+      if (await ensureMemDb() && memoryDb?.available) {
+        loadMemory(); // sets memoryReadOnly from the authoritative JSON before we decide to write to SQLite
+        const hasJson = existsSync(MEMORY) || existsSync(`${MEMORY}.bak`);
+        if (!hasJson && Number(memoryDb.stats().activeFacts) > 0) memoryTrusted = false; // an index with no JSON is orphaned
+        if (!reconciledOnce && !memoryReadOnly && memoryTrusted && hasJson) {
+          reconciledOnce = true;
+          // Reconcile only when an authoritative JSON file actually exists: an empty cache must never wipe SQLite.
+          try { memoryDb.reconcileFacts(loadMemory().facts); } catch { /* JSON stays authoritative either way */ }
+        }
+        return await fn(memoryDb);
+      }
+      return undefined;
+    } finally {
+      pendingMemOps--;
+      if (pendingMemOps === 0 && memoryDb) {
+        try { memoryDb.close(); } catch {}
+        memoryDbPromise = null; // the next operation reopens; meta/migration state is already on disk
+      }
+    }
+  };
+  const next = (chains.get('memdb') ?? Promise.resolve()).then(run, run);
+  const settled = next.catch(() => undefined); // SQLite is optional: an error falls through to the JSON path
+  chains.set('memdb', settled); // flushWrites() waits for SQLite mirrors too
+  return settled;
+};
+
+// A memory.json written by a newer app is read-only: nothing may be mirrored into SQLite in that mode.
+const mirror = (fn) => (memoryReadOnly ? undefined : withMemDb(fn));
+
+// Last-resort hooks: withMemDb already closes on idle, but an abrupt exit can happen between operations.
+const closeMemDbOnExit = () => { try { memoryDb?.close(); } catch {} };
+process.on('beforeExit', closeMemDbOnExit); // tests delete their temp folder in an 'exit' handler registered earlier
+process.on('exit', closeMemDbOnExit);
 /** Atomic JSON write. `backup` keeps the previous version as <file>.bak. */
 export function writeJson(file, data, { backup = false } = {}) {
   const run = async () => {
@@ -30,10 +89,12 @@ export function writeJson(file, data, { backup = false } = {}) {
     }
     if (backup && existsSync(file)) await fs.copyFile(file, `${file}.bak`).catch(() => {});
     await fs.rename(tmp, file);
+    return true;
   };
   const next = (chains.get(file) ?? Promise.resolve()).then(run, run);
-  chains.set(file, next.catch(() => {}));
-  return next.catch((e) => console.error(`[store] write ${path.basename(file)} failed`, e));
+  chains.set(file, next.catch(() => false));
+  // Returns whether the write landed, so saveMemory() can skip the SQLite mirror when JSON is authoritative but unwritable.
+  return next.catch((e) => { console.error(`[store] write ${path.basename(file)} failed`, e); return false; });
 }
 
 /** Resolves once every write queued so far has landed (or failed), so quitting never cuts one off. */
@@ -229,12 +290,20 @@ function newId(prefix) {
   for (;;) { const id = `${prefix}${randomBytes(3).toString('hex')}`; if (!taken.has(id)) return id; }
 }
 
+/**
+ * A corrupt memory.json is moved aside on the first startup. On the next startup neither it nor its .bak exists,
+ * but the SQLite index and/or pre-SQLite backup are still there: that is untrusted memory, not a fresh install.
+ */
+const hasOrphanedMemoryBackup = () => existsSync(`${MEMORY}${BACKUP_SUFFIX}`)
+  || (existsSync(DIR) && readdirSync(DIR).some((n) => n.startsWith('memory.json.corrupt-')));
+
 let memory = null;
 let memoryReadOnly = false; // written by a newer app: leave the file alone rather than downgrade it
 let memoryTrusted = true; // false when memory was there but couldn't be read: sync mustn't take that as everything deleted
 const loadMemory = () => {
   if (memory) return memory;
-  const had = existsSync(MEMORY) || existsSync(`${MEMORY}.bak`);
+  const hasJsonOrBak = existsSync(MEMORY) || existsSync(`${MEMORY}.bak`);
+  const had = hasJsonOrBak || hasOrphanedMemoryBackup();
   const m = readJson(MEMORY, { backup: true });
   if (typeof m?.version === 'number' && m.version > 1) {
     memoryReadOnly = true;
@@ -245,7 +314,17 @@ const loadMemory = () => {
   if (!Array.isArray(memory.facts)) memory.facts = []; // added later: older files have no facts yet
   return memory;
 };
-const saveMemory = () => (memoryReadOnly ? Promise.resolve() : writeJson(MEMORY, memory, { backup: true }));
+/** true only when memory.json was actually written; callers mirror to SQLite only on success. */
+const saveMemory = async () => {
+  if (memoryReadOnly) return false; // a newer app wrote the file: never downgrade it, and never migrate it
+  if (!migratedOnce) {
+    migratedOnce = true;
+    // Backup-first: memory.json is copied to *.pre-sqlite.bak before the first SQLite write. withMemDb closes the
+    // handle immediately, so later commitment-only saves never reopen the database just to write JSON.
+    await withMemDb(async () => {});
+  }
+  return writeJson(MEMORY, memory, { backup: true });
+};
 
 /**
  * Due time → ms, or null for none, or undefined if unreadable. Accepts local times
@@ -473,8 +552,12 @@ export function syncSnapshot() {
 export async function applySynced({ commitments, facts }, basis) {
   const m = loadMemory();
   if (memoryReadOnly || JSON.stringify({ commitments: m.commitments, facts: m.facts }) !== basis) return false;
+  const prevCommitments = m.commitments, prevFacts = m.facts;
   m.commitments = commitments; m.facts = facts;
-  await saveMemory();
+  const ok = await saveMemory();
+  if (!ok) { m.commitments = prevCommitments; m.facts = prevFacts; return false; } // never report a sync that did not land
+  // One atomic replacement: a crash can no longer leave facts and their FTS index out of step.
+  if (!memoryReadOnly) mirror((db) => db.replaceAllFacts(facts));
   return true;
 }
 
@@ -484,16 +567,27 @@ const FACT_CAP = 150;
 export const listFacts = () => loadMemory().facts.slice();
 
 /** Saves a fact; a near-duplicate of an existing one replaces it instead of piling up. */
-export async function addFact(text) {
+export async function addFact(text, opts = {}) {
+  const facts = loadMemory().facts;
+  if (memoryReadOnly) return null; // never mutate a memory.json owned by a newer app
   const t = String(text).trim().replace(/\s+/g, ' ').slice(0, 240);
   const key = t.toLowerCase().replace(/[^a-z0-9 ]/g, '');
-  const facts = loadMemory().facts;
   const same = facts.find((f) => f.text.toLowerCase().replace(/[^a-z0-9 ]/g, '') === key);
-  if (same) { same.updatedAt = Date.now(); await saveMemory(); return same; }
+  if (same) {
+    same.updatedAt = Date.now();
+    if (opts?.project !== undefined) same.project = String(opts.project);
+    if (opts?.kind !== undefined) same.kind = String(opts.kind);
+    const ok = await saveMemory();
+    if (ok && !memoryReadOnly) mirror((db) => db.upsertFact({ ...same, project: same.project ?? '', kind: same.kind ?? 'fact' }));
+    return same;
+  }
   const f = { id: newId('f'), text: t, createdAt: Date.now() };
+  if (opts?.project !== undefined) f.project = String(opts.project);
+  if (opts?.kind !== undefined) f.kind = String(opts.kind);
   facts.push(f);
   if (facts.length > FACT_CAP) facts.splice(0, facts.length - FACT_CAP); // oldest go first
-  await saveMemory();
+  const ok = await saveMemory();
+  if (ok && !memoryReadOnly) mirror((db) => db.upsertFact({ ...f, project: f.project ?? '', kind: f.kind ?? 'fact' }));
   return f;
 }
 
@@ -516,22 +610,30 @@ export function pickFacts(context = '', limit = 40) {
 
 /** Marks facts as used (they were in the prompt for a turn), so useful ones stay near the top. */
 export function touchFacts(ids) {
+  const facts = loadMemory().facts;
+  if (memoryReadOnly) return;
   const now = Date.now(), set = new Set(ids);
-  for (const f of loadMemory().facts) if (set.has(f.id)) f.usedAt = now;
+  for (const f of facts) if (set.has(f.id)) {
+    f.usedAt = now;
+    if (!memoryReadOnly) mirror((db) => db.upsertFact({ ...f })); // keeps SQLite recency in step with memory.json
+  }
 }
 
 export async function clearFacts() {
   const n = loadMemory().facts.length;
+  if (memoryReadOnly) return 0;
   memory.facts = [];
-  await saveMemory();
+  const ok = await saveMemory();
+  if (ok && !memoryReadOnly) mirror((db) => db.clearAllFacts());
   return n;
 }
 
 export async function forgetFact(id) {
   const facts = loadMemory().facts, i = facts.findIndex((f) => f.id === id);
-  if (i < 0) return null;
+  if (i < 0 || memoryReadOnly) return null;
   const [f] = facts.splice(i, 1);
-  await saveMemory();
+  const ok = await saveMemory();
+  if (ok && !memoryReadOnly) mirror((db) => db.removeFact(id));
   return f;
 }
 
@@ -559,4 +661,119 @@ export async function takeDueReminders(now = Date.now()) {
   }
   await saveMemory();
   return fired.map((c, i) => ({ ...c, missed: missed.has(c.id), next: due[i].repeat && due[i].status === 'open' && due[i].due !== c.due ? due[i].due : null }));
+}
+
+// ---------- hybrid memory (Phase 4) ----------
+
+/** Replaces an outdated fact with a new one (both JSON and SQLite), keeping the old id as superseded_by. */
+export async function supersedeFact(oldId, text, opts = {}) {
+  const facts = loadMemory().facts, i = facts.findIndex((f) => f.id === oldId);
+  if (i < 0 || memoryReadOnly) return null;
+  const t = String(text).trim().replace(/\s+/g, ' ').slice(0, 240);
+  const fresh = { id: opts.id ?? newId('f'), text: t, createdAt: Date.now(), ...opts };
+  const [old] = facts.splice(i, 1);
+  facts.push(fresh);
+  if (facts.length > FACT_CAP) facts.splice(0, facts.length - FACT_CAP);
+  const ok = await saveMemory();
+  if (ok && !memoryReadOnly) mirror((db) => db.supersedeFact(oldId, fresh));
+  return { old, fact: fresh };
+}
+
+/**
+ * Facts on disk right now. An external edit or .bak recovery must be visible even when memory was cached earlier,
+ * but an unreadable JSON file must never be treated as an empty authoritative set (that would wipe SQLite).
+ */
+const freshJsonFacts = () => {
+  loadMemory(); // makes sure the cache and its trust/read-only flags are initialised
+  if (!existsSync(MEMORY) && !existsSync(`${MEMORY}.bak`)) {
+    // Second startup after corruption: an empty cache is not an authoritative instruction to delete SQLite facts.
+    if (!memoryTrusted || hasOrphanedMemoryBackup()) memoryTrusted = false;
+    return { trusted: memoryTrusted, facts: [] };
+  }
+  const m = readJson(MEMORY, { backup: true });
+  if (typeof m?.version === 'number' && m.version > 1) {
+    memoryReadOnly = true;
+    return { trusted: false, facts: [] };
+  }
+  if (m == null) {
+    memoryTrusted = false; // just moved aside as corrupt, with no usable backup
+    return { trusted: false, facts: [] };
+  }
+  if (Array.isArray(m.facts)) {
+    memory.facts = m.facts; // keep listFacts()/pickFacts() fresh on external edits too
+    if (Array.isArray(m.commitments)) memory.commitments = m.commitments;
+    return { trusted: true, facts: m.facts };
+  }
+  return { trusted: false, facts: [] };
+};
+
+/** Last-resort read-only candidates from the pre-SQLite backup when both JSON and the index have nothing. */
+const preSqliteFacts = (query, opts = {}) => {
+  const file = `${MEMORY}${BACKUP_SUFFIX}`;
+  if (!existsSync(file)) return [];
+  let data;
+  try { data = JSON.parse(readFileSync(file, 'utf8')); } catch { return []; }
+  const q = String(query ?? '').toLowerCase();
+  return (Array.isArray(data?.facts) ? data.facts : [])
+    .filter((f) => f?.id && typeof f.text === 'string')
+    .map((f) => ({ id: String(f.id), text: f.text, project: String(f.project ?? ''), kind: String(f.kind ?? 'fact'),
+      createdAt: f.createdAt, updatedAt: f.updatedAt ?? null, usedAt: f.usedAt ?? null, active: 1, supersededBy: null,
+      ftsScore: 0, vecScore: 0, score: q && f.text.toLowerCase().includes(q) ? 0.5 : 0.1 }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, Math.max(1, Math.min(100, Number(opts?.limit) || 20)));
+};
+
+/**
+ * Decision re-ranking input: SQLite hybrid search when available, classic pickFacts otherwise. memory.json is
+ * authoritative when readable; an unreadable one leaves SQLite untouched and is only read from backups.
+ */
+export async function searchMemoryCandidates(query, opts = {}) {
+  loadMemory(); // initialises memoryReadOnly even if no other store API ran yet
+  if (memoryReadOnly) return pickFacts(query, Number(opts?.limit) || 20);
+  const disk = freshJsonFacts(), limit = Number(opts?.limit) || 20;
+  const rows = await withMemDb((db) => {
+    if (disk.trusted) {
+      // A digest catches additions, deletions and edits of text/project/kind even at equal fact counts.
+      if (db.activeFactsDigest() !== factsDigest(disk.facts)) {
+        reconciledOnce = true;
+        db.reconcileFacts(disk.facts); // make SQLite match authoritative memory.json before searching
+      }
+      let out = db.searchHybrid(query, opts);
+      if ((!out || !out.length) && disk.facts.length) {
+        db.reconcileFacts(disk.facts); // a crash may have lost the mirror entirely
+        out = db.searchHybrid(query, opts);
+      }
+      return out;
+    }
+    // Untrusted JSON: search the existing index as-is; never reconcile from an empty/unknown set.
+    const out = db.searchHybrid(query, opts);
+    return Array.isArray(out) && out.length ? out : preSqliteFacts(query, opts);
+  });
+  return Array.isArray(rows) && rows.length ? rows : pickFacts(query, limit);
+}
+
+export async function upsertEpisode(ep) {
+  loadMemory();
+  if (memoryReadOnly) return null; // a newer memory.json makes every SQLite write off limits
+  return (await withMemDb((db) => db.upsertEpisode(ep))) ?? null;
+}
+export async function listEpisodes(opts = {}) {
+  return (await withMemDb((db) => db.listEpisodes(opts))) ?? [];
+}
+export async function saveHandoff(h) {
+  loadMemory();
+  if (memoryReadOnly) return null;
+  return (await withMemDb((db) => db.saveHandoff(h))) ?? null;
+}
+export async function latestHandoff(sessionId = null, workspace = null) {
+  return (await withMemDb((db) => (sessionId && typeof sessionId === 'object'
+    ? db.latestHandoff(sessionId) : db.latestHandoff(sessionId, workspace)))) ?? null;
+}
+export async function memoryStats() {
+  return (await withMemDb((db) => db.stats())) ?? { sqlite: false, dbPath: null, activeFacts: 0, supersededFacts: 0, episodes: 0, handoffs: 0, migratedBackup: null };
+}
+export async function closeMemDb() {
+  await flushWrites(); // let queued mirrors finish and release the file before dropping the handle
+  if (memoryDb) { try { memoryDb.close(); } catch {} }
+  memoryDb = null; memoryDbPromise = null; pendingMemOps = 0; migratedOnce = false; reconciledOnce = false;
 }

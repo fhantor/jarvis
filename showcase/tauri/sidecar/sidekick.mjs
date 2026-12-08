@@ -29,6 +29,9 @@ import {
   addFact, applySynced, syncSnapshot, DIR as STORE_DIR, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listItems, listFacts, nextDue, pickFacts, planFold,
   touchFacts, forDisk, forProvider, loadLatestSession, newSession, openCommitments, pruneSessions, readJson, saveSession, takeDueReminders, updateCommitment, writeJson,
 } from './store.mjs';
+// Namespace imports + call-time guards: the hybrid-memory exports land in another executor's files, so a named
+// import of one that isn't there yet would fail at link time. A missing helper falls back to today's behaviour.
+import * as storeMod from './store.mjs';
 import { foldInput, foldPrompt, memoryFacts, oneAtATime, oneShot, parseBrain, parseSkill, shouldLearn, skillInput, skillPrompt, soundsWrong, transcript } from './brain.mjs';
 import { briefNote } from './brief.mjs';
 import { CHECK_MS, DEFAULT_DISTRACTIONS, check as focusCheck, parseDistractions, startBlock } from './focus.mjs';
@@ -161,6 +164,8 @@ const DEFAULTS = {
   geminiModel: GEMINI_MODEL, // Flash Lite (quick, cheaper) or Flash (studio quality)
   smartRouting: true, // the decision layer picks the route and the best thinking effort for automatic slots
   windowWatch: true, // event-driven active-window context, instead of polling the screen
+  memoryRerank: true, // decision-ranked memory facts and signature-based prompt-cache diffing
+  memoryConsolidation: true, // quiet background consolidation: supersede old facts instead of piling them up
   decisionLayer: true, // quick, calibrated yes/no checks before risky actions, low-confidence clicks and ambient speech
   decisionModel: DECISION_MODEL, // gemini-decision-1 (models/… is accepted too)
   clickConfidenceThreshold: 0.75, // below this, a click is highlighted and confirmed instead of taken
@@ -1030,8 +1035,81 @@ const crewLine = () => { const t = crewText(crewNow(), (sp) => modelName(sp.mode
 // live: for a Live call, with its own Voice line, and the facts the last Classic request used are left alone.
 // Other apps in a call: one-shot actions stay here; a long task goes to an operator agent on Classic's model (agents.mjs).
 const LIVE_VOICE_LINE = () => `- Voice: this is a Live call: ${userName} just talks, with nothing to hold, and you hear when they stop${HOTKEYS_OK && (keys().talk || keys().talkKey) ? `; a tap of ${talkWords()} hangs up` : ''}${CIRCLE_OK && keys().highlight ? `; holding ${highlightWords()} and circling something shows it to you` : ''}.${HANDS_OK ? `\n- Other apps in this call: do one click, one scroll or opening a link yourself, then take_screenshot after each step to check it worked before the next (nothing changed: try a different step, never the same one again). Filling in a few fields from what you know about them is the exception: do it yourself, as the fill-in rule says, since an operator doesn't know the values. A task with many steps across apps or windows (filling a long form, copying things from one app into another, several clicks in a row) is too long for a call: call send_agent with type operator and a complete brief (every app, page, name and value), and only once it has started say one short line ("My operator's on it, I'll tell you when it's done"); if it fails, say plainly that it didn't start and why. Then keep talking with ${userName}. While an operator works, don't use act_in_app yourself; when its news comes, tell them briefly.` : ''}`;
+// ---- hybrid memory: retrieve → re-rank → a stable signature for the prompt-cache block ----
+// The current workspace is the second brain's root when there is one, else ~/Jarvis. Nothing here writes to _raw/.
+const currentWorkspace = () => brain()?.root || WORKDIR;
+let rankMod = null, consolidateMod = null;
+const loadRank = async () => {
+  if (!rankMod?.rerankMemories) { try { rankMod = await import('./memrank.mjs'); } catch { rankMod = null; } }
+  return rankMod;
+};
+const loadConsolidate = async () => {
+  if (!consolidateMod?.consolidateFacts) { try { consolidateMod = await import('./memconsolidate.mjs'); } catch { consolidateMod = null; } }
+  return consolidateMod;
+};
+let rankedFacts = null, lastRerankSig = null, cachedEpisode = null, cachedHandoff = null, cachedMemoryStats = {};
+let memoryPrepared = false; // a snapshot has been taken (re-ranking off keeps rankedFacts null on purpose)
+// A handoff from another workspace is never shown in this workspace's live state.
+const handoffVisible = (h) => (h && (!h.workspace || h.workspace === currentWorkspace()) ? h : null);
+let lastRerankMeta = { at: null, candidates: 0, selected: 0, changed: false, usedDecision: false, sig: null };
+const refreshMemoryStats = async () => { try { cachedMemoryStats = (await storeMod.memoryStats?.()) ?? {}; } catch { cachedMemoryStats = {}; } return cachedMemoryStats; };
+const memoryStatsSafe = () => cachedMemoryStats; // panel state is synchronous; the last async refresh is cached
+/** Async half of memory selection: livePrompt stays synchronous and reads the snapshot this refreshes. */
+async function prepareTurnMemory(context = '', session = null) {
+  memoryPrepared = true;
+  await refreshMemoryStats();
+  const q = String(context ?? '').slice(0, 2000);
+  let candidates;
+  try { candidates = (await storeMod.searchMemoryCandidates?.(q, { limit: 20, workspace: currentWorkspace() })) ?? pickFacts(q, 40); }
+  catch { candidates = pickFacts(q, 40); }
+  if (!Array.isArray(candidates)) candidates = pickFacts(q, 40);
+  const rank = await loadRank();
+  if (config.memoryRerank === false || !rank?.rerankMemories) {
+    rankedFacts = null; // no top-8 truncation: livePrompt falls back to full pickFacts recall
+    lastRerankMeta = { at: Date.now(), candidates: candidates.length, selected: 0, changed: false, usedDecision: false, sig: null };
+  } else {
+    try {
+      const out = await rank.rerankMemories({ query: q, candidates: candidates.slice(0, 20), topK: 8, candidateCap: 20, decision: decisionLayer, prevSig: lastRerankSig });
+      rankedFacts = Array.isArray(out?.facts) ? out.facts : candidates.slice(0, 8);
+      lastRerankSig = out?.sig ?? null;
+      lastRerankMeta = { at: Date.now(), candidates: out?.candidateCount ?? candidates.length, selected: rankedFacts.length,
+        changed: !!out?.changed, usedDecision: !!out?.usedDecision, sig: lastRerankSig };
+    } catch (e) {
+      rankedFacts = candidates.slice(0, 8);
+      logLine('memory_rerank_failed', { error: String(e?.message ?? e).slice(0, 120) });
+    }
+  }
+  // Rolling handoff and the workspace's episode are read for the live block; both are best-effort.
+  try {
+    // A fresh session's id has no handoff yet: memdb matches the session first, then falls back to this workspace.
+    const rawHandoff = (await storeMod.latestHandoff?.({ sessionId: session?.id ?? null, workspace: currentWorkspace() })) ?? null;
+    cachedHandoff = handoffVisible(rawHandoff) ? rawHandoff : null;
+  } catch { cachedHandoff = null; }
+  try { cachedEpisode = ((await storeMod.listEpisodes?.({ workspace: currentWorkspace(), limit: 1 })) ?? [])[0] ?? null; } catch { cachedEpisode = null; }
+  return rankedFacts;
+}
+/** Episodic state + working handoff: written after a memory pass or a fold, never into the second brain's _raw/. */
+async function updateMemoryScaffolding(s, why) {
+  if (!s?.messages?.length || !config.model) return;
+  const workspace = currentWorkspace(), mc = await loadConsolidate();
+  const recent = s.messages.slice(-8);
+  const summary = String(s.summary ?? stripNote(transcript(recent, userName, stripNote)).slice(0, 1200));
+  try {
+    let episode = null, handoff = null;
+    if (mc?.extractEpisodeUpdate) episode = await mc.extractEpisodeUpdate({ app: 'Jarvis', title: lookName(), cwd: workspace, summary, messages: recent });
+    if (storeMod.upsertEpisode) await storeMod.upsertEpisode({ workspace, project: path.basename(workspace), summary: String(episode?.summary ?? summary).slice(0, 1200), state: episode?.state ?? {} });
+    // Real running/waiting agents ({ id, title, state }), not the configured crew specs, are the live open threads.
+    const runningAgents = agents.list().filter((a) => a.state === 'working' || a.state === 'waiting').map((a) => ({ id: a.id, title: a.title, state: a.state }));
+    if (mc?.buildWorkingHandoff) handoff = await mc.buildWorkingHandoff({ sessionId: s.id, summary, messages: recent, activeAgents: runningAgents, commitments: openCommitments(), workspace });
+    if (storeMod.saveHandoff) await storeMod.saveHandoff({ sessionId: s.id, summary: String(handoff?.summary ?? summary).slice(0, 1200), openThreads: handoff?.openThreads ?? [], workspace });
+    cachedHandoff = handoffVisible((await storeMod.latestHandoff?.(s.id)) ?? handoff ?? null);
+    cachedEpisode = ((await storeMod.listEpisodes?.({ workspace, limit: 1 })) ?? [])[0] ?? null;
+    await refreshMemoryStats();
+    logLine('memory_scaffold', { why, session: s.id, episode: !!cachedEpisode, handoff: !!cachedHandoff });
+  } catch (e) { logLine('memory_scaffold_failed', { why, session: s.id, error: String(e?.message ?? e).slice(0, 120) }); }
+}
 const livePrompt = (context = '', { live = false } = {}) => {
-  const facts = pickFacts(context, 40), total = listFacts().length;
+  const facts = rankedFacts ?? pickFacts(context, 40), total = listFacts().length;
   if (!live) lastFactIds = facts.map((f) => f.id);
   const open = commitmentsText(), done = doneTodayText(), working = agents.liveText(), scheduled = jobsText(fmtWhen), learned = skillIndex(), linked = mcp.liveText();
   const turn = `Live state (current as of this moment):
@@ -1039,7 +1117,7 @@ ${frontNow ? `${frontNow}\n` : ''}${config.smartRouting !== false && smartRoute?
 ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? `; ${circleHow()}` : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Jarvis app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
   const memory = `${open ? `Open commitments:\n${open}` : 'No open commitments.'}${done ? `\nDone today (ticked off on the list or by you; still shown struck through until midnight):\n${done}` : ''}
-${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${facts.length} most relevant of ${total})` : ''}:\n${facts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}` : `You don't know anything lasting about ${userName} yet.`}${working ? `\n${working}` : ''}${scheduled ? `\nScheduled jobs (update_job changes them):\n${scheduled}` : ''}${learned ? `\nSkills you've learned (use_skill reads the steps):\n${learned}` : ''}`;
+${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${facts.length} most relevant of ${total})` : ''}:\n${facts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}` : `You don't know anything lasting about ${userName} yet.`}${working ? `\n${working}` : ''}${scheduled ? `\nScheduled jobs (update_job changes them):\n${scheduled}` : ''}${learned ? `\nSkills you've learned (use_skill reads the steps):\n${learned}` : ''}${handoffVisible(cachedHandoff) ? `\nWorking memory handoff:\n- Summary: ${String(cachedHandoff.summary ?? '').slice(0, 600)}${Array.isArray(cachedHandoff.openThreads) && cachedHandoff.openThreads.length ? `\n- Open threads: ${cachedHandoff.openThreads.map((t) => String(t?.title ?? t?.text ?? t).slice(0, 120)).join('; ')}` : ''}` : ''}${cachedEpisode ? `\nEpisodic workspace context (${path.basename(currentWorkspace())}):\n- ${String(cachedEpisode.summary ?? '').slice(0, 600)}` : ''}`;
   return { turn, memory };
 };
 // Lite mode (#73, lite.mjs): a lighter agent for small and local models.
@@ -1053,6 +1131,11 @@ const stripLive = (text) => (typeof text === 'string' && text.startsWith(LIVE_OP
 // { block, sig } where sig names the memory section it carries (null: none), relies the one it leaves to an older message.
 const liveBlocks = new Map();
 const sigOf = (t) => createHash('sha256').update(t).digest('hex').slice(0, 8);
+// Hash the whole rendered memory section: every rendered part rotates Memory #<sig> on a real change —
+// facts, commitments, done today, agents, jobs, skills, connections, handoff (incl. open threads) and
+// episode (incl. state) — while an identical selection keeps the exact same signature for the prompt cache.
+// rerankMemories' canonical order keeps this stable for repeated turns over the same facts.
+const memorySigOf = (live) => sigOf(live.memory);
 /** Puts each request's live block on it: the newest gets one made now, older ones keep theirs. */
 function withLive(msgs) {
   let last = -1;
@@ -1072,7 +1155,7 @@ function withLive(msgs) {
     const had = liveBlocks.get(key);
     // Made fresh unless already made; remade if the older copy it relied on has been trimmed away since.
     if (i === last && (!had || (had.sig === null && had.relies !== carried))) {
-      const live = livePrompt(textOf(clean)), sig = sigOf(live.memory), send = sig !== carried;
+      const live = livePrompt(textOf(clean)), sig = memorySigOf(live), send = sig !== carried;
       const memory = send ? `\nMemory #${sig} (only sent again when it changes; the newest memory section is current):\n${live.memory}` : '';
       liveBlocks.set(key, { block: `${LIVE_OPEN}\n${live.turn}${memory}\n${LIVE_CLOSE}\n\n`, sig: send ? sig : null, relies: send ? null : carried });
       logLine('live', { memory: send ? sig : null, chars: live.turn.length + memory.length });
@@ -1392,6 +1475,7 @@ function applyPendingFold() {
   archiveFolded(s.id, s.messages.slice(f.plan.start, f.plan.end)).catch((e) => console.error('[store] archive failed', e.message));
   s.messages = next;
   saveSession(s);
+  updateMemoryScaffolding(s, 'fold').catch(() => {}); // the fold is a natural point for a handoff/episode update
   agent = null; lastInput = null; // rebuilt from the folded history; Claude Code is re-seeded (its resume no longer matches)
   logLine('compacted', { session: s.id, model: f.model, ms: f.ms, folded: f.plan.end - f.plan.start, foldTokens: f.plan.tokens, keptMessages: next.length - 1, facts: f.facts });
 }
@@ -1402,12 +1486,30 @@ async function sideRoute() {
   return { provider: config.provider, model: config.model, cc: await claudeCodeRoute(), credsFor: (m) => credsFor(config.provider, m), cwd: WORKDIR, chatThinking: CHAT_THINKING };
 }
 async function learnFacts(facts) {
-  const added = [];
-  for (const f of facts) {
-    if (f.replaces) await forgetFact(f.replaces);
-    added.push(await addFact(f.text));
+  const added = [], superseded = [];
+  const mc = config.memoryConsolidation !== false && facts.length ? await loadConsolidate() : null;
+  let plan = null;
+  if (mc?.consolidateFacts) {
+    try { plan = await mc.consolidateFacts({ incoming: facts, existing: listFacts(), decision: decisionLayer }); }
+    catch (e) { logLine('memory_consolidation_failed', { error: String(e?.message ?? e).slice(0, 120) }); }
   }
-  if (added.length) menu();
+  if (plan) {
+    for (const s of plan.supersedes ?? []) {
+      if (!s?.replaces) continue;
+      if (storeMod.supersedeFact) await storeMod.supersedeFact(s.replaces, s.text, { project: currentWorkspace() });
+      else { await forgetFact(s.replaces); await addFact(s.text); }
+      superseded.push(s);
+    }
+    for (const a of plan.adds ?? []) if (a?.text) added.push(await addFact(a.text, { project: a.project || currentWorkspace(), ...(a.kind ? { kind: a.kind } : {}) }));
+    logLine('memory_consolidation', { added: added.length, superseded: superseded.length, skipped: (plan.skipped ?? []).length, usedDecision: !!plan.usedDecision });
+  } else {
+    // The original path, unchanged when the module or the switch isn't there.
+    for (const f of facts) {
+      if (f.replaces) await forgetFact(f.replaces);
+      added.push(await addFact(f.text));
+    }
+  }
+  if (added.length || superseded.length) menu();
   return added;
 }
 // s: a Classic session, or a Live call's { id: 'live', messages } (livecall's onEnd). One pass at a time
@@ -1416,6 +1518,10 @@ const memoryQueue = oneAtATime();
 const memoryPass = (s, why) => memoryQueue(() => memoryPassNow(s, why));
 async function memoryPassNow(s, why) {
   const messages = s.messages.filter((m) => !isSummary(m));
+  // One scaffolding pass per memory pass, even when the fact pass has nothing to learn: rolling handoff and
+  // episode for this workspace, never into _raw/. Called here rather than in freshSession so a session
+  // ending there never writes its handoff twice.
+  await updateMemoryScaffolding(s, why);
   if (!config.model || !transcript(messages, userName, stripNote).trim()) return [];
   const t0 = Date.now();
   try {
@@ -1467,6 +1573,7 @@ async function runLearn(why) {
 function freshSession(why) {
   const old = session;
   session = newSession(config.provider, config.model); liveBlocks.clear(); agent = null; pendingFold = null; lastInput = null; quizDone = null; pruneSessions();
+  // memoryPassNow writes the handoff once (before its early return), so no duplicate call is needed here.
   return why && old?.messages.length ? memoryPass(old, why) : Promise.resolve([]);
 }
 
@@ -1611,7 +1718,13 @@ const desk = newsDesk({
 const stir = desk.stir;
 // Live mode (livecall.mjs): a tap of the talk chord opens a Gemini Live call with this same prompt and these same
 // tools; Classic never makes one. The key is the Gemini voice key (or the Model page's Gemini key).
-const liveSystem = () => { const l = livePrompt('', { live: true }); return `${system()}\n\n${l.turn}\n${l.memory}`; };
+const liveSystem = () => {
+  // A Live call has no Classic prompt() to prepare memory on: makeBrain/onUserTurn await it, so this is only
+  // a one-shot fallback for a connect that beats both — never an unawaited race on every system() call.
+  // With re-ranking off rankedFacts stays null on purpose, so memoryPrepared guards that case too.
+  if (rankedFacts == null && !memoryPrepared) prepareTurnMemory(turnWords || lastFrontApp).catch(() => {});
+  const l = livePrompt('', { live: true }); return `${system()}\n\n${l.turn}\n${l.memory}`;
+};
 let cursorSeq = 0;
 async function refreshCursorContext() {
   const seq = ++cursorSeq;
@@ -1640,17 +1753,24 @@ const sendDuplex = () => send({ type: 'voice_cmd', cmd: 'duplex', aec: config.ec
 const sendHotkeys = () => send({ type: 'voice_cmd', cmd: 'hotkeys', slots: hotkeys() });
 const liveCall = createLiveCall({
   makeBrain: async (emit) => {
+    // Prepare the memory snapshot before createLiveBrain: the first liveSystem() on connect must already
+    // see fresh rankedFacts, handoff and episode, synchronously.
+    await prepareTurnMemory(turnWords || lastFrontApp, session);
     await refreshCursorContext();
     const [key] = await voiceKey('gemini').catch(() => [null]);
-    // On a silent WebSocket reconnect the Live brain restores the same <live-state> and recent rolling memory, so
-    // it doesn't start from a blank prompt mid-call (extra fields are ignored by an older livebrain.mjs).
-    const restoreContext = () => ({
-      liveState: livePrompt('', { live: true }).turn,
-      rollingMemory: (session?.messages ?? []).slice(-10).map((m) => {
-        const body = Array.isArray(m.content) ? m.content.map((c) => c?.text ?? c?.content ?? '').filter(Boolean).join(' ') : String(m.content ?? '');
-        return `${m.role}: ${body}`.slice(0, 240);
-      }).filter((line) => line.length > 6).join('\n').slice(0, 2000),
-    });
+    // On a silent WebSocket reconnect the Live brain restores the same <live-state> (turn AND memory) and
+    // recent rolling memory, so it doesn't start from a blank prompt mid-call (older brains ignore extras).
+    const restoreContext = async () => {
+      await prepareTurnMemory(lastFrontApp || turnWords, session); // a reconnect is a fresh turn's memory context
+      const lp = livePrompt('', { live: true });
+      return {
+        liveState: `${lp.turn}\n${lp.memory}`,
+        rollingMemory: (session?.messages ?? []).slice(-10).map((m) => {
+          const body = Array.isArray(m.content) ? m.content.map((c) => c?.text ?? c?.content ?? '').filter(Boolean).join(' ') : String(m.content ?? '');
+          return `${m.role}: ${body}`.slice(0, 240);
+        }).filter((line) => line.length > 6).join('\n').slice(0, 2000),
+      };
+    };
     return createLiveBrain({
       emit, key, model: liveModelOf(config), voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId,
       restoreContext, retryNoHandle: true, reconnectDelayMs: ({ tries }) => Math.min(2000, 150 * 2 ** (tries - 1)),
@@ -1668,6 +1788,10 @@ const liveCall = createLiveCall({
   onEnd: (messages, why) => { liveCall.setActing?.(false); return memoryPass({ id: 'live', messages }, `live_${why}`); },
   // Live turns classify and execute decision-driven routes (subagent_* / gui_executor) and apply Live effort.
   onUserTurn: async (text) => {
+    await prepareTurnMemory(text || lastFrontApp, session); // fresh ranked facts, handoff and episode for this turn
+    if (lastRerankMeta.changed && rankedFacts?.length) {
+      liveCall.news?.((`[Silent memory context — use only if relevant, do not acknowledge]\n${rankedFacts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}`));
+    }
     await preClassifyRoute(text, { inCall: true, app: lastFrontApp });
     if (smartRoute && typeof routeMod.dispatchRoute === 'function') {
       await routeMod.dispatchRoute({
@@ -1704,6 +1828,8 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   turnWords = news || intro || String(text).startsWith('(') ? '' : String(text);
   nextMessageLearn(turnWords);
   skillsUsed.clear();
+  // Hybrid memory: refresh the ranked snapshot before withLive/readyAgent build the live block.
+  await prepareTurnMemory(turnWords || text);
   // Route/effort classification runs before routeForTurn and makeAgent read it (backwards-compatible when route.mjs
   // hasn't landed its new exports yet: preClassifyRoute just clears smartRoute and the old path is untouched).
   await preClassifyRoute(turnWords, { inCall: liveCall.open, app: lastFrontApp });
@@ -2641,6 +2767,13 @@ function panelState() {
     // Phase 3: the call's own state and the decision-driven route that answered the last turn.
     callState: liveCall.callState, smartRouting: config.smartRouting !== false, windowWatch: config.windowWatch !== false,
     routing: smartRoute ? { ...smartRoute, on: config.smartRouting !== false } : { on: config.smartRouting !== false, route: null },
+    // Phase 4: hybrid memory engine, counts, the last re-rank's candidate→selected telemetry and rolling context.
+    hybridMemory: {
+      ...memoryStatsSafe(), sqlite: !!memoryStatsSafe().sqlite,
+      rerank: config.memoryRerank !== false, consolidation: config.memoryConsolidation !== false,
+      episodeCount: Number(memoryStatsSafe().episodes) || 0,
+      episodes: cachedEpisode ? [cachedEpisode] : [], handoff: cachedHandoff, lastRerank: { ...lastRerankMeta },
+    },
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
     geminiModel: config.geminiModel, geminiModels: GEMINI_CHOICES,
@@ -3121,6 +3254,14 @@ async function onMenu(id, via) {
     config.windowWatch = config.windowWatch === false; saveConfig(); menu();
     if (config.windowWatch) ensureWindowWatch(); else stopWindowWatch();
     say(config.windowWatch ? 'Active-window awareness is on.' : 'Active-window awareness is off; I only look when you ask.', config.windowWatch ? 'determined' : 'happy');
+  } else if (id === 'memoryrerank') {
+    config.memoryRerank = config.memoryRerank === false;
+    if (!config.memoryRerank) { rankedFacts = null; lastRerankSig = null; lastRerankMeta = { at: null, candidates: 0, selected: 0, changed: false, usedDecision: false, sig: null }; }
+    saveConfig(); menu();
+    say(config.memoryRerank ? 'Memory re-ranking is on: I pick the most relevant facts before each turn.' : 'Memory re-ranking is off: I use the usual facts.', config.memoryRerank ? 'determined' : 'happy');
+  } else if (id === 'memoryconsolidation') {
+    config.memoryConsolidation = config.memoryConsolidation === false; saveConfig(); menu();
+    say(config.memoryConsolidation ? 'Background consolidation is on: old facts get superseded, not stacked.' : 'Background consolidation is off: I write new facts as they come.', config.memoryConsolidation ? 'determined' : 'happy');
   } else if (id === 'pointandspeak') {
     config.pointAndSpeak = !config.pointAndSpeak; saveConfig(); menu();
     say(config.pointAndSpeak ? 'Point and Speak is on: I will notice what your pointer is over.' : 'Point and Speak is off.', config.pointAndSpeak ? 'determined' : 'happy');
@@ -3620,7 +3761,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   agents.stopAll('quit');
   mcp.dispose();
   closeSpare();
-  Promise.race([flushWrites(), new Promise((r) => setTimeout(r, 3000))]).finally(() => process.exit(0));
+  Promise.race([flushWrites().then(() => storeMod.closeMemDb?.()), new Promise((r) => setTimeout(r, 3000))]).finally(() => process.exit(0));
 });
 
 // Retired sign-ins (Claude from before Claude Code, the old ChatGPT, Kimi, Grok and Google ones) no longer work:
@@ -3734,6 +3875,7 @@ sendKeys();
 sendHotkeys(); // the five voice slots the helper watches, validated for this platform
 sendDuplex(); // the echo-gate decision the helper needs before the first call
 ensureWindowWatch(); // event-driven window context; a no-op until windowwatch.mjs lands (or when switched off)
+refreshMemoryStats().catch(() => {}); // hybrid-memory badge is ready before the first panel open
 send({ type: 'login_item' });
 if (MAC) send({ type: 'notch_screen' });
 logLine('start', { version: VERSION, platform: process.platform, ...(LINUX ? { session: SESSION } : {}), model: config.model });
