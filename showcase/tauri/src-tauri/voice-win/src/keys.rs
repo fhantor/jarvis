@@ -8,7 +8,7 @@ pub const SHIFT: u8 = 4;
 pub const COMMAND: u8 = 8;
 
 /// Which modifier bit a Win32 virtual key represents (used by the global hotkey hook to track modifier state).
-/// Left/right variants count alike; right Alt (AltGr) counts as Option for hotkeys, unlike for the talk chord.
+/// Left/right variants count alike; right Alt (AltGr on some layouts) counts as Option, for chords too.
 pub fn mod_from_vk(vk: u16) -> Option<u8> {
     match vk {
         0x10 | 0xA0 | 0xA1 => Some(SHIFT),       // VK_SHIFT, VK_LSHIFT, VK_RSHIFT
@@ -37,8 +37,52 @@ pub fn mask(names: &[String]) -> Option<u8> {
 pub struct Held {
     pub mods: u8,
     // Right Alt is AltGr on many layouts (Windows reports it as Ctrl+Alt), used to type characters such
-    // as @ or €. It never counts as the chord's Alt, and holding it blocks a talk.
+    // as @ or €. It counts as the chord's Alt like the left one; this only records that it was the right key.
     pub altgr: bool,
+}
+
+/// The modifier bits for an OS-independent key state. Both Alt keys count as Option; `altgr` records the
+/// right one (it types characters, but it is still Alt, so Ctrl+RightAlt is the Control+Option chord).
+pub fn held_from_vks(ctrl: bool, lalt: bool, ralt: bool, shift: bool, win: bool) -> Held {
+    let mut mods = 0;
+    if ctrl {
+        mods |= CONTROL;
+    }
+    if lalt || ralt {
+        mods |= OPTION;
+    }
+    if shift {
+        mods |= SHIFT;
+    }
+    if win {
+        mods |= COMMAND;
+    }
+    Held { mods, altgr: ralt }
+}
+
+/// The non-modifier keys held at one moment: one bit per virtual key, 0x00..=0xFF. Fixed size and `Copy`, so
+/// the 15 ms tick can snapshot and compare it without allocating.
+pub type KeyMask = [u64; 4];
+
+/// Whether a virtual key is one someone actually pressed: not a modifier, an IME key, a packet or a sentinel.
+/// IME, packet and sentinel codes are skipped because some are permanently "down" or appear out of nowhere.
+pub fn is_non_modifier_vk(vk: u16) -> bool {
+    (0x08..=0xFE).contains(&vk)
+        && !matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0x15..=0x1A | 0x1C..=0x1F | 0xE5 | 0xE7 | 0xF6..=0xFE)
+}
+
+/// The mask with just `vk` set (all zeros for codes outside 0x00..=0xFF).
+pub fn mask_with_vk(vk: u16) -> KeyMask {
+    let mut m = [0u64; 4];
+    if vk < 256 {
+        m[vk as usize / 64] |= 1u64 << (vk % 64);
+    }
+    m
+}
+
+/// Whether a key went down since the chord was pressed: a bit in `now` that wasn't in `held_at_arm`.
+pub fn has_new_key(held_at_arm: KeyMask, now: KeyMask) -> bool {
+    (0..4).any(|i| now[i] & !held_at_arm[i] != 0)
 }
 
 #[cfg(windows)]
@@ -59,25 +103,24 @@ mod imp {
     const VK_RWIN: i32 = 0x5C;
 
     pub fn held() -> Held {
-        let mut mods = 0;
-        if down(VK_CONTROL) {
-            mods |= CONTROL;
+        held_from_vks(down(VK_CONTROL), down(VK_LMENU), down(VK_RMENU), down(VK_SHIFT), down(VK_LWIN) || down(VK_RWIN))
+    }
+
+    /// Every non-modifier key held, for comparing against the keys that were down when a chord was pressed.
+    pub fn other_keys_mask() -> KeyMask {
+        let mut m = [0u64; 4];
+        for vk in 0x08u16..=0xFE {
+            if is_non_modifier_vk(vk) && down(vk as i32) {
+                m[vk as usize / 64] |= 1u64 << (vk % 64);
+            }
         }
-        if down(VK_LMENU) {
-            mods |= OPTION;
-        }
-        if down(VK_SHIFT) {
-            mods |= SHIFT;
-        }
-        if down(VK_LWIN) || down(VK_RWIN) {
-            mods |= COMMAND;
-        }
-        Held { mods, altgr: down(VK_RMENU) }
+        m
     }
 
     /// Any non-modifier key held (mouse buttons don't count).
+    #[allow(dead_code)] // chords compare masks now; the yes/no query stays for other callers
     pub fn other_key_down() -> bool {
-        (0x08..=0xFE).filter(|vk| !matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)).any(down)
+        other_keys_mask() != [0u64; 4]
     }
 
     /// Windows has no prompt for desktop apps: the microphone is either allowed or switched off in
@@ -162,9 +205,25 @@ mod imp {
         Held { mods: mods_from_x11(mask), altgr: false }
     }
 
+    /// X11's key bitmap (one bit per keycode) as the mask, less the keycodes in its modifier map. Keycodes fit
+    /// in the mask (X11 keycodes are 8-bit).
+    pub fn other_keys_mask() -> KeyMask {
+        let Some(x) = x() else { return [0; 4] };
+        let Some(keys) = x.conn.query_keymap().ok().and_then(|c| c.reply().ok()).map(|r| r.keys) else {
+            return [0; 4];
+        };
+        let mut m = [0u64; 4];
+        for k in 8..(keys.len() * 8).min(256) {
+            if keys[k / 8] & (1 << (k % 8)) != 0 && !x.modifiers.contains(&(k as u8)) {
+                m[k / 64] |= 1u64 << (k % 64);
+            }
+        }
+        m
+    }
+
+    #[allow(dead_code)] // chords compare masks now; the yes/no query stays for other callers
     pub fn other_key_down() -> bool {
-        let Some(x) = x() else { return false };
-        x.conn.query_keymap().ok().and_then(|c| c.reply().ok()).is_some_and(|r| other_key(&r.keys, &x.modifiers))
+        other_keys_mask() != [0u64; 4]
     }
 
     /// No privacy switch to read: PipeWire and PulseAudio hand the microphone to desktop apps.
@@ -180,6 +239,10 @@ mod imp {
     pub fn held() -> Held {
         Held { mods: 0, altgr: false }
     }
+    pub fn other_keys_mask() -> KeyMask {
+        [0; 4]
+    }
+    #[allow(dead_code)] // chords compare masks now; the yes/no query stays for other callers
     pub fn other_key_down() -> bool {
         false
     }
@@ -235,6 +298,54 @@ mod tests {
         assert!(!other_key(&map, &modifiers), "only the chord's own keys are down");
         map[39 / 8] |= 1 << (39 % 8); // S
         assert!(other_key(&map, &modifiers));
+    }
+
+    #[test]
+    fn both_alt_keys_are_option_and_right_alt_is_altgr() {
+        let left = held_from_vks(false, true, false, false, false);
+        assert_eq!(left.mods, OPTION, "left Alt is the chord's Option");
+        assert!(!left.altgr);
+        let right = held_from_vks(false, false, true, false, false);
+        assert_eq!(right.mods, OPTION, "right Alt is the chord's Option too");
+        assert!(right.altgr);
+        let ctrl_right = held_from_vks(true, false, true, false, false);
+        assert_eq!(ctrl_right.mods, CONTROL | OPTION, "Ctrl+RightAlt is the Control+Option chord");
+        assert!(ctrl_right.altgr);
+        let all = held_from_vks(true, true, false, true, true);
+        assert_eq!(all.mods, CONTROL | OPTION | SHIFT | COMMAND);
+        assert!(!all.altgr);
+        assert_eq!(held_from_vks(false, false, false, false, false).mods, 0);
+    }
+
+    #[test]
+    fn is_non_modifier_vk_skips_modifiers_and_ime_sentinels() {
+        for vk in [0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5] {
+            assert!(!is_non_modifier_vk(vk), "{vk:#x} is a modifier");
+        }
+        for vk in [0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1C, 0x1D, 0x1E, 0x1F, 0xE5, 0xE7, 0xF6, 0xFE] {
+            assert!(!is_non_modifier_vk(vk), "{vk:#x} is an IME, packet or sentinel key");
+        }
+        for vk in [0x08, 0x1B, 0x20, b'A' as u16, b'Q' as u16, 0x30] {
+            assert!(is_non_modifier_vk(vk), "{vk:#x} is a real key");
+        }
+        assert!(!is_non_modifier_vk(0x07), "below the useful range");
+        assert!(!is_non_modifier_vk(0xFF), "above the useful range");
+    }
+
+    #[test]
+    fn a_new_key_is_only_one_that_was_not_held_when_arming() {
+        let a = mask_with_vk(b'A' as u16);
+        let q = mask_with_vk(b'Q' as u16);
+        assert_eq!(a[1], 1 << 1, "A (0x41) lives in the second word");
+        assert_eq!(mask_with_vk(0x100), [0; 4], "codes outside the mask are ignored");
+        assert!(!has_new_key([0; 4], [0; 4]));
+        assert!(!has_new_key(a, a), "a key already down at arm time isn't new");
+        let mut both = a;
+        for i in 0..4 {
+            both[i] |= q[i];
+        }
+        assert!(has_new_key(a, both), "a key pressed after arming is new");
+        assert!(!has_new_key(both, a), "letting go of keys doesn't make new ones");
     }
 
     #[test]

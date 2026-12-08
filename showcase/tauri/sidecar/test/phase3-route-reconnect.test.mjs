@@ -262,7 +262,8 @@ console.log('silent reconnect tests: passed');
   assert.equal(effs.at(-1), 'low');
   assert.match(directNotes[0], /Route live_direct, effort low/);
 
-  // createLive setEffort updates live getter, pushes immediate session directive AND reconfigures thinkingConfig on resumable session
+  // createLive setEffort: a changed thinking mode opens a FRESH session (a handle cannot carry a different mode),
+  // while the old session still gets the directive first.
   const tEff = fakeTransport(), effEvents = [];
   const lEff = createLive({ connect: tEff.connect, emit: (e) => effEvents.push(e), key: 'k', model: 'm', reconnectDelayMs: 0, retryNoHandle: true });
   await lEff.start();
@@ -273,9 +274,76 @@ console.log('silent reconnect tests: passed');
   assert.deepEqual(effEvents.find((e) => e.type === 'effort'), { type: 'effort', effort: 'high' });
   assert.ok(tEff.calls[0].sent.some((m) => /thinking effort: high/.test(m.realtime?.text ?? '')), 'active session receives directive immediately');
   await tick();
-  assert.equal(tEff.calls.length, 2, 'resumable handle silently reconfigures live session');
+  assert.equal(tEff.calls.length, 2, 'a changed thinking mode opens a fresh session');
   assert.deepEqual(tEff.calls[1].params.config.thinkingConfig, { thinkingBudget: 8192 });
+  assert.deepEqual(tEff.calls[1].params.config.sessionResumption, {}, 'the old handle is not resumed with a new mode');
+  assert.deepEqual(effEvents.find((e) => e.type === 'reconnected'),
+    { type: 'reconnected', attempt: 1, resumed: false, hadHandle: false, fresh: true }, 'callers can restore context into the fresh session');
   lEff.stop();
+
+  // The same fresh reconfigure on a Gemini 3+/4 Live model sends a thinking level, never the budget it rejects.
+  const tLvl = fakeTransport(), lvlEvents = [];
+  const lLvl = createLive({ connect: tLvl.connect, emit: (e) => lvlEvents.push(e), key: 'k', model: 'gemini-4-live', reconnectDelayMs: 0, retryNoHandle: true });
+  await lLvl.start();
+  tLvl.calls[0].server({ sessionResumptionUpdate: { resumable: true, newHandle: 'h-lvl' } });
+  lLvl.setEffort('high');
+  await tick();
+  assert.equal(tLvl.calls.length, 2, 'a changed thinking mode opens a fresh session');
+  assert.deepEqual(tLvl.calls[1].params.config.thinkingConfig, { thinkingLevel: 'HIGH' });
+  assert.equal('thinkingBudget' in tLvl.calls[1].params.config.thinkingConfig, false);
+  assert.deepEqual(tLvl.calls[1].params.config.sessionResumption, {}, 'a fresh session never resumes the old handle');
+  assert.deepEqual(lvlEvents.find((e) => e.type === 'reconnected'),
+    { type: 'reconnected', attempt: 1, resumed: false, hadHandle: false, fresh: true });
+  lLvl.stop();
+
+  // high -> max are the same thinking level: only the directive, never a new session.
+  const tSame = fakeTransport(), sameEvents = [];
+  const lSame = createLive({ connect: tSame.connect, emit: (e) => sameEvents.push(e), key: 'k', model: 'gemini-4-live', effort: 'high' });
+  await lSame.start();
+  tSame.calls[0].server({ sessionResumptionUpdate: { resumable: true, newHandle: 'h-same' } });
+  lSame.setEffort('max');
+  await tick();
+  assert.equal(tSame.calls.length, 1, 'high -> max stays thinkingLevel HIGH: no new session');
+  assert.ok(tSame.calls[0].sent.some((m) => /thinking effort: max/.test(m.realtime?.text ?? '')), 'the directive still goes out');
+  assert.equal(sameEvents.some((e) => e.type === 'reconnected'), false);
+  lSame.stop();
+
+  // A fresh effort session can still resume after a drop: its new handle carries the same thinking level.
+  const tResume = fakeTransport(), resumeEvents = [];
+  const lResume = createLive({ connect: tResume.connect, emit: (e) => resumeEvents.push(e), key: 'k', model: 'gemini-4-live', reconnectDelayMs: 0, retryNoHandle: true });
+  await lResume.start();
+  tResume.calls[0].server({ sessionResumptionUpdate: { resumable: true, newHandle: 'h-old' } });
+  lResume.setEffort('high');
+  await tick();
+  assert.equal(tResume.calls.length, 2);
+  tResume.calls[1].server({ sessionResumptionUpdate: { resumable: true, newHandle: 'h-new' } });
+  tResume.calls[1].drop(1006, '');
+  await tick();
+  assert.equal(tResume.calls.length, 3, 'a drop after the fresh session resumes normally');
+  assert.deepEqual(tResume.calls[2].params.config.sessionResumption, { handle: 'h-new' });
+  assert.deepEqual(tResume.calls[2].params.config.thinkingConfig, { thinkingLevel: 'HIGH' }, 'the resume keeps the mode it was opened with');
+  assert.deepEqual(resumeEvents.filter((e) => e.type === 'reconnected').at(-1),
+    { type: 'reconnected', attempt: 1, resumed: true, hadHandle: true });
+  lResume.stop();
+
+  // A thinking change while she is speaking waits for listening, then opens a fresh session (no handle to resume).
+  const tPend = fakeTransport(), pendEvents = [];
+  const lPend = createLive({ connect: tPend.connect, emit: (e) => pendEvents.push(e), key: 'k', model: 'gemini-4-live', reconnectDelayMs: 0, retryNoHandle: true });
+  await lPend.start();
+  tPend.calls[0].server({ sessionResumptionUpdate: { resumable: true, newHandle: 'h-pend' } });
+  tPend.calls[0].server({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AAAA' } }] } } });
+  assert.equal(lPend.state, 'speaking');
+  lPend.setEffort('high');
+  await tick();
+  assert.equal(tPend.calls.length, 1, 'no reconnect while her voice is playing');
+  tPend.calls[0].server({ serverContent: { turnComplete: true } });
+  await tick();
+  assert.equal(tPend.calls.length, 2, 'the fresh session opens once she is listening again');
+  assert.deepEqual(tPend.calls[1].params.config.sessionResumption, {});
+  assert.deepEqual(tPend.calls[1].params.config.thinkingConfig, { thinkingLevel: 'HIGH' });
+  assert.deepEqual(pendEvents.find((e) => e.type === 'reconnected'),
+    { type: 'reconnected', attempt: 1, resumed: false, hadHandle: false, fresh: true });
+  lPend.stop();
 
   const t3 = fakeTransport(), out3 = [];
   const live = createLive({ connect: t3.connect, emit: (e) => out3.push(e), key: 'k', model: 'm', reconnectDelayMs: () => 40, retryNoHandle: true });

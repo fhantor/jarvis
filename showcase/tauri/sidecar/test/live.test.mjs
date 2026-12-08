@@ -50,6 +50,40 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   assert.equal(live.state, 'listening');
 }
 
+{ // Thinking settings follow the model family: Gemini 3+/4 Live takes a level (the budget is rejected with 1007).
+  for (const [model, level, want] of [
+    ['gemini-4-live', 'low', { thinkingLevel: 'LOW' }],
+    ['gemini-4-live', 'medium', { thinkingLevel: 'MEDIUM' }],
+    ['gemini-4-live', 'high', { thinkingLevel: 'HIGH' }],
+    ['gemini-4-live', 'max', { thinkingLevel: 'HIGH' }],
+    ['gemini-3.8-live', 'low', { thinkingLevel: 'LOW' }],
+    ['gemini-3.8-live', 'medium', { thinkingLevel: 'MEDIUM' }],
+    ['gemini-3.8-live', 'high', { thinkingLevel: 'HIGH' }],
+    ['gemini-3.8-live', 'max', { thinkingLevel: 'HIGH' }],
+  ]) {
+    const { t, live } = setup({ live: { model, effort: level } });
+    await live.start();
+    const thinking = t.calls[0].params.config.thinkingConfig;
+    assert.deepEqual(thinking, want, `${model} ${level}`);
+    assert.equal('thinkingBudget' in thinking, false, `${model} ${level}: never the rejected budget`);
+    assert.equal('includeThoughts' in thinking, false, `${model} ${level}: never includeThoughts`);
+    live.stop();
+  }
+  { // A legacy Live model still takes the old budget.
+    const { t, live } = setup({ live: { model: 'gemini-2.5-flash-native-audio-preview', effort: 'high' } });
+    await live.start();
+    assert.deepEqual(t.calls[0].params.config.thinkingConfig, { thinkingBudget: 8192 });
+    live.stop();
+  }
+  // No effort (or off) sends no thinkingConfig at all.
+  for (const effort of [null, 'off']) {
+    const { t, live } = setup({ live: { model: 'gemini-4-live', effort } });
+    await live.start();
+    assert.equal(t.calls[0].params.config.thinkingConfig, undefined, `effort ${effort}`);
+    live.stop();
+  }
+}
+
 { // Her audio goes out as 24 kHz chunks under one id per turn; the turn's end ends it, and the next turn gets a new id.
   const { t, out, live } = setup();
   await live.start();
@@ -192,6 +226,27 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   await tick();
   assert.equal(t.calls.length, 1);
   assert.equal(out.find((e) => e.type === 'error').reason, 'quota');
+}
+
+{ // A model/session setting rejected at connect (1007, thinking budget): reason "config", not "network".
+  const { out, live } = setup({ fail: new Error('Live connection closed before setup completed (code 1007): Thinking budget is not supported for this model. Use thinking level instead.') });
+  await live.start();
+  const err = out.find((e) => e.type === 'error');
+  assert.equal(err.reason, 'config');
+  assert.match(err.message, /1007/);
+  assert.equal(live.state, 'closed');
+}
+
+{ // A 1007 close is a config error: it fails immediately and is never silently retried.
+  const { t, out, live } = setup({ live: { retryNoHandle: true } });
+  await live.start();
+  t.calls[0].drop(1007, 'Invalid argument');
+  await tick();
+  assert.equal(t.calls.length, 1, 'a config rejection is never retried');
+  const err = out.find((e) => e.type === 'error');
+  assert.equal(err.reason, 'config');
+  assert.match(err.message, /Invalid argument/);
+  assert.equal(live.state, 'closed');
 }
 
 { // Can't connect at all (no network): reason "network".

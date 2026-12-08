@@ -12,7 +12,7 @@
 //   {type:'interrupted'}           you cut in: stop playback now
 //   {type:'toolCall', calls}       [{id, name, args}]; answer with respond()
 //   {type:'toolCancel', ids}       Gemini dropped those calls (you cut in): abort them
-//   {type:'error', reason, message}  reason: key | quota | network | dropped; the call is over
+//   {type:'error', reason, message}  reason: key | quota | config | network | dropped; the call is over
 import { DEFAULT_LIVE_MODEL } from './voicemode.mjs';
 
 export const LIVE_IN_RATE = 16000;
@@ -26,10 +26,29 @@ export const geminiConnect = (key, load = () => import('@google/genai')) => asyn
   return new GoogleGenAI({ apiKey: key, httpOptions: { apiVersion: 'v1alpha' } }).live.connect(params);
 };
 
-export function reasonFor(text) {
+// Gemini 3 and later Live models reject thinkingBudget (WebSocket close 1007) and take a thinking level instead;
+// legacy models (2.5 and the generic test model) still take a budget. Off, unknown or missing sends no thinking config.
+const usesThinkingLevel = (m) => /^(?:models\/)?gemini-(?:[3-9]|[1-9]\d)(?:\.|-|$)/i.test(String(m ?? '').trim());
+export function thinkingConfigFor(model, level) {
+  const lvl = String(level ?? '').trim().toLowerCase();
+  if (usesThinkingLevel(model)) {
+    if (lvl === 'low') return { thinkingLevel: 'LOW' };
+    if (lvl === 'medium') return { thinkingLevel: 'MEDIUM' };
+    if (lvl === 'high' || lvl === 'xhigh' || lvl === 'max' || lvl === 'ultra') return { thinkingLevel: 'HIGH' };
+    return null;
+  }
+  if (lvl === 'low') return { thinkingBudget: 512 };
+  if (lvl === 'medium') return { thinkingBudget: 2048 };
+  if (lvl === 'high' || lvl === 'xhigh' || lvl === 'max' || lvl === 'ultra') return { thinkingBudget: 8192 };
+  return null;
+}
+
+export function reasonFor(text, code = null) {
   const s = String(text ?? '');
   if (/api[ _-]?key|permission[ _-]?denied|unauthori[sz]ed|response: 40[13]\b/i.test(s)) return 'key';
   if (/quota|resource[ _-]?exhausted|rate[ -]?limit/i.test(s)) return 'quota';
+  if (Number(code) === 1007
+    || /\bcode 1007\b|invalid[ _-]?argument|not supported for this model|thinking[ _-]?budget|thinking[ _-]?level|unsupported.*(?:config|field|parameter|model)|model.{0,40}(?:not found|not supported|invalid)/i.test(s)) return 'config';
   return null;
 }
 
@@ -49,7 +68,7 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     : (typeof reconnectDelayMs === 'function' ? reconnectDelayMs : () => Math.max(0, Number(reconnectDelayMs) || 0));
   const silentReconnect = reconnectDelayMs != null || !!retryNoHandle;
   let currentEffort = val(effort) ?? null, appliedEffort = null, pendingReconfig = false;
-  const effortBudget = (lvl) => (lvl === 'high' ? 8192 : lvl === 'medium' ? 2048 : lvl === 'low' ? 512 : null);
+  let sessionThinking = null; // the thinkingConfig the current socket was opened with; a resume must reuse it
   let session = null, gen = 0, handle = null, stopped = true, tries = 0;
   let turn = 0, audioOut = false, heard = '', said = '';
   let userTurn = true; // the next words heard start a new turn of theirs
@@ -65,9 +84,10 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
   };
   const setState = (s) => {
     if (live.state !== s) { live.state = s; emit({ type: 'state', state: s }); }
-    if (s === 'listening' && pendingReconfig && session && !stopped && handle && !audioOut) {
+    // A config change is a new session, not a resume: the old handle was cleared when it was queued.
+    if (s === 'listening' && pendingReconfig && session && !stopped && !audioOut) {
       pendingReconfig = false;
-      open(true, { hadHandle: true });
+      open(true, { hadHandle: false, fresh: true });
     }
   };
   // Hangs up: the session is closed and anything still arriving from it is ignored.
@@ -91,15 +111,16 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     heard = said = ''; audioOut = false; turn++; userTurn = true; userTurnDispatched = false;
   };
 
-  const config = () => {
-    const eff = val(effort) ?? currentEffort;
-    const budget = effortBudget(eff);
+  const sameThinking = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  // resume: reuse the thinkingConfig this session was opened with (Gemini refuses a resume that changes it).
+  const config = (resume = false) => {
+    const thinking = resume ? sessionThinking : thinkingConfigFor(model, val(effort) ?? currentEffort);
     return {
       responseModalities: ['AUDIO'],
       ...(voice ? { speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } } : {}),
       systemInstruction: val(systemInstruction),
       ...(val(tools) ? { tools: val(tools) } : {}),
-      ...(budget != null ? { thinkingConfig: { thinkingBudget: budget } } : {}),
+      ...(thinking != null ? { thinkingConfig: thinking } : {}),
       inputAudioTranscription: {},
       outputAudioTranscription: {},
       contextWindowCompression: { slidingWindow: {} },
@@ -152,7 +173,7 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
   }
 
   async function onClose(e, closedGen = gen) {
-    const why = reasonFor(e?.reason);
+    const why = reasonFor(e?.reason, e?.code);
     if (why) return fail(why, e.reason);
     const had = !!handle;
     // No handle on a plain close is still the legacy error unless silent retry was explicitly enabled.
@@ -166,22 +187,33 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     open(true, { hadHandle: had }); // no 'connecting' or 'closed' state: the reconnect is silent
   }
 
-  // Opens a connection (a resumption when resuming); the one before it, if any, is hung up and ignored from then on.
+  // Opens a connection (a resumption when resuming, unless info.fresh asks for a new session instead); the one
+  // before it, if any, is hung up and ignored from then on.
   async function open(resuming, info = {}) {
-    if (resuming && ++tries > RETRIES) return fail('dropped', 'The Live call kept dropping');
-    const hadHandle = info.hadHandle ?? !!handle;
+    const fresh = !!info.fresh;
+    // A fresh session is not a retry of the old one: it gets its own budget (reset on success).
+    if (fresh) tries = 1; else if (resuming) ++tries;
+    if (resuming && tries > RETRIES) return fail('dropped', 'The Live call kept dropping');
+    const attempt = tries;
+    const hadHandle = fresh ? false : (info.hadHandle ?? !!handle);
     const g = ++gen, old = session;
     let ready = false; // until connect() returns, a failure comes back as its error, not as a close
     session = null;
+    if (fresh) handle = null; // a fresh session must never resume the old mode
     try { old?.close(); } catch {}
     if (!resuming) setState('connecting');
     const k = val(key);
     if (!k) return fail('key', 'No Gemini key: add one on the keys card');
-    const reqEffort = val(effort) ?? currentEffort;
     try {
+      // A fresh reconfigure closes the old socket now; its connect starts just after the caller returns, so a
+      // synchronous stop() or news() sees the gap instead of a socket that is already being replaced.
+      if (fresh) await Promise.resolve();
+      if (stopped || g !== gen) return;
+      const reqEffort = val(effort) ?? currentEffort;
+      const cfg = config(resuming && !info.fresh && hadHandle);
       const s = await (connect ?? geminiConnect(k))({
         model,
-        config: config(),
+        config: cfg,
         callbacks: {
           onmessage: (m) => { if (g === gen && !stopped) onMessage(m); },
           onerror: () => {}, // a close always follows; that's where it's handled
@@ -190,18 +222,19 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       });
       if (g !== gen || stopped) { try { s.close(); } catch {} return; }
       session = s; ready = true;
+      sessionThinking = cfg.thinkingConfig ?? null; // exactly what this socket was opened with
       appliedEffort = reqEffort;
       pendingReconfig = false;
-      if (!resuming) tries = 0; // a clean new call starts its retry budget over
+      if (!resuming || fresh) tries = 0; // a clean call or a fresh session starts its retry budget over
       // Notes held through the drop go into the new session before its reconnected event (silent: no state flash).
       while (pendingNotes.length && session && !stopped) {
         send('sendRealtimeInput', { text: pendingNotes.shift() });
       }
-      if (resuming) emit({ type: 'reconnected', attempt: tries, resumed: !!hadHandle, hadHandle: !!hadHandle });
+      if (resuming) emit({ type: 'reconnected', attempt, resumed: !!hadHandle, hadHandle: !!hadHandle, ...(fresh ? { fresh: true } : {}) });
       setState('listening');
     } catch (err) {
       if (g !== gen || stopped) return;
-      fail(reasonFor(err?.message) ?? 'network', err?.message);
+      fail(reasonFor(err?.message, err?.code) ?? 'network', err?.message);
     }
   }
 
@@ -209,7 +242,8 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
   Object.assign(live, {
     async start() {
       if (!stopped) return;
-      stopped = false; handle = null; tries = 0; userTurn = true; userTurnDispatched = false;
+      stopped = false; handle = null; sessionThinking = null; appliedEffort = null; pendingReconfig = false;
+      tries = 0; userTurn = true; userTurnDispatched = false;
       pendingNotes.length = 0;
       await open(false);
     },
@@ -234,14 +268,18 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       const changed = currentEffort !== next;
       currentEffort = next;
       if (changed) emit({ type: 'effort', effort: currentEffort });
-      if (session && !stopped && currentEffort && currentEffort !== appliedEffort) {
-        send('sendRealtimeInput', { text: `[Session directive — thinking effort: ${currentEffort}]` });
+      if (!session || stopped) return currentEffort;
+      const want = thinkingConfigFor(model, currentEffort);
+      if (currentEffort !== appliedEffort) {
+        send('sendRealtimeInput', { text: `[Session directive — thinking effort: ${currentEffort ?? 'off'}]` });
         appliedEffort = currentEffort;
-        if (handle) {
-          if (live.state === 'listening' && !audioOut) open(true, { hadHandle: true });
-          else pendingReconfig = true;
-        }
       }
+      // The same thinking mode (high -> max) only needs the directive. A different one cannot reuse the old handle:
+      // Gemini refuses a resume whose thinking config changed, so open a fresh session instead.
+      if (sameThinking(want, sessionThinking)) return currentEffort;
+      handle = null;
+      if (live.state === 'listening' && !audioOut) open(true, { hadHandle: false, fresh: true });
+      else pendingReconfig = true;
       return currentEffort;
     },
     /** Tool results: [{id, name, response}] with the ids from toolCall. */

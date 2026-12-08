@@ -290,6 +290,8 @@ struct Voice {
     released_at: Option<f64>,
     blocked: bool,
     prev_chord: bool,
+    /// The non-chord keys held when the chord was pressed: only keys pressed after that count as a shortcut.
+    held_at_arm: keys::KeyMask,
     report_empty: bool,
     spoke: bool,
     best: String,
@@ -335,6 +337,8 @@ struct Voice {
     highlight_released_at: Option<f64>,
     highlight_opened_live: bool,
     prev_highlight: bool,
+    /// The non-chord keys held when the highlight chord was pressed.
+    highlight_held_at_arm: keys::KeyMask,
     // Full-duplex: AEC (with WASAPI loopback when available) and VAD on the mic stream.
     aec_on: bool,
     vad_on: bool,
@@ -365,6 +369,7 @@ impl Voice {
             released_at: None,
             blocked: false,
             prev_chord: false,
+            held_at_arm: [0; 4],
             report_empty: false,
             spoke: false,
             best: String::new(),
@@ -405,6 +410,7 @@ impl Voice {
             highlight_released_at: None,
             highlight_opened_live: false,
             prev_highlight: false,
+            highlight_held_at_arm: [0; 4],
             aec_on: false,
             vad_on: false,
             vad_speech: false,
@@ -468,8 +474,10 @@ impl Voice {
     fn tick(&mut self) {
         let now = self.now();
         let f = keys::held();
-        self.tick_keys(now, f);
-        self.tick_highlight(now, f);
+        // One key snapshot per tick: keys already down when a chord was pressed aren't a shortcut.
+        let other = keys::other_keys_mask();
+        self.tick_keys_with(now, f, other);
+        self.tick_highlight_with(now, f, other);
         self.flush_live_pcm();
         self.ink.set_armed(self.highlight_down, now);
         self.ink.follow(now);
@@ -489,13 +497,18 @@ impl Voice {
         }
     }
 
+    /// Test entry point: no real keyboard state, so a chord can't be cancelled by keys the test machine holds.
     fn tick_keys(&mut self, now: f64, f: keys::Held) {
+        self.tick_keys_with(now, f, [0; 4]);
+    }
+
+    fn tick_keys_with(&mut self, now: f64, f: keys::Held, other: keys::KeyMask) {
         let (held, down, extra, chord) = if self.chord == 0 {
             (0, false, false, false)
         } else {
             let held = f.mods & self.chord;
             let down = held == self.chord; // once talking, a stray extra modifier doesn't count as letting go
-            let extra = f.mods & !self.chord != 0 || f.altgr;
+            let extra = f.mods & !self.chord != 0;
             (held, down, extra, down && !extra)
         };
         let prev = self.prev_chord;
@@ -515,6 +528,7 @@ impl Voice {
             Phase::Idle => {
                 if chord && !prev && !self.blocked {
                     self.arm(now);
+                    self.held_at_arm = other;
                 } else if self.wake_allowed(now) {
                     self.start_wake(now);
                 }
@@ -523,13 +537,14 @@ impl Voice {
                 if chord && !prev && !self.blocked {
                     self.stop_wake();
                     self.arm(now);
+                    self.held_at_arm = other;
                 } else if !self.wake_on || self.wake_hold {
                     self.stop_wake();
                 }
             }
             Phase::Armed => {
                 // Only the first moment decides shortcut vs. talk: the chord plus a key or another modifier is a shortcut.
-                if down && (extra || keys::other_key_down()) {
+                if down && (extra || keys::has_new_key(self.held_at_arm, other)) {
                     log("not a talk: the chord was part of a shortcut");
                     self.cancel();
                     self.blocked = true;
@@ -594,13 +609,18 @@ impl Voice {
         }
     }
 
+    /// Test entry point: no real keyboard state, so a highlight can't be cancelled by keys the test machine holds.
     fn tick_highlight(&mut self, now: f64, f: keys::Held) {
+        self.tick_highlight_with(now, f, [0; 4]);
+    }
+
+    fn tick_highlight_with(&mut self, now: f64, f: keys::Held, other: keys::KeyMask) {
         if self.highlight_chord == 0 {
             return;
         }
         let held = f.mods & self.highlight_chord;
         let down = held == self.highlight_chord;
-        let extra = f.mods & !self.highlight_chord != 0 || f.altgr;
+        let extra = f.mods & !self.highlight_chord != 0;
         let chord = down && !extra;
         let prev = self.prev_highlight;
         self.prev_highlight = chord;
@@ -618,6 +638,7 @@ impl Voice {
         if !self.highlight_down {
             if chord && !prev && !self.highlight_blocked && matches!(self.phase, Phase::Idle | Phase::Wake) {
                 self.highlight_down = true;
+                self.highlight_held_at_arm = other;
                 self.highlight_released_at = None;
                 if self.live_mode && !self.live_capture {
                     self.highlight_opened_live = true;
@@ -627,7 +648,7 @@ impl Voice {
             return;
         }
 
-        if down && (extra || keys::other_key_down()) {
+        if down && (extra || keys::has_new_key(self.highlight_held_at_arm, other)) {
             log("not a highlight: the chord was part of a shortcut");
             self.highlight_down = false;
             self.highlight_blocked = true;
@@ -1939,6 +1960,131 @@ mod tests {
         v.tick_highlight(t0 + 0.35, keys::Held { mods: v.highlight_chord | keys::SHIFT, altgr: false });
         assert!(!v.highlight_down);
         assert!(!v.highlight_opened_live);
+        assert!(v.highlight_blocked);
+        let _ = std::fs::remove_file(wav);
+    }
+
+    fn chord_held() -> keys::Held {
+        keys::Held { mods: keys::CONTROL | keys::OPTION, altgr: false }
+    }
+
+    fn altgr_chord_held() -> keys::Held {
+        keys::Held { mods: keys::CONTROL | keys::OPTION, altgr: true }
+    }
+
+    fn no_mods() -> keys::Held {
+        keys::Held { mods: 0, altgr: false }
+    }
+
+    #[test]
+    fn holding_ctrl_left_alt_arms_holds_and_finishes_on_release() {
+        let (mut v, _jobs, wav) = voice();
+        let t0 = v.now();
+        let held = chord_held();
+        v.tick_keys_with(t0, held, [0; 4]);
+        assert_eq!(v.phase, Phase::Armed, "Ctrl+left Alt arms a talk");
+        v.tick_keys_with(t0 + 0.01, held, [0; 4]);
+        assert_eq!(v.phase, Phase::Armed);
+        v.tick_keys_with(t0 + TAP_LIMIT + 0.01, held, [0; 4]);
+        assert_eq!(v.phase, Phase::Holding, "holding past the tap limit is push-to-talk");
+        v.tick_keys_with(t0 + 0.5, no_mods(), [0; 4]);
+        assert_eq!(v.phase, Phase::Holding, "one released frame isn't enough");
+        v.tick_keys_with(t0 + 0.5 + RELEASE_DEBOUNCE + 0.01, no_mods(), [0; 4]);
+        assert_eq!(v.phase, Phase::Finishing, "releasing past the debounce sends the take");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn ctrl_right_alt_is_a_talk_chord_not_a_shortcut() {
+        // Holding it talks, exactly like Ctrl+left Alt.
+        let (mut v, _jobs, wav) = voice();
+        let t0 = v.now();
+        let held = altgr_chord_held();
+        v.tick_keys_with(t0, held, [0; 4]);
+        assert_eq!(v.phase, Phase::Armed);
+        v.tick_keys_with(t0 + TAP_LIMIT + 0.01, held, [0; 4]);
+        assert_eq!(v.phase, Phase::Holding, "Ctrl+RightAlt holds like Ctrl+left Alt");
+        v.tick_keys_with(t0 + 0.5, no_mods(), [0; 4]);
+        v.tick_keys_with(t0 + 0.5 + RELEASE_DEBOUNCE + 0.01, no_mods(), [0; 4]);
+        assert_eq!(v.phase, Phase::Finishing);
+        let _ = std::fs::remove_file(wav);
+
+        // A quick tap starts hands-free.
+        let (mut v, _jobs, wav) = voice();
+        let t0 = v.now();
+        v.tick_keys_with(t0, held, [0; 4]);
+        assert_eq!(v.phase, Phase::Armed);
+        v.tick_keys_with(t0 + 0.05, no_mods(), [0; 4]);
+        v.tick_keys_with(t0 + 0.05 + RELEASE_DEBOUNCE + 0.01, no_mods(), [0; 4]);
+        assert_eq!(v.phase, Phase::HandsFree, "a quick Ctrl+RightAlt tap starts hands-free");
+        let _ = std::fs::remove_file(wav);
+
+        // In live mode a tap opens Live and returns to Idle without cancelling the take.
+        let (tx, _events) = mpsc::channel();
+        let mut v = Voice::new(None, None, tx);
+        v.set_live_mode(true);
+        let t0 = v.now();
+        v.tick_keys_with(t0, held, [0; 4]);
+        assert_eq!(v.phase, Phase::Armed);
+        let take_after_arm = v.take;
+        v.tick_keys_with(t0 + 0.05, no_mods(), [0; 4]);
+        v.tick_keys_with(t0 + 0.05 + RELEASE_DEBOUNCE + 0.01, no_mods(), [0; 4]);
+        assert_eq!(v.phase, Phase::Idle);
+        assert_eq!(v.take, take_after_arm, "a tap in live mode is not cancelled");
+    }
+
+    #[test]
+    fn altgr_plus_a_letter_is_a_shortcut_not_a_talk() {
+        let (mut v, _jobs, wav) = voice();
+        let t0 = v.now();
+        let held = altgr_chord_held();
+        v.tick_keys_with(t0, held, [0; 4]);
+        assert_eq!(v.phase, Phase::Armed);
+        v.tick_keys_with(t0 + 0.01, held, keys::mask_with_vk(b'Q' as u16));
+        assert_eq!(v.phase, Phase::Idle, "AltGr+Q types a character: not a talk");
+        assert!(v.blocked, "and the still-held chord doesn't re-arm");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn an_extra_modifier_on_the_talk_chord_is_a_shortcut() {
+        let (mut v, _jobs, wav) = voice();
+        let t0 = v.now();
+        v.tick_keys_with(t0, chord_held(), [0; 4]);
+        assert_eq!(v.phase, Phase::Armed);
+        let with_shift = keys::Held { mods: keys::CONTROL | keys::OPTION | keys::SHIFT, altgr: false };
+        v.tick_keys_with(t0 + 0.01, with_shift, [0; 4]);
+        assert_eq!(v.phase, Phase::Idle);
+        assert!(v.blocked, "a chord plus Shift is a shortcut");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn a_key_already_down_when_the_chord_arms_is_not_a_shortcut() {
+        let (mut v, _jobs, wav) = voice();
+        let t0 = v.now();
+        let held = chord_held();
+        let typing = keys::mask_with_vk(b'A' as u16);
+        v.tick_keys_with(t0, held, typing);
+        assert_eq!(v.phase, Phase::Armed);
+        v.tick_keys_with(t0 + 0.01, held, typing);
+        v.tick_keys_with(t0 + TAP_LIMIT + 0.01, held, typing);
+        assert_eq!(v.phase, Phase::Holding, "a key still releasing from typing isn't a shortcut");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn a_new_modifier_cancels_the_highlight_chord() {
+        let (mut v, _jobs, wav) = voice();
+        v.set_highlight(&["control".into(), "command".into()]);
+        let t0 = v.now();
+        v.tick_highlight_with(t0, no_mods(), [0; 4]); // a clean frame clears the "set just now" block
+        let chord = keys::Held { mods: v.highlight_chord, altgr: false };
+        v.tick_highlight_with(t0 + 0.01, chord, [0; 4]);
+        assert!(v.highlight_down);
+        let right_alt = keys::Held { mods: v.highlight_chord | keys::OPTION, altgr: true };
+        v.tick_highlight_with(t0 + 0.02, right_alt, [0; 4]);
+        assert!(!v.highlight_down, "the chord plus right Alt is a shortcut");
         assert!(v.highlight_blocked);
         let _ = std::fs::remove_file(wav);
     }

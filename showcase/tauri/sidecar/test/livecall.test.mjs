@@ -186,6 +186,16 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.doesNotMatch(liveErrorText('mic'), /Privacy/);
 }
 
+{ // A config rejection points at restarting the call, not at the internet or the model alone.
+  const text = liveErrorText('config');
+  assert.match(text, /setting Gemini rejected/);
+  assert.match(text, /new Live call/);
+  assert.match(text, /Live model/);
+  assert.match(text, /Settings/);
+  assert.match(text, /Classic/);
+  assert.doesNotMatch(text, /internet/i);
+}
+
 { // "Not now" leaves the mode alone; no key at all gives the key card too.
   const { call, asks, switched } = setup({ key: null, answer: null });
   await call.toggle();

@@ -14,7 +14,12 @@ import { geminiConnect, reasonFor } from '../live.mjs';
   assert.equal(out.p, params);
 }
 
-// v1alpha closes a bad key with 1007 and this text.
-assert.equal(reasonFor('API key not valid. Please pass a valid API key.'), 'key');
+// v1alpha closes a bad key with 1007 and this text: the key wins over the close code.
+const BAD_KEY = 'API key not valid. Please pass a valid API key.';
+assert.equal(reasonFor(BAD_KEY), 'key');
+assert.equal(reasonFor(BAD_KEY, 1007), 'key');
+
+// Gemini 3+/4 Live rejects a thinking budget with 1007 and this text: that is a config error, not the network.
+assert.equal(reasonFor('Thinking budget is not supported for this model. Use thinking level instead.', 1007), 'config');
 
 console.log('liveversion ok');
