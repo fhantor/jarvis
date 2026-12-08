@@ -15,6 +15,7 @@ import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
 import { addCommitment, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
+import { createWindowWatcher } from './windowwatch.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, saveSkill, screenSkill, skillFiles } from './skills.mjs';
 
@@ -141,6 +142,19 @@ const actionsOff = `File edits and commands are switched off. Tell the user to t
 // macOS, hands-win on Windows; same commands and JSON). A .mjs one (a test's fake) runs on this Node.
 const HANDS = process.env.JARVIS_HANDS || '';
 const runHands = (args, opts) => (HANDS.endsWith('.mjs') ? run(process.execPath, [HANDS, ...args], opts) : run(HANDS, args, opts));
+/** Optional event-driven foreground context. The watcher owns the `watch-front` child; nothing here changes the
+ *  existing one-shot `front` / `frontNow` / `whereNow` paths. Returns null when no hands helper is configured. */
+export function startWatchFront({ onChange = () => {}, shouldRun = () => true, getFront = null, intervalMs = 1500, debounceMs = 400 } = {}) {
+  if (!HANDS) return null;
+  const watcher = createWindowWatcher({
+    onChange, shouldRun, getFront, intervalMs, debounceMs,
+    spawnWatch: () => HANDS.endsWith('.mjs')
+      ? spawn(process.execPath, [HANDS, 'watch-front'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+      : spawn(HANDS, ['watch-front'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }),
+  });
+  watcher.start();
+  return watcher;
+}
 const STALE_ID = 'The page changed since read_window, so that id is out of date. Call read_window again and use the new ids.';
 // An app named in read_window or act_in_app that isn't open: open it (with the open tool's safety check) and wait
 // up to 6 s for its window. True when it's there. Only plain app names, never paths or links.

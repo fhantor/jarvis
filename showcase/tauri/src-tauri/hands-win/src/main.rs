@@ -4,6 +4,7 @@
 //
 //   jarvis-hands windows                      visible windows, front to back
 //   jarvis-hands front                        the app, window title and (for a browser) address in front
+//   jarvis-hands watch-front                  stream {"type":"front_changed",...} lines as the active window changes
 //   jarvis-hands capture <out.jpg> front|app:<name>|window:<id>|screen [max] [thumb thumbMax]
 //   jarvis-hands locate front|app:<name>|window:<id>|screen
 //   jarvis-hands select <out.png>             drag to choose an area (Esc cancels)
@@ -107,6 +108,9 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
             }).collect();
             out(json!({ "ok": true, "windows": list }))
         }
+        // Long-running event stream: one JSON line whenever the active app, title or URL changes. Used by the
+        // sidecar's window watcher instead of polling every second.
+        "watch-front" => win::watch_front(),
         // Where the user is right now: the app in front (never Jarvis), its window's title, and a browser's address.
         "front" => {
             let mut o = json!({ "ok": true });

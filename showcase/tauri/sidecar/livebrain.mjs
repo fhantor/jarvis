@@ -52,9 +52,36 @@ export const langLine = (code) => {
  * is named in the prompt. Native-audio Live models take their language from the conversation and the system
  * instruction (the Live API guide), so it isn't sent as speechConfig.languageCode.
  */
-export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speechLang = 'auto', ...liveOpts }) {
+export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, ...liveOpts }) {
   const running = new Map(); // call id → AbortController
   const held = []; // agent news waiting for a quiet moment
+  const maxTurns = Number.isFinite(Number(maxRollingTurns)) && Number(maxRollingTurns) > 0 ? Math.floor(Number(maxRollingTurns)) : 8;
+  const rolling = []; // compact [{ who, text }] log of finished turns and tool results in this call
+  const record = (who, text) => {
+    const t = String(text ?? '').replace(/\s+/g, ' ').trim();
+    if (!t) return;
+    rolling.push({ who, text: t.slice(0, 300) });
+    if (rolling.length > maxTurns) rolling.splice(0, rolling.length - maxTurns);
+  };
+  const rollingText = () => rolling.map((r) => `${r.who}: ${r.text}`).join('\n');
+  /** A silent note for the model after a reconnect: current live state + rolling memory, never shown as a user turn. */
+  async function restore(e) {
+    let ctx = {};
+    if (typeof restoreContext === 'function') {
+      try { ctx = (await restoreContext()) ?? {}; } catch { ctx = {}; }
+    }
+    if (typeof ctx === 'string') ctx = { liveState: ctx };
+    const liveState = String(ctx.liveState ?? '').trim();
+    const memory = String(ctx.rollingMemory ?? '').trim();
+    const internal = rollingText();
+    if (!liveState && !memory && !internal) return;
+    const parts = ['[Silent reconnect context restoration — do not mention reconnecting; continue seamlessly]'];
+    if (liveState) parts.push(`<live-state>\n${liveState}\n</live-state>`);
+    const mem = [memory, internal].filter(Boolean).join('\n');
+    if (mem) parts.push(`[Rolling memory]\n${mem}`);
+    live.pushNote(parts.join('\n'));
+    void e; // reconnected payload is intentionally not discussed with the user
+  }
   const quiet = () => live.state === 'listening' && !running.size;
   const flush = () => { while (held.length && quiet()) live.pushNote(held.shift()); };
   const live = createLive({
@@ -71,6 +98,9 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
       if (e.type === 'toolCall') return batch(e.calls);
       if (e.type === 'toolCancel') return e.ids.forEach((id) => running.get(id)?.abort());
       emit(e);
+      if (e.type === 'caption' && e.done) record(e.who === 'jarvis' ? 'jarvis' : 'user', e.text);
+      if (e.type === 'toolEnd') record('tool', `${e.name}: ${String(e.output ?? '').slice(0, 160)}`);
+      if (e.type === 'reconnected') restore(e); // silent: no state flash, just a compact note into the new session
       if (e.type === 'state') flush();
     },
   });
@@ -120,6 +150,8 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
 
   return {
     get state() { return live.state; },
+    get effort() { return live.effort; },
+    setEffort: (level) => live.setEffort?.(level),
     start: () => live.start(),
     stop() {
       live.stop();

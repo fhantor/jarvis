@@ -254,7 +254,7 @@ const exists = (p) => fs.promises.stat(p).then(() => true, () => false);
  * config: { model() → what to run on, creds(model) → { apiKey, accountId }, allowActions(), image() → this request's
  * snap or null, open(path), reveal(path) }, safety: { checkRead, checkWrite, checkOpen } from safety.mjs, home.
  */
-export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now() }) {
+export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now(), onProgress = () => {} }) {
   const dirOf = path.join(root, 'Agents'), launchAt = now();
   const agents = new Map(), procs = new Map();
   const running = () => [...agents.values()].filter((a) => a.state === 'working' || a.state === 'waiting');
@@ -299,7 +299,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
   const newId = () => { for (;;) { const id = `a${Math.random().toString(36).slice(2, 5)}`; if (!agents.has(id)) return id; } };
   const actionsOff = 'File edits and commands are switched off, and agents need them. Tell the user to turn on "Allow File Edits & Commands" if they want one.';
 
-  async function start({ type, title, brief, inputs = [], deliver_to: deliverTo, continue: cont, returns, model: modelName, subagent, scheduled = false } = {}) {
+  async function start({ type, title, brief, inputs = [], deliver_to: deliverTo, continue: cont, returns, model: modelName, subagent, scheduled = false, effort = null } = {}) {
     await loaded;
     // A specialist from the crew: its type, its role in front of the brief, and the model picked for it.
     const inherited = !subagent && cont ? agents.get(String(cont))?.sub : null; // a continued run stays with its specialist (if still on the crew)
@@ -313,7 +313,8 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     if (!AGENT_TYPES.includes(type)) throw new Error(`type must be one of ${AGENT_TYPES.join(', ')}.`);
     if (returns != null && !RETURNS.includes(returns)) throw new Error(`returns must be one of ${RETURNS.join(', ')}.`);
     if (!String(brief ?? '').trim()) throw new Error('The brief is empty: say everything the agent needs, it sees none of this conversation.');
-    const md = await config.model(sub ? { spec: sub.spec, slot: sub.slot } : modelName ? String(modelName) : undefined); // a model they named for it, else the usual
+    const modelArg = sub ? { spec: sub.spec, slot: sub.slot, ...(effort ? { effort } : {}) } : modelName ? String(modelName) : (effort ? { effort } : undefined);
+    const md = await config.model(modelArg); // a model they named for it, else the usual (with optional effort)
     // What they said this turn, verbatim (sidekick.mjs); a scheduled run belongs to no turn.
     const words = scheduled ? '' : String(config.userWords?.() ?? '').trim();
     if (type === 'operator' && running().some((x) => x.type === 'operator')) throw new Error(`An operator is already working on the screen, and two would fight over the mouse and keys. Tell ${userName}: wait for it, or stop it and ask again.`);
@@ -404,7 +405,30 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     else if (m.t === 'turn') {
       p.event = now(); a.turns++; a.tokens.in += m.usage?.in ?? 0; a.tokens.out += m.usage?.out ?? 0;
       if (a.turns > LIMITS.turns) stop(a.id, { state: 'failed', reason: `Used all its ${LIMITS.turns} turns` });
-    } else if (m.t === 'plan') { p.event = now(); a.step = one(m.text, 60); update(a); }
+    } else if (m.t === 'plan') { p.event = now(); a.step = one(m.text, 60); p.planAt = now(); update(a); }
+    else if (m.t === 'progress') {
+      p.event = now();
+      // A tool milestone is a step only while there's no fresh explicit plan line to preserve.
+      if (m.kind === 'plan') {
+        a.step = one(m.step ?? m.detail ?? '', 60);
+        p.planAt = now();
+        update(a);
+      } else if (m.kind === 'tool_start' || m.kind === 'tool_end') {
+        if (!a.step || a.step.startsWith('tool: ') || !p.planAt || now() - p.planAt > 8000) {
+          a.step = `tool: ${m.name ?? ''}`.trim();
+          update(a);
+        }
+      }
+      const detail = m.detail ?? a.step ?? '';
+      ui({ kind: 'agents', e: { type: 'progress', agent: pub(a), detail } });
+      onProgress({ id: a.id, title: a.title, type: a.type, state: a.state, step: a.step, tool: a.tool, kind: m.kind ?? 'progress', detail });
+    }
+    else if (m.t === 'steered') {
+      p.event = now();
+      ui({ kind: 'agents', e: { type: 'steered', agent: pub(a), immediate: !!m.immediate, preview: String(m.preview ?? '').slice(0, 100) } });
+      log('agent_steer', { id: a.id, immediate: !!m.immediate });
+    }
+    else if (m.t === 'cancelled') { p.event = now(); a.reason = m.reason || 'Stopped by user'; update(a); }
     else if (m.t === 'ask' && config.skipAllow?.()) {
       // "Skip Allow prompts": the agent's yes/no is answered yes here, and nothing else changes (BLOCK verdicts never ask).
       if (p.child.connected) p.child.send({ t: 'reply', id: m.id, value: true });
@@ -464,10 +488,14 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     if (!a || !p) return false;
     if (p.stopping) return true;
     p.stopping = { state, reason };
+    // Ask the worker to unwind cleanly first: it aborts the model, answers pending questions with null and sends
+    // its own end/cancelled lines. SIGTERM follows as the fallback (and runs the same abort path in the worker).
+    try { if (p.child.connected) p.child.send({ t: 'abort', reason }); } catch {}
     try { p.child.kill('SIGTERM'); } catch {}
     p.kill = setTimeout(() => { try { p.child.kill('SIGKILL'); } catch {} }, LIMITS.killMs);
     return true;
   }
+  const cancel = (id, reason = 'Stopped by you') => stop(id, { reason });
   // Work time (waiting for a yes doesn't count), heartbeats and stalls, every few seconds.
   function check() {
     const t = now();
@@ -584,7 +612,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
   ];
 
   return {
-    tools, loaded, check, stop, answer, openFile, openFolder, dismiss, steer, report,
+    tools, loaded, check, stop, cancel, answer, openFile, openFolder, dismiss, steer, report,
     start, get: (id) => agents.get(String(id)), list: () => [...agents.values()],
     running: () => running().length,
     news: () => agentNews([...agents.values()], { launchAt }),
@@ -593,7 +621,13 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     // The overlay (re)loaded: it gets every agent still working, and failures not yet dismissed.
     sync: () => { for (const a of agents.values()) if (a.state === 'working' || a.state === 'waiting' || (a.state === 'failed' && !a.seen)) tell('update', a); },
     setAllow: (on) => { for (const p of procs.values()) if (p.child.connected) p.child.send({ t: 'allow', on: !!on }); },
-    stopAll: () => { clearInterval(watch); for (const id of procs.keys()) stop(id, { state: 'stopped', reason: 'Jarvis closed' }); },
+    // Returns the ids actually asked to stop. Clear the health monitor only on full shutdown (not mid-session aborts).
+    stopAll: (reason = 'Jarvis closed', { shutdown = reason === 'Jarvis closed' } = {}) => {
+      if (shutdown) clearInterval(watch);
+      const stoppedIds = [];
+      for (const id of [...procs.keys()]) if (stop(id, { state: 'stopped', reason })) stoppedIds.push(id);
+      return stoppedIds;
+    },
   };
 }
 

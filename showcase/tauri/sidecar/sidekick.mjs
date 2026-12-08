@@ -41,7 +41,7 @@ import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream, ThoughtFilter } from './reply.mjs';
 import { downloadModel, isReady, modelDir, sizeLabel, totalBytes } from './voicemodel.mjs';
-import { SLOW_TOOLS, copyText, createTools, expand, fitImage, guardFetch, imageBlock, oneYesNoAtATime, winOpen } from './tools.mjs';
+import { SLOW_TOOLS, copyText, createTools, expand, fitImage, guardFetch, imageBlock, oneYesNoAtATime, startWatchFront, winOpen } from './tools.mjs';
 import { describeMarks } from './marks.mjs';
 import { faviconFor } from './draw.mjs';
 import { QUESTIONS, openNote, answerTurn, wantsSkip, endsChat, splitTurn, plain, stripNote, tourBeats, goalFrom, showcaseBeats } from './intro.mjs';
@@ -51,6 +51,9 @@ import { LITE_BUDGET, LITE_TOOLS, LITE_TURNS, liteSystem } from './lite.mjs';
 import { handoffNote } from './quote.mjs';
 import { DELEGATE_MODES, SUBAGENTS, activeCrew, crewText, delegateNote, findSubagent } from './subagents.mjs';
 import { JOB_KINDS, findModelByName, findModelMention, hybridOn, isChitchat, jobKinds, kindOfTool, parseSpec, pickHeavy } from './route.mjs';
+// Namespace import so this file still loads while Executor 1 adds decideRoute/selectEffort to route.mjs: a missing
+// named export would fail at link time, a missing namespace property can simply be guarded at call time.
+import * as routeMod from './route.mjs';
 import { becauseOf, createLimits, firstFree, isQuota, limitFrom, untilWords } from './limits.mjs';
 import { SLOTS, isSetting, resolveEffort } from './effort.mjs';
 import { pickNotch } from './notch.mjs';
@@ -156,6 +159,8 @@ const DEFAULTS = {
   fishModel: FISH_CHOICES[0].id, // Drama 3 (most expressive) or S2.1 Pro (natural pace, cheaper)
   geminiVoices: {}, // look → the Gemini voice it speaks in, where picked in the setup guide or the panel (else GEMINI_LOOK_VOICES)
   geminiModel: GEMINI_MODEL, // Flash Lite (quick, cheaper) or Flash (studio quality)
+  smartRouting: true, // the decision layer picks the route and the best thinking effort for automatic slots
+  windowWatch: true, // event-driven active-window context, instead of polling the screen
   decisionLayer: true, // quick, calibrated yes/no checks before risky actions, low-confidence clicks and ambient speech
   decisionModel: DECISION_MODEL, // gemini-decision-1 (models/… is accepted too)
   clickConfidenceThreshold: 0.75, // below this, a click is highlighted and confirmed instead of taken
@@ -622,6 +627,8 @@ const limits = createLimits();
 let turnNamed = null; // the model they named this turn: a background agent started this turn follows it
 let retryInfo = null; // a request being retried on the next model after a limit: { sent, from, untilText, count }
 let retryNext = null;
+let smartRoute = null; // the last decision-driven classification: { route, effort, jobKind, reason, ... }
+let lastFrontApp = ''; // the front app the window watcher last saw, for route decisions
 // The subagents that can be handed work now: the models picked for them, else hybrid's for their kind of job.
 const crewNow = () => (config.subagents ? activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null) : []);
 // Codex (headless) is an engine for subagents only, never the chat's model: checked once per panel open.
@@ -684,7 +691,11 @@ function routeForTurn(text) {
     if (named && named.spec !== dflt.spec) { want = pickOf(named.provider, named.model, null); why = 'named'; turnNamed = want; }
   }
   if (!want && !system && hybridActive()) {
-    const p = pickHeavy(jobKinds(t), config.heavy, runnableSpec);
+    const explicitKinds = jobKinds(t);
+    const smartKind = config.smartRouting !== false && smartRoute?.route ? routeMod.ROUTE_JOB_KIND?.[smartRoute.route] ?? null : null;
+    // Explicit job keywords always take priority; smartKind only fills in when regex matched nothing.
+    const kinds = explicitKinds.length ? explicitKinds : (smartKind ? [smartKind] : []);
+    const p = pickHeavy(kinds, config.heavy, runnableSpec);
     if (p) { want = pickOf(p.provider, p.model, p.kind); why = 'job'; kindLabel = JOB_KINDS.find((j) => j.kind === p.kind)?.label ?? p.kind; }
     else if (stickyPick && Date.now() < stickyUntil && !isChitchat(t) && runnableSpec(stickyPick.provider, stickyPick.model)) {
       want = pickOf(stickyPick.provider, stickyPick.model, stickyPick.slot); why = stickyPick.why ?? 'job';
@@ -710,6 +721,27 @@ function routeForTurn(text) {
   if (wanted && pick.spec !== prev && pick.spec !== dflt.spec) return { reason: why, from: was, kind: kindLabel };
   if (!routed && prevSlot.startsWith('backup') && pick.spec !== prev) return { reason: 'back', from: modelName(dflt.model) };
   return null;
+}
+/**
+ * Smart routing (route.mjs): classify this turn before routeForTurn runs, so a routine line can stay on the cheap
+ * model, a screen job goes to the GUI executor and a background one to a subagent. Never overrides a model the
+ * user named, their explicit effort setting or a backup chain — those still decide the model and thinking level.
+ */
+async function preClassifyRoute(text, { inCall = false, app = '' } = {}) {
+  smartRoute = null;
+  if (config.smartRouting === false || !text || String(text).startsWith('(')) return;
+  try {
+    let r = null;
+    if (typeof routeMod.decideRoute === 'function') {
+      r = await routeMod.decideRoute({ text: String(text), inCall, app, hasScreen: HANDS_OK || POINTER_OK, decision: decisionLayer });
+    } else if (typeof routeMod.classifyRoute === 'function') {
+      r = routeMod.classifyRoute(String(text));
+    }
+    if (r && typeof r === 'object') smartRoute = {
+      route: r.route ?? null, effort: r.effort ?? null, jobKind: r.jobKind ?? null,
+      reason: r.reason ?? '', usedDecision: !!r.usedDecision, confidence: r.confidence ?? null,
+    };
+  } catch (err) { logLine('smart_route', { error: String(err?.message ?? err).slice(0, 120) }); }
 }
 /** A tool of a heavy kind started: the next request shortly after stays on that kind's model. */
 function noteTool(name) {
@@ -822,9 +854,28 @@ tools.push({
 // Background agents (agents.mjs): each runs in its own process on the model picked when it starts.
 let turnImage = null; // the picture sent with the request being answered, for send_agent's "snap"
 const skillsUsed = new Set(); // skills followed during the request being answered (the learning pass may improve one)
+let lastAgentNoticeAt = 0; // throttle: a milestone reaches the panel, major stages also reach an open Live call
 const agents = createAgents({
   fork, ui, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
-  safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: rawDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
+  // Background progress (agents.mjs onProgress): update the Agents corner, and tell an open call only about
+  // meaningful milestones. Extra fields are harmless with an older agents.mjs that doesn't pass them yet.
+  onProgress: (ev) => {
+    if (!ev) return;
+    liveCall.setActing?.(agents.running() > 0);
+    panel();
+    const kind = String(ev.kind ?? ev.stage ?? '');
+    const milestone = kind === 'plan' || ev.state === 'waiting' || ev.state === 'done' || ev.state === 'failed';
+    if (!milestone) return;
+    const at = Date.now();
+    if (at - lastAgentNoticeAt < 4000) return;
+    const line = String(ev.detail ?? ev.step ?? ev.text ?? ev.message ?? ev.title ?? '').trim().slice(0, 160);
+    if (line && liveCall.open) {
+      lastAgentNoticeAt = at;
+      liveCall.news(`Agent update (${ev.title ?? ev.id ?? 'agent'}): ${line}`);
+      panel();
+    }
+  },
+  safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: rawDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') { liveCall.setActing?.(agents.running() > 0); panel(); } }, // a scheduled job's row shows how its run went
   config: {
     model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: rawDirs, image: () => turnImage,
     // Background/operator agents get the same prompt-injection, destructive and exfiltration gate as the chat.
@@ -984,7 +1035,7 @@ const livePrompt = (context = '', { live = false } = {}) => {
   if (!live) lastFactIds = facts.map((f) => f.id);
   const open = commitmentsText(), done = doneTodayText(), working = agents.liveText(), scheduled = jobsText(fmtWhen), learned = skillIndex(), linked = mcp.liveText();
   const turn = `Live state (current as of this moment):
-${frontNow ? `${frontNow}\n` : ''}${config.pointAndSpeak && lastCursorContext ? `${lastCursorContext}\n` : ''}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow File Edits & Commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
+${frontNow ? `${frontNow}\n` : ''}${config.smartRouting !== false && smartRoute?.route && (smartRoute.route !== 'live_direct' || smartRoute.effort) ? `- Route (${smartRoute.route}, effort ${smartRoute.effort ?? 'low'}): ${smartRoute.route.startsWith('subagent_') && config.allowActions ? `delegate via send_agent (type ${smartRoute.route.slice(9)}) when multi-step` : smartRoute.route === 'gui_executor' ? 'use screen tools (read_window / act_in_app / take_screenshot) directly on the active window' : 'answer directly'}.\n` : ''}${config.pointAndSpeak && lastCursorContext ? `${lastCursorContext}\n` : ''}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow File Edits & Commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
 ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? `; ${circleHow()}` : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Jarvis app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
   const memory = `${open ? `Open commitments:\n${open}` : 'No open commitments.'}${done ? `\nDone today (ticked off on the list or by you; still shown struck through until midnight):\n${done}` : ''}
@@ -1083,10 +1134,12 @@ async function agentModel(override) {
   // else the default; the first of those whose platform isn't at its limit (then the backups).
   // A subagent's model (an object: its pick and its effort slot) is used as it is; a name in words needs hybrid models on.
   const given = override && typeof override === 'object' ? override : null;
+  const forceEffort = given?.effort ?? null;
   const named = !given && override && config.hybrid ? findModelByName(override, candidates(), defaultsByProvider()) : null;
   if (!given && override && config.hybrid && !named) throw new Error(`I can't use "${override}": it isn't signed in here, or I don't know it. Ask ${userName} which model to use.`);
-  const h = hybridActive() ? pickHeavy(['agents'], config.heavy, runnableSpec) : null;
-  const gp = given ? parseSpec(given.spec) : null;
+  const smartKind = config.smartRouting !== false && smartRoute?.route ? routeMod.ROUTE_JOB_KIND?.[smartRoute.route] ?? null : null;
+  const h = hybridActive() ? pickHeavy(smartKind ? ['agents', smartKind] : ['agents'], config.heavy, runnableSpec) : null;
+  const gp = given?.spec ? parseSpec(given.spec) : null;
   // Their own words win: a model they named this turn beats the one picked for the specialist.
   const want = named ? pickOf(named.provider, named.model, null) : turnNamed ?? (gp ? pickOf(gp.provider, gp.model, given.slot) : null) ?? (h ? pickOf(h.provider, h.model, 'agents') : null);
   // A subagent set to Codex runs on the Codex CLI with its own sign-in (codex.mjs): nothing to look up here, no backups.
@@ -1110,7 +1163,7 @@ async function agentModel(override) {
   const m = getModel(model), c = cc ? {} : await credsFor(provider, model).catch(() => ({}));
   return {
     provider, model, route: cc ? 'claude-code' : 'api', cc: cc ?? undefined,
-    thinking: thinkingFor(slot, provider, model),
+    thinking: thinkingFor(slot, provider, model, forceEffort),
     baseUrl: c.baseUrl, modelInfo: provider === 'local' ? m : undefined, budget: Math.round(getContextWindow(model, { provider }) * 0.6),
   };
 }
@@ -1119,10 +1172,18 @@ let agentRoute = null;
 const CHAT_THINKING = process.env.JARVIS_THINKING === 'off' ? null : process.env.JARVIS_THINKING || 'low';
 // How hard a model thinks: the effort set for its slot (the default, a heavy job, a backup), within what it supports.
 const levelsOf = (provider, model) => { try { return [...getSupportedThinkingLevels(provider, model)]; } catch { return []; } };
-function thinkingFor(slot, provider, model) {
+function thinkingFor(slot, provider, model, overrideEffort = null) {
   const m = getModel(model);
   if (!m?.supportsThinking) return undefined;
   const setting = config.efforts?.[slot] ?? '', supported = levelsOf(provider, model);
+  const autoEffort = overrideEffort ?? (config.smartRouting !== false ? smartRoute?.effort : null);
+  // Automatic slot only: an explicit setting, a named model or a backup chain keeps its own thinking level.
+  if (!setting && !turnNamed && !/^backup/.test(slot) && autoEffort) {
+    const chosen = typeof routeMod.selectEffort === 'function'
+      ? routeMod.selectEffort({ route: smartRoute?.route ?? 'live_direct', effort: autoEffort, slot, setting: '', supported, fallback: CHAT_THINKING })
+      : (supported.includes(autoEffort) ? autoEffort : null);
+    if (chosen && supported.includes(chosen)) return chosen;
+  }
   // No list of levels (a local model): as before, the app's default unless they turned it off.
   if (!supported.length) return setting === 'off' ? undefined : (setting || CHAT_THINKING) ?? undefined;
   return resolveEffort(setting, supported, CHAT_THINKING) ?? undefined;
@@ -1581,7 +1642,19 @@ const liveCall = createLiveCall({
   makeBrain: async (emit) => {
     await refreshCursorContext();
     const [key] = await voiceKey('gemini').catch(() => [null]);
-    return createLiveBrain({ emit, key, model: liveModelOf(config), voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId });
+    // On a silent WebSocket reconnect the Live brain restores the same <live-state> and recent rolling memory, so
+    // it doesn't start from a blank prompt mid-call (extra fields are ignored by an older livebrain.mjs).
+    const restoreContext = () => ({
+      liveState: livePrompt('', { live: true }).turn,
+      rollingMemory: (session?.messages ?? []).slice(-10).map((m) => {
+        const body = Array.isArray(m.content) ? m.content.map((c) => c?.text ?? c?.content ?? '').filter(Boolean).join(' ') : String(m.content ?? '');
+        return `${m.role}: ${body}`.slice(0, 240);
+      }).filter((line) => line.length > 6).join('\n').slice(0, 2000),
+    });
+    return createLiveBrain({
+      emit, key, model: liveModelOf(config), voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId,
+      restoreContext, retryNoHandle: true, reconnectDelayMs: ({ tries }) => Math.min(2000, 150 * 2 ** (tries - 1)),
+    });
   },
   ui, send, ask, anim: (name) => anim(name),
   toClassic: () => switchVoiceMode('classic'),
@@ -1592,7 +1665,34 @@ const liveCall = createLiveCall({
   cutIn: MAC ? undefined : null,
   echoGate: () => echoGateActive(),
   // A hung-up call gets the memory pass a Classic conversation gets when it ends (logged as memory, why live_<how>).
-  onEnd: (messages, why) => memoryPass({ id: 'live', messages }, `live_${why}`),
+  onEnd: (messages, why) => { liveCall.setActing?.(false); return memoryPass({ id: 'live', messages }, `live_${why}`); },
+  // Live turns classify and execute decision-driven routes (subagent_* / gui_executor) and apply Live effort.
+  onUserTurn: async (text) => {
+    await preClassifyRoute(text, { inCall: true, app: lastFrontApp });
+    if (smartRoute && typeof routeMod.dispatchRoute === 'function') {
+      await routeMod.dispatchRoute({
+        routeInfo: smartRoute, text, image: turnImage, inCall: true,
+        allowActions: !!config.allowActions, subagentsEnabled: !!config.subagents,
+        supported: levelsOf(config.provider, liveModelOf(config)), slot: 'default',
+        setting: config.efforts?.default ?? '', fallback: CHAT_THINKING,
+        startAgent: (args) => agents.start(args),
+        runGui: async ({ text: t, effort, image: img }) => {
+          await refreshCursorContext();
+          frontNow = await frontWithin(whereNow());
+          if (config.subagents && smartRoute?.usedDecision) {
+            const title = String(t ?? '').trim().replace(/\s+/g, ' ').slice(0, 48) || 'GUI task';
+            const a = await agents.start({ type: 'operator', title, brief: String(t ?? ''), effort, ...(img ? { inputs: ['snap'] } : {}) });
+            return { type: 'operator', agent: a, started: a?.id ?? null };
+          }
+          return { type: 'gui_context', context: frontNow || lastCursorContext || '' };
+        },
+        setEffort: (lvl) => liveCall.setEffort?.(lvl),
+        setActing: (on) => liveCall.setActing?.(on || agents.running() > 0),
+        notifyLive: (note) => liveCall.news(note),
+      });
+    }
+    menu();
+  },
 });
 // news: the agent ids this system turn passes on.
 const snoozeListenOn = () => VOICE_OK && !!config.voice && !!config.snoozeListen && (voiceReady() || needsCloudStt()) && !intro;
@@ -1604,8 +1704,42 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   turnWords = news || intro || String(text).startsWith('(') ? '' : String(text);
   nextMessageLearn(turnWords);
   skillsUsed.clear();
-  // Retrying after a usage limit: the unanswered message is dropped from the conversation, and the next model is told.
+  // Route/effort classification runs before routeForTurn and makeAgent read it (backwards-compatible when route.mjs
+  // hasn't landed its new exports yet: preClassifyRoute just clears smartRoute and the old path is untouched).
+  await preClassifyRoute(turnWords, { inCall: liveCall.open, app: lastFrontApp });
   const retrying = retryInfo?.text === text ? retryInfo : null, retryCount = retrying?.count ?? 0;
+  // Decision-driven route execution: subagent_* and gui_executor dispatch deterministically when actions are allowed.
+  if (!retrying && !intro && !news && turnWords && smartRoute?.usedDecision && smartRoute.route && smartRoute.route !== 'live_direct' && typeof routeMod.dispatchRoute === 'function') {
+    const d = await routeMod.dispatchRoute({
+      routeInfo: smartRoute, text: turnWords, image, inCall: false,
+      allowActions: !!config.allowActions, subagentsEnabled: !!config.subagents,
+      supported: levelsOf(config.provider, config.model), slot: routed?.slot ?? 'default',
+      setting: config.efforts?.[routed?.slot ?? 'default'] ?? '', fallback: CHAT_THINKING,
+      startAgent: (args) => agents.start(args),
+      runGui: async ({ text: t, effort, image: img }) => {
+        await refreshCursorContext();
+        frontNow = await frontWithin(whereNow());
+        if (config.subagents && smartRoute?.confidence >= 0.75) {
+          const title = String(t ?? '').trim().replace(/\s+/g, ' ').slice(0, 48) || 'GUI task';
+          const a = await agents.start({ type: 'operator', title, brief: String(t ?? ''), effort, ...(img ? { inputs: ['snap'] } : {}) });
+          return { type: 'operator', agent: a, started: a?.id ?? null };
+        }
+        return { type: 'gui_context', context: frontNow || lastCursorContext || '' };
+      },
+      setActing: (on) => liveCall.setActing?.(on || agents.running() > 0),
+    });
+    if ((d?.action === 'subagent' || (d?.action === 'gui_executor' && d?.started)) && d.started) {
+      const label = d.type || 'operator';
+      const ack = `Started ${label} agent: ${d.agent?.title ?? d.started}.`;
+      ui({ kind: 'agent', e: { type: 'start' } });
+      ui({ kind: 'agent', e: { type: 'text', text: ack } });
+      ui({ kind: 'agent', e: { type: 'done' } });
+      say(ack, 'happy');
+      menu();
+      return;
+    }
+  }
+  // Retrying after a usage limit: the unanswered message is dropped from the conversation, and the next model is told.
   if (retrying) { retryInfo = retrying; if (session?.messages?.at(-1)?.role === 'user') session.messages.pop(); agent = null; }
   const handoff = routeForTurn(turnWords || '(system)');
   if (retrying) retryInfo = null;
@@ -2504,6 +2638,9 @@ function panelState() {
     echoGateMode: ['auto', 'on', 'off'].includes(config.echoGateMode) ? config.echoGateMode : 'auto',
     ambientGating: !!config.ambientGating,
     audioCaps: { ...voiceCaps }, vad: { ...vadInfo }, voiceHotkeys: hotkeys(),
+    // Phase 3: the call's own state and the decision-driven route that answered the last turn.
+    callState: liveCall.callState, smartRouting: config.smartRouting !== false, windowWatch: config.windowWatch !== false,
+    routing: smartRoute ? { ...smartRoute, on: config.smartRouting !== false } : { on: config.smartRouting !== false, route: null },
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
     geminiModel: config.geminiModel, geminiModels: GEMINI_CHOICES,
@@ -2645,7 +2782,7 @@ function emergencyAbort() {
   ui({ kind: 'abort' }); // clear overlays in this same tick
   ui({ kind: 'live', state: 'closed', muted: false });
   ink.stop(wasBusy);
-  agents.stopAll?.(); hands?.stopAll?.();
+  agents.stopAll?.('Emergency abort'); hands?.stopAll?.();
   endIntro();
   panel(); menu();
   logLine('abort', { ms: Date.now() - at });
@@ -2761,6 +2898,7 @@ function switchVoiceMode(mode) {
   const was = voiceModeOf(config);
   if (!setVoiceMode(config, mode)) return;
   if (voiceModeOf(config) !== was) liveCall.hangUp('switch');
+  if (voiceModeOf(config) === 'live') ensureWindowWatch(); else stopWindowWatch();
   saveConfig(); voiceConfig(); menu();
 }
 
@@ -2975,6 +3113,14 @@ async function onMenu(id, via) {
   } else if (id === 'decisionlayer') {
     config.decisionLayer = config.decisionLayer === false; saveConfig(); menu();
     say(config.decisionLayer ? 'Quick decision checks are on.' : 'Quick decision checks are off; I fall back to the usual safety rules.', config.decisionLayer ? 'determined' : 'happy');
+  } else if (id === 'smartrouting') {
+    config.smartRouting = config.smartRouting === false; saveConfig(); menu();
+    if (!config.smartRouting) smartRoute = null;
+    say(config.smartRouting ? 'Smart routing is on: I pick the route and effort for each request.' : 'Smart routing is off: the usual model rules apply.', config.smartRouting ? 'determined' : 'happy');
+  } else if (id === 'windowwatch') {
+    config.windowWatch = config.windowWatch === false; saveConfig(); menu();
+    if (config.windowWatch) ensureWindowWatch(); else stopWindowWatch();
+    say(config.windowWatch ? 'Active-window awareness is on.' : 'Active-window awareness is off; I only look when you ask.', config.windowWatch ? 'determined' : 'happy');
   } else if (id === 'pointandspeak') {
     config.pointAndSpeak = !config.pointAndSpeak; saveConfig(); menu();
     say(config.pointAndSpeak ? 'Point and Speak is on: I will notice what your pointer is over.' : 'Point and Speak is off.', config.pointAndSpeak ? 'determined' : 'happy');
@@ -3126,6 +3272,33 @@ setInterval(() => {
     await onIdleFrame({ reason: 'idle_frame', changed: false, app, title });
   })().catch(() => {});
 }, 30_000).unref?.();
+// Event-driven active-window context (windowwatch.mjs): a window switch is one gate decision, not a screen poll.
+// The module lands with Executor 2; a dynamic import keeps this file runnable while it is being written.
+let windowWatcher = null;
+async function ensureWindowWatch() {
+  if (windowWatcher || config.windowWatch === false) return;
+  try {
+    const getFront = async () => { try { return await frontData?.(); } catch { return null; } };
+    const onChange = (w) => {
+      lastFrontApp = String(w?.app ?? '');
+      // Only an awake call with ambient gating on may act on a window change: never Soft Sleep or Standby.
+      if (liveCall.open && liveCall.callState === 'active_call' && config.ambientGating) {
+        onIdleFrame({ reason: 'window_switch', changed: w?.changed === true, app: lastFrontApp, title: String(w?.title ?? '') }).catch(() => {});
+      }
+    };
+    const shouldRun = () => config.windowWatch !== false && !onboarding && !intro;
+    if (HANDS_OK && typeof startWatchFront === 'function') {
+      windowWatcher = startWatchFront({ getFront, onChange, shouldRun, intervalMs: 2000, debounceMs: 400 });
+    }
+    if (!windowWatcher) {
+      const { createWindowWatcher } = await import('./windowwatch.mjs');
+      if (typeof createWindowWatcher !== 'function') return;
+      windowWatcher = createWindowWatcher({ getFront, onChange, shouldRun, intervalMs: 2000, debounceMs: 400, spawnWatch: null });
+      windowWatcher.start?.();
+    }
+  } catch { /* fallback 30 s idle gate still works */ }
+}
+function stopWindowWatch() { try { windowWatcher?.stop?.(); } catch { /* already stopped */ } windowWatcher = null; }
 // A pending snap goes with the next spoken question, if it comes within two minutes.
 function takeSnap() {
   if (!snap || Date.now() - snap.at > 120_000) { snap = null; return null; }
@@ -3366,6 +3539,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (config.onboarded) ui({ kind: 'greet' });
     agents.sync();
   } else if (m.type?.startsWith('ob_') || m.type?.startsWith('chat_') || m.type === 'set_keys' || m.type === 'set_actions' || m.type === 'set_decisionlayer' || m.type === 'set_pointandspeak' || m.type === 'set_postclickverify' || m.type === 'set_cdpport' || m.type === 'set_login' || m.type === 'keybind_error') onGuide(m).catch((e) => console.error('guide', e));
+  else if (m.type === 'front_changed') windowWatcher?.notifyFront?.(m); // the shell's event-driven window context
   else if (m.type === 'audio_caps') onAudioCaps(m);
   else if (m.type === 'vad') onVad(m);
   else if (m.type === 'hotkey') onHotkey(m);
@@ -3442,7 +3616,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // The app quit (or is restarting for an update): save a reply still running, let the last saves land, never hang.
   if (busy) syncSession();
   liveCall.hangUp('quit');
-  agents.stopAll();
+  stopWindowWatch();
+  agents.stopAll('quit');
   mcp.dispose();
   closeSpare();
   Promise.race([flushWrites(), new Promise((r) => setTimeout(r, 3000))]).finally(() => process.exit(0));
@@ -3558,6 +3733,7 @@ overlays();
 sendKeys();
 sendHotkeys(); // the five voice slots the helper watches, validated for this platform
 sendDuplex(); // the echo-gate decision the helper needs before the first call
+ensureWindowWatch(); // event-driven window context; a no-op until windowwatch.mjs lands (or when switched off)
 send({ type: 'login_item' });
 if (MAC) send({ type: 'notch_screen' });
 logLine('start', { version: VERSION, platform: process.platform, ...(LINUX ? { session: SESSION } : {}), model: config.model });

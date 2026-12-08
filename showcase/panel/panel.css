@@ -307,6 +307,11 @@ html, body { height: 100%; background: transparent; }
 .why.late { color: var(--danger); }
 /* The helper's live AEC/VAD badge under the echo-gate pick: quiet until it reports something. */
 .voice-badge { width: fit-content; max-width: 100%; padding: 3px 8px; border: 1px solid var(--line); font-family: var(--mono); color: var(--ink-2); white-space: normal; }
+/* The live call's own state, beside the AEC/VAD badge. Colours stay quiet except when she is awake or acting. */
+.call-state .pill { flex: none; padding: 3px 9px; border: 1px solid var(--line); font: 700 var(--t-small)/1.4 var(--mono); letter-spacing: 0.06em; color: var(--ink-2); white-space: nowrap; }
+.call-state .pill.state-active_call { border-color: var(--accent); color: var(--accent); }
+.call-state .pill.state-acting { border-color: var(--line-hi); color: var(--accent); }
+.call-state .pill.state-soft_sleep { color: var(--ink-3); }
 /* A longer hint (a setting's small line, or a whole sentence under a choice) wraps instead of cutting off. */
 .why.wrap, .setting > span small.wrap { white-space: normal; }
 .setting small.bad { color: var(--danger); white-space: normal; }

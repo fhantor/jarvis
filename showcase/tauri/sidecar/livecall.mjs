@@ -31,6 +31,9 @@ export const CUT_IN = { rms: 0.04, holdMs: 150 };
 export const WAKE_SETTLE_MS = 1000;
 // A hung-up call gets a memory pass only when he said at least this many characters in it.
 export const MIN_LEARN_CHARS = 20;
+// The call's own life cycle, separate from the Gemini state in the overlay's `state` field. A Live call stays open
+// through Soft Sleep (silent standby) and Acting (a tool is running); only Standby has no call at all.
+export const CALL_STATES = Object.freeze({ STANDBY: 'standby', ACTIVE: 'active_call', SOFT_SLEEP: 'soft_sleep', ACTING: 'acting' });
 
 // RMS of a base64 16 kHz s16le mono frame, as a fraction of full scale, and its length in ms.
 const frameLevel = (data) => {
@@ -49,7 +52,7 @@ const frameLevel = (data) => {
  * the tools and what they returned), for the memory pass Classic runs when a conversation ends; only when he said
  * enough (MIN_LEARN_CHARS), and never when the app quits.
  */
-export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () => null, hangUpHint = '', newTurn = () => {}, log = () => {}, inkStarted = () => {}, onEnd = () => {}, holdMs = DRAW_HOLD_MS, cutIn = CUT_IN, echoGate = false, vad = null, now = Date.now }) {
+export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () => null, hangUpHint = '', newTurn = () => {}, log = () => {}, inkStarted = () => {}, onEnd = () => {}, onUserTurn = () => {}, holdMs = DRAW_HOLD_MS, cutIn = CUT_IN, echoGate = false, vad = null, now = Date.now, softSleepMs = 45_000, onCallState = () => {} }) {
   let brain = null, call = 0, capturing = false, opening = false;
   let ready = false, pending = []; // ready: the call is up; pending: crops waiting for it
   let turn = null; // her reply on screen: { shown, speech }
@@ -61,6 +64,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   // mic frames go in (full duplex, barge-in works). A function is evaluated per frame (a live AEC/QoS decision).
   const echoGateOn = () => (typeof echoGate === 'function' ? !!echoGate() : !!echoGate);
   let micMuted = false; // Quick Mute: keep the call up but stop sending mic frames
+  let currentEffort = null;
   let vadInfo = { speech: null, prob: 0 }; // optional VAD metadata from the helper (vadEvent / vad gate)
   const vadAllows = () => {
     if (typeof vad === 'function') return !!vad(vadInfo);
@@ -68,6 +72,50 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     if (vadInfo.speech != null) return !!vadInfo.speech;
     return true; // no VAD in play: pcm behaves exactly as it always did
   };
+  // ---- call state: Standby → Active Call → Soft Sleep → Acting ----
+  // `state` on the overlay stays connecting/listening/thinking/closed. `callState` is the call's own life cycle.
+  let callState = CALL_STATES.STANDBY, uiState = 'connecting';
+  let idleTimer = null, externalActing = false;
+  const activeTools = new Set();
+  const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } };
+  const armIdle = () => {
+    clearIdle();
+    if (!softSleepMs || callState !== CALL_STATES.ACTIVE || !brain || activeTools.size || externalActing) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (callState === CALL_STATES.ACTIVE && brain && !activeTools.size && !externalActing) enterSoftSleep();
+    }, softSleepMs);
+    idleTimer.unref?.(); // a sleeping call must never keep a Node test (or the sidecar) alive
+  };
+  const noteActivity = () => {
+    if (!brain) return;
+    // An open call that is ready, listening, or gets any user activity is Active Call (even before its first state
+    // event). Only a still-running tool or external acting keeps it in Acting.
+    if (callState === CALL_STATES.STANDBY || callState === CALL_STATES.SOFT_SLEEP
+      || (callState === CALL_STATES.ACTING && !activeTools.size && !externalActing)) setState(CALL_STATES.ACTIVE);
+    else if (callState === CALL_STATES.ACTIVE) armIdle();
+  };
+  function enterSoftSleep() {
+    if (!brain || callState === CALL_STATES.STANDBY || activeTools.size || externalActing) return false;
+    return setState(CALL_STATES.SOFT_SLEEP); // the socket stays open: a silent standby, not a hang-up
+  }
+  function setState(next) {
+    if (next === callState) return false;
+    const prev = callState;
+    callState = next;
+    if (next === CALL_STATES.ACTIVE) armIdle(); else clearIdle();
+    // Existing UI messages keep their exact shape; a transition adds callState on its own message.
+    ui({ kind: 'live', callState: next, state: uiState });
+    try { onCallState(next, prev); } catch (err) { log('call_state', { error: String(err?.message ?? err).slice(0, 120) }); }
+    return true;
+  }
+  function wake() {
+    if (!brain) return false;
+    if (callState === CALL_STATES.SOFT_SLEEP) return setState(CALL_STATES.ACTIVE);
+    noteActivity();
+    return false;
+  }
+
   // draw in the call: its lines are said by her after the tool answers, so its overlay segments are held here (by
   // tool call id) and released when her voice after that answer starts. answered: the answer went out.
   const held = new Map(); // id → { segs: [ui message], answered, timer }
@@ -106,10 +154,13 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     flushDraws();
     ready = false; pending = [];
     capture(false);
+    clearIdle(); activeTools.clear(); externalActing = false;
     ui({ kind: 'speech', stop: true });
     endTurn();
     speechId = null;
     playEnd = 0;
+    uiState = 'closed';
+    setState(CALL_STATES.STANDBY); // before the closed message: the overlay's last live message is still 'closed'
     ui({ kind: 'live', state: 'closed' });
   };
 
@@ -119,12 +170,15 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       case 'turn':
         stats.turns++;
         request = newTurn();
+        noteActivity();
         return;
       case 'state':
         if (e.state === 'closed') return; // closed() runs once, from hangUp or the error
         if (e.state !== 'connecting') { ready = true; for (const [d, m] of pending.splice(0)) brain?.pushImage(d, m); }
         if (e.state === 'listening') { capture(true); flushDraws(); if (turn && !speechId) endTurn(); }
         if (e.state !== 'speaking') ui({ kind: 'live', state: e.state, hint: e.state === 'listening' ? `Live · Listening… ${typeof hangUpHint === 'function' ? hangUpHint() : hangUpHint}`.trim() : undefined });
+        uiState = e.state;
+        if (e.state !== 'connecting') noteActivity(); // a reconnect stays asleep; ready/listening wakes it
         return;
       case 'audio':
         stats.voice++;
@@ -134,6 +188,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         playEnd = Math.max(playEnd, now()) + (Buffer.byteLength(e.pcm ?? '', 'base64') / 2 / (e.rate || 24000)) * 1000;
         if (turn) turn.speech ??= e.id;
         ui({ kind: 'speech', id: e.id, rate: e.rate, pcm: e.pcm });
+        noteActivity();
         return;
       case 'audioEnd':
         flushDraws();
@@ -149,10 +204,11 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         endTurn();
         return;
       case 'caption':
+        noteActivity();
         words[e.who === 'user' ? 'user' : 'jarvis'].text = e.text;
         if (e.done) turnDone(e.who === 'user' ? 'user' : 'jarvis');
         if (e.who === 'user') stats.heard = Math.max(stats.heard, e.text.length);
-        if (e.who === 'user') { if (!e.done) ui({ kind: 'live', heard: e.text }); return; }
+        if (e.who === 'user') { if (e.done && e.text?.trim()) { try { Promise.resolve(onUserTurn(e.text.trim())).catch(() => {}); } catch {} } if (!e.done) ui({ kind: 'live', heard: e.text }); return; }
         startTurn();
         if (e.text.length > turn.shown.length && e.text.startsWith(turn.shown)) {
           ui({ kind: 'agent', e: { type: 'text', text: e.text.slice(turn.shown.length) } });
@@ -166,12 +222,16 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         messages.push({ role: 'assistant', content: [{ type: 'tool_call', name: e.name, args: e.args }] });
         startTurn();
         ui({ kind: 'agent', e: { type: 'tool', id: e.id, anim: anim(e.name) } });
+        activeTools.add(e.id);
+        if (brain) setState(CALL_STATES.ACTING); // a running tool is activity; the idle timer is paused
         return;
       case 'toolEnd':
         messages.push({ role: 'tool', content: [{ content: String(e.output ?? ''), isError: !e.ok }] });
         // Cancelled or failed: what it held never draws (a cancelled drawing is taken off the overlay).
         if (held.has(e.id)) { if (e.ok) { held.get(e.id).answered = true; holdTimer(e.id); } else { clearTimeout(held.get(e.id).timer); held.delete(e.id); } }
         ui({ kind: 'agent', e: { type: 'tool_end', id: e.id, isError: !e.ok } });
+        activeTools.delete(e.id);
+        if (callState === CALL_STATES.ACTING && !activeTools.size && !externalActing) setState(CALL_STATES.ACTIVE);
         return;
       case 'error':
         fail(e.reason, e.message);
@@ -179,7 +239,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   }
 
   // A call still being made: dropped before it opens (whatever it makes is stopped), and its crops with it.
-  const dropOpening = () => { opening = false; call++; pending = []; ui({ kind: 'live', state: 'closed' }); };
+  const dropOpening = () => { opening = false; call++; pending = []; clearIdle(); activeTools.clear(); externalActing = false; uiState = 'closed'; setState(CALL_STATES.STANDBY); ui({ kind: 'live', state: 'closed' }); };
 
   // What each call heard, for the log (no words, only counts and levels): mic seconds and level, Gemini's turns,
   // how many characters it transcribed from him, and how many chunks of her voice came back.
@@ -216,6 +276,8 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
 
   return {
     get open() { return !!brain || opening; },
+    /** The 4-state call life cycle (independent of the overlay's Gemini `state`). */
+    get callState() { return callState; },
     /** Whether a wake word may open a call now: none is open, and her last voice has had time to play out. */
     wakeOk() { return !brain && !opening && now() >= wakeAfter; },
     /** Opens the call, or hangs up the open one. */
@@ -224,6 +286,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       if (opening) return hangUp('tap');
       const me = ++call;
       opening = true;
+      uiState = 'connecting';
       ui({ kind: 'live', state: 'connecting', hint: 'Live · Connecting…' });
       let b;
       try { b = await makeBrain((e) => onEvent(me, e)); } catch (err) {
@@ -238,14 +301,36 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       stats = newStats();
       messages = []; words = { user: { text: '', kept: 0 }, jarvis: { text: '', kept: 0 } };
       log('live_start', {});
+      if (currentEffort) b.setEffort?.(currentEffort);
       await b.start();
     },
     hangUp,
     /** Quick Mute: silence the mic without ending the call. Returns the new state. */
     setMuted(on) { micMuted = !!on; loudMs = 0; if (micMuted) ui({ kind: 'live', muted: true }); return micMuted; },
     isMuted: () => micMuted,
+    /** External work in an app: the call is Acting until it ends (and cannot fall asleep meanwhile). */
+    setActing(on) {
+      if (!brain) { externalActing = false; return callState; } // no call: acting is not a state to remember
+      externalActing = !!on;
+      if (externalActing) setState(CALL_STATES.ACTING);
+      else if (callState === CALL_STATES.ACTING && !activeTools.size) setState(CALL_STATES.ACTIVE);
+      return callState;
+    },
+    /** Go quietly to sleep with the socket still open. A no-op during Standby or while a tool is running. */
+    enterSoftSleep: () => enterSoftSleep(),
+    /** Wake a sleeping call (or open one when none is open) without toggling/hanging it up. */
+    wakeCall() {
+      if (!brain && !opening) return Promise.resolve(this.toggle()).then(() => { setState(CALL_STATES.ACTIVE); return true; });
+      return wake();
+    },
+    get effort() { return brain?.effort ?? currentEffort; },
+    setEffort(level) { currentEffort = level || null; brain?.setEffort?.(currentEffort); return currentEffort; },
     /** Optional VAD metadata from the helper; never required for pcm(data) to keep working. */
-    vadEvent(speech, prob = 0) { vadInfo = { speech: !!speech, prob: Number(prob) || 0 }; return { ...vadInfo }; },
+    vadEvent(speech, prob = 0) {
+      vadInfo = { speech: !!speech, prob: Number(prob) || 0 };
+      if (speech) wake(); // silence is inactivity: it must not keep resetting the sleep timer
+      return { ...vadInfo };
+    },
     vadState: () => ({ ...vadInfo }),
     /** A problem outside the call itself (the helper's mic): hang up and show the card. */
     fail,
@@ -262,6 +347,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       brain.pushAudio(data);
       const { rms, ms } = frameLevel(data);
       stats.ms += ms; stats.sq += rms * rms * ms; stats.peak = Math.max(stats.peak, rms);
+      if (rms > 0.02 && vadInfo.speech !== false) noteActivity(); // a voiced frame wakes Soft Sleep
       if (!cutIn || !speechId || !vadAllows()) { loudMs = 0; return; }
       loudMs = rms >= cutIn.rms ? loudMs + ms : 0;
       if (loudMs < cutIn.holdMs) return;
@@ -271,11 +357,12 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     },
     /** Pushes a picture into an open or connecting call, queueing until listening if still connecting (never opens a closed call). */
     pushImage(data, mimeType) {
-      if (brain && ready) return brain.pushImage(data, mimeType);
+      if (brain && ready) { noteActivity(); return brain.pushImage(data, mimeType); }
       if (brain || opening) pending.push([data, mimeType]);
     },
     /** A crop for the call: straight in when it is up, held until it is listening while it connects, and it opens a call when there is none. */
     async look(data, mimeType) {
+      if (brain) noteActivity();
       pending.push([data, mimeType]);
       if (!brain && !opening) await this.toggle();
       if (brain && ready) for (const [d, m] of pending.splice(0)) brain.pushImage(d, m);

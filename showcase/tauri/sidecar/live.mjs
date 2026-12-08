@@ -41,12 +41,26 @@ export const val = (x) => (typeof x === 'function' ? x() : x);
  * key, systemInstruction and tools may be values or functions (read again on every connect, so a reconnect gets
  * fresh context). connect defaults to the real Gemini socket for the key.
  */
-export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect }) {
+export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect, reconnectDelayMs = null, retryNoHandle = false, effort = null }) {
+  // Legacy callers keep the one-drop-without-a-handle error. Supplying reconnectDelayMs (0, a number or a function
+  // of the attempt) opts into silent reconnect even before a resumption handle arrives.
+  const delayOf = reconnectDelayMs == null
+    ? ({ tries }) => Math.min(2000, 150 * 2 ** (tries - 1))
+    : (typeof reconnectDelayMs === 'function' ? reconnectDelayMs : () => Math.max(0, Number(reconnectDelayMs) || 0));
+  const silentReconnect = reconnectDelayMs != null || !!retryNoHandle;
+  let currentEffort = val(effort) ?? null, appliedEffort = null, pendingReconfig = false;
+  const effortBudget = (lvl) => (lvl === 'high' ? 8192 : lvl === 'medium' ? 2048 : lvl === 'low' ? 512 : null);
   let session = null, gen = 0, handle = null, stopped = true, tries = 0;
   let turn = 0, audioOut = false, heard = '', said = '';
   let userTurn = true; // the next words heard start a new turn of theirs
   const live = { state: 'closed' };
-  const setState = (s) => { if (live.state !== s) { live.state = s; emit({ type: 'state', state: s }); } };
+  const setState = (s) => {
+    if (live.state !== s) { live.state = s; emit({ type: 'state', state: s }); }
+    if (s === 'listening' && pendingReconfig && session && !stopped && handle && !audioOut) {
+      pendingReconfig = false;
+      open(true, { hadHandle: true });
+    }
+  };
   // Hangs up: the session is closed and anything still arriving from it is ignored.
   const hangUp = () => {
     stopped = true; gen++;
@@ -65,22 +79,27 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     heard = said = ''; audioOut = false; turn++; userTurn = true;
   };
 
-  const config = () => ({
-    responseModalities: ['AUDIO'],
-    ...(voice ? { speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } } : {}),
-    systemInstruction: val(systemInstruction),
-    ...(val(tools) ? { tools: val(tools) } : {}),
-    inputAudioTranscription: {},
-    outputAudioTranscription: {},
-    contextWindowCompression: { slidingWindow: {} },
-    sessionResumption: handle ? { handle } : {},
-    realtimeInputConfig: { automaticActivityDetection: { disabled: false } },
-  });
+  const config = () => {
+    const eff = val(effort) ?? currentEffort;
+    const budget = effortBudget(eff);
+    return {
+      responseModalities: ['AUDIO'],
+      ...(voice ? { speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } } : {}),
+      systemInstruction: val(systemInstruction),
+      ...(val(tools) ? { tools: val(tools) } : {}),
+      ...(budget != null ? { thinkingConfig: { thinkingBudget: budget } } : {}),
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      contextWindowCompression: { slidingWindow: {} },
+      sessionResumption: handle ? { handle } : {},
+      realtimeInputConfig: { automaticActivityDetection: { disabled: false } },
+    };
+  };
 
   function onMessage(m) {
     tries = 0;
     if (m.sessionResumptionUpdate?.resumable && m.sessionResumptionUpdate.newHandle) handle = m.sessionResumptionUpdate.newHandle;
-    if (m.goAway) { if (handle) open(true); return; }
+    if (m.goAway) { if (handle || silentReconnect) open(true, { hadHandle: !!handle }); return; }
     if (userTurn && m.serverContent?.inputTranscription?.text) { userTurn = false; emit({ type: 'turn' }); }
     if (m.toolCall) {
       setState('thinking');
@@ -114,16 +133,24 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     if (c.turnComplete) { endTurn(); setState('listening'); }
   }
 
-  function onClose(e) {
+  async function onClose(e, closedGen = gen) {
     const why = reasonFor(e?.reason);
     if (why) return fail(why, e.reason);
-    if (!handle) return fail('dropped', e?.reason || `The Live call closed (code ${e?.code ?? '?'})`);
-    open(true);
+    const had = !!handle;
+    // No handle on a plain close is still the legacy error unless silent retry was explicitly enabled.
+    if (!had && !silentReconnect) return fail('dropped', e?.reason || `The Live call closed (code ${e?.code ?? '?'})`);
+    if (tries >= RETRIES) return fail('dropped', 'The Live call kept dropping');
+    const ms = silentReconnect ? delayOf({ tries: tries + 1 }) : 0; // legacy handle-reconnects were immediate
+    if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+    else await Promise.resolve(); // 0 keeps tests synchronous enough to observe with one tick
+    if (stopped || closedGen !== gen) return; // a newer call or hang-up replaced the closing one during backoff
+    open(true, { hadHandle: had }); // no 'connecting' or 'closed' state: the reconnect is silent
   }
 
   // Opens a connection (a resumption when resuming); the one before it, if any, is hung up and ignored from then on.
-  async function open(resuming) {
+  async function open(resuming, info = {}) {
     if (resuming && ++tries > RETRIES) return fail('dropped', 'The Live call kept dropping');
+    const hadHandle = info.hadHandle ?? !!handle;
     const g = ++gen, old = session;
     let ready = false; // until connect() returns, a failure comes back as its error, not as a close
     session = null;
@@ -138,11 +165,15 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
         callbacks: {
           onmessage: (m) => { if (g === gen && !stopped) onMessage(m); },
           onerror: () => {}, // a close always follows; that's where it's handled
-          onclose: (e) => { if (ready && g === gen && !stopped) onClose(e); },
+          onclose: (e) => { if (ready && g === gen && !stopped) onClose(e, g); },
         },
       });
       if (g !== gen || stopped) { try { s.close(); } catch {} return; }
       session = s; ready = true;
+      appliedEffort = val(effort) ?? currentEffort;
+      pendingReconfig = false;
+      if (!resuming) tries = 0; // a clean new call starts its retry budget over
+      if (resuming) emit({ type: 'reconnected', attempt: tries, resumed: !!hadHandle, hadHandle: !!hadHandle });
       setState('listening');
     } catch (err) {
       if (g !== gen || stopped) return;
@@ -151,7 +182,7 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
   }
 
   const send = (fn, m) => { if (session && !stopped) session[fn](m); };
-  return Object.assign(live, {
+  Object.assign(live, {
     async start() {
       if (!stopped) return;
       stopped = false; handle = null; tries = 0; userTurn = true;
@@ -168,7 +199,24 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     pushImage(data, mimeType = 'image/png') { send('sendRealtimeInput', { video: { data: b64(data), mimeType } }); },
     /** A line of text for her to take in and answer (e.g. a background agent's news). */
     pushNote(text) { send('sendRealtimeInput', { text: String(text) }); },
+    setEffort(level) {
+      const next = level || null;
+      const changed = currentEffort !== next;
+      currentEffort = next;
+      if (changed) emit({ type: 'effort', effort: currentEffort });
+      if (session && !stopped && currentEffort && currentEffort !== appliedEffort) {
+        send('sendRealtimeInput', { text: `[Session directive — thinking effort: ${currentEffort}]` });
+        appliedEffort = currentEffort;
+        if (handle) {
+          if (live.state === 'listening' && !audioOut) open(true, { hadHandle: true });
+          else pendingReconfig = true;
+        }
+      }
+      return currentEffort;
+    },
     /** Tool results: [{id, name, response}] with the ids from toolCall. */
     respond(functionResponses) { send('sendToolResponse', { functionResponses }); },
   });
+  Object.defineProperty(live, 'effort', { get: () => currentEffort, enumerable: true });
+  return live;
 }

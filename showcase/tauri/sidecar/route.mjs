@@ -4,6 +4,7 @@
 // switches in sidekick.mjs. A wrong guess is cheap either way: a heavy job on the default model is how it always
 // worked, and a light one on a strong model only costs a little more.
 import { wantsAgent } from './agents.mjs';
+import { resolveEffort } from './effort.mjs';
 
 // The kinds of job, in the order they're checked: the first with a model set (and runnable) wins. Computer use first
 // (clicking needs the strongest model), then code, background agents, drawing and web research.
@@ -15,6 +16,10 @@ export const JOB_KINDS = [
   { kind: 'web', label: 'Web research' },
 ];
 export const KINDS = JOB_KINDS.map((j) => j.kind);
+
+// Phase 3: where a turn runs and how hard the model thinks. Both are plain words so a decision batch can pick one.
+export const ROUTE_MODES = ['live_direct', 'gui_executor', 'subagent_maker', 'subagent_researcher', 'subagent_organizer', 'subagent_operator'];
+export const EFFORT_LEVELS = ['low', 'medium', 'high'];
 
 // Words that say what a request is about. Specific on purpose: a miss falls back to the default model, as before.
 export const JOB_PATTERNS = {
@@ -148,4 +153,146 @@ export function findModelByName(name, candidates, defaults = {}) {
     if (c) return { provider: c.provider, model: c.id, spec: `${c.provider}:${c.id}`, name: c.name ?? c.id };
   }
   return null;
+}
+
+// ---------- decision-driven routing (Phase 3) ----------
+// Everything here is local and synchronous unless a decision layer is explicitly supplied: a wrong guess is cheap,
+// and a decision call is only made for a real request (never chit-chat or a system note).
+const clipText = (s, n) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n)}…` : t; };
+const clamp = (n) => { const v = Number(n); return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0; };
+const COMPLEX = /\b(explain|compare|analy[sz]e|reason|derive|calculate|work out|step by step|pros and cons|difference|trade.?offs?|strategy|plan|design|architect|debug|refactor)\b|\?[^?]*\?|\bwhy\b/i;
+const MULTISTEP = /\b(then|after that|next|several|multiple|all the|a few|each|every|form|sequence|workflow|series of)\b|\band then\b/i;
+const ORGANIZE = /\b(organi[sz]e|sort|tidy|clean up|rename|move|delete|file away|files?|folders?|downloads?)\b/i;
+const SYSTEM_NOTE = /^\s*\(/;
+
+/** Deterministic, free local route: no model call, no delay. 100% independent of the decision layer. */
+export function classifyRoute(text, { inCall = false, hasScreen = false, agentCheck = wantsAgent } = {}) {
+  const t = String(text ?? '').trim();
+  const kinds = jobKinds(t, { agentCheck });
+  const jobKind = kinds[0] ?? null;
+  const base = (route, effort, reason, confidence) => ({ route, effort, jobKind, reason, usedDecision: false, confidence });
+  if (!t || SYSTEM_NOTE.test(t) || isChitchat(t)) return base('live_direct', 'low', 'empty_or_chitchat', 1);
+  if (agentCheck(t)) {
+    let route = 'subagent_maker';
+    if (kinds.includes('web') && !kinds.includes('code')) route = 'subagent_researcher';
+    else if (ORGANIZE.test(t) && !/\b(write|create|build|code|script|function|program|api|app|website)\b/i.test(t)) route = 'subagent_organizer';
+    else if (kinds.includes('computer') || (!kinds.length && /background|operator|in the apps?|on screen/i.test(t))) route = 'subagent_operator';
+    const effort = route === 'subagent_organizer' ? 'medium' : 'high';
+    return base(route, effort, 'background_work', 0.85);
+  }
+  if (kinds.includes('computer')) {
+    return base('gui_executor', MULTISTEP.test(t) || hasScreen || COMPLEX.test(t) ? 'high' : 'medium', 'computer_use', 0.85);
+  }
+  if (kinds.includes('code') || kinds.includes('web')) {
+    return base('live_direct', COMPLEX.test(t) ? 'high' : 'medium', 'knowledge_work', 0.75);
+  }
+  if (inCall && !COMPLEX.test(t)) return base('live_direct', 'low', 'call_followup', 0.8);
+  return base('live_direct', COMPLEX.test(t) ? 'medium' : 'low', COMPLEX.test(t) ? 'reasoning' : 'quick_answer', 0.8);
+}
+
+/**
+ * One compact decision batch picks route + effort for a real request. Any fallback, invalid answer, API error or
+ * low confidence falls straight back to the local classifier, so this never stalls or throws.
+ */
+export async function decideRoute({ text, inCall = false, app = '', hasScreen = false, decision = null } = {}) {
+  const baseline = classifyRoute(text, { inCall, hasScreen });
+  const t = String(text ?? '');
+  if (!decision || typeof decision.decide !== 'function' || SYSTEM_NOTE.test(t) || isChitchat(t)) return baseline;
+  try {
+    const r = await decision.decide({
+      input: { text: clipText(`${app ? `In ${app}. ` : ''}${t.trim()}`, 600) },
+      questions: {
+        route: { type: 'choice', instructions: 'Where should this request be handled?', criteria: Object.fromEntries(ROUTE_MODES.map((m) => [m, m.replace(/_/g, ' ')])) },
+        effort: { type: 'choice', instructions: 'How much thinking effort does it need?', criteria: Object.fromEntries(EFFORT_LEVELS.map((l) => [l, l])) },
+      },
+    });
+    if (r?.usedFallback) return baseline;
+    const answers = r?.answers ?? {};
+    const confidence = Math.min(clamp(answers.route?.confidence), clamp(answers.effort?.confidence));
+    const route = String(answers.route?.value ?? ''), effort = String(answers.effort?.value ?? '');
+    if (confidence < 0.55 || !ROUTE_MODES.includes(route) || !EFFORT_LEVELS.includes(effort)) return baseline;
+    return { route, effort, jobKind: baseline.jobKind, reason: 'decision', usedDecision: true, confidence };
+  } catch { return baseline; }
+}
+
+export const ROUTE_JOB_KIND = {
+  gui_executor: 'computer',
+  subagent_maker: 'code',
+  subagent_researcher: 'web',
+  subagent_organizer: 'agents',
+  subagent_operator: 'computer',
+};
+
+const ROUTE_EFFORT = { live_direct: 'low', gui_executor: 'medium', subagent_organizer: 'medium', subagent_maker: 'high', subagent_researcher: 'high', subagent_operator: 'high' };
+
+/** The effort actually sent: an explicit user setting wins; otherwise the decision's effort or route's optimum, clamped to what the model supports. */
+export function selectEffort({ route = 'live_direct', effort = null, slot = 'default', setting = '', supported = [], fallback = 'low' } = {}) {
+  void slot; // accepted for callers that read a slot's setting; routing decides only when the setting is automatic
+  if (setting !== '') return resolveEffort(setting, supported, fallback);
+  const routeDefault = EFFORT_LEVELS.includes(effort) ? effort : (ROUTE_EFFORT[route] ?? (String(route).startsWith('subagent_') ? 'high' : fallback));
+  return resolveEffort('', supported, routeDefault);
+}
+
+/**
+ * Execute a classified route (`live_direct`, `gui_executor`, `subagent_*`):
+ * - Applies the selected thinking effort via `setEffort(effort)`.
+ * - `subagent_*` with a decision verdict & allowed actions starts the matching background subagent (passing `effort`).
+ * - `gui_executor` runs the dedicated GUI executor path (`runGui`, or `operator` agent when `allowActions`) instead
+ *   of dropping into an unrouted chat turn.
+ * - `live_direct` stays direct with the optimal effort.
+ */
+export async function dispatchRoute({
+  routeInfo, text, image = null, inCall = false, allowActions = false, subagentsEnabled = true,
+  supported = [], slot = 'default', setting = '', fallback = 'low',
+  startAgent = null, runGui = null, setActing = null, setEffort = null, notifyLive = null,
+} = {}) {
+  const route = routeInfo?.route && ROUTE_MODES.includes(routeInfo.route) ? routeInfo.route : 'live_direct';
+  const effort = selectEffort({ route, effort: routeInfo?.effort ?? null, slot, setting, supported, fallback });
+  setEffort?.(effort);
+  if (route.startsWith('subagent_')) {
+    const type = route.slice('subagent_'.length);
+    if (routeInfo?.usedDecision && allowActions && subagentsEnabled && typeof startAgent === 'function') {
+      const title = String(text ?? '').trim().replace(/\s+/g, ' ').slice(0, 48) || `Smart ${type}`;
+      try {
+        const agent = await startAgent({ type, title, brief: String(text ?? ''), effort, ...(image ? { inputs: ['snap'] } : {}) });
+        setActing?.(true);
+        if (inCall) notifyLive?.(`[Route ${route}, effort ${effort}] Started background ${type} agent ${agent?.id ?? ''}. Tell the user briefly and report updates.`);
+        return { action: 'subagent', route, type, effort, agent, started: agent?.id ?? null };
+      } catch (err) {
+        return { action: 'direct_fallback', route, type, effort, started: null, error: String(err?.message ?? err) };
+      }
+    }
+    if (inCall) notifyLive?.(`[Route ${route}, effort ${effort}] Heavy ${type} task: delegate with send_agent if multi-step.`);
+    return { action: 'delegate_hint', route, type, effort, started: null };
+  }
+  if (route === 'gui_executor') {
+    setActing?.(true);
+    if (allowActions && typeof runGui === 'function') {
+      try {
+        const guiResult = await runGui({ text, effort, image, inCall, routeInfo });
+        if (inCall && guiResult?.started) {
+          notifyLive?.(`[Route gui_executor, effort ${effort}] Started GUI operator ${guiResult.started}. Tell the user briefly and report completion.`);
+        } else if (inCall) {
+          notifyLive?.(`[Route gui_executor, effort ${effort}] Active GUI context refreshed: use read_window / act_in_app directly.`);
+        }
+        return { action: 'gui_executor', route, type: guiResult?.type ?? null, effort, executed: true, agent: guiResult?.agent ?? null, started: guiResult?.started ?? null, context: guiResult?.context ?? null };
+      } catch (err) {
+        return { action: 'direct_fallback', route, type: 'operator', effort, started: null, error: String(err?.message ?? err) };
+      }
+    }
+    if (allowActions && subagentsEnabled && routeInfo?.usedDecision && typeof startAgent === 'function') {
+      const title = String(text ?? '').trim().replace(/\s+/g, ' ').slice(0, 48) || 'GUI task';
+      try {
+        const agent = await startAgent({ type: 'operator', title, brief: String(text ?? ''), effort, ...(image ? { inputs: ['snap'] } : {}) });
+        if (inCall) notifyLive?.(`[Route gui_executor, effort ${effort}] Started GUI operator ${agent?.id ?? ''}. Tell the user briefly.`);
+        return { action: 'gui_executor', route, type: 'operator', effort, executed: true, agent, started: agent?.id ?? null };
+      } catch (err) {
+        return { action: 'direct_fallback', route, type: 'operator', effort, started: null, error: String(err?.message ?? err) };
+      }
+    }
+    if (inCall) notifyLive?.(`[Route gui_executor, effort ${effort}] GUI task: use read_window / act_in_app directly on the active window.`);
+    return { action: 'gui_executor', route, type: null, effort, executed: false, started: null };
+  }
+  if (inCall && !isChitchat(text)) notifyLive?.(`[Route live_direct, effort ${effort}] Answer concisely and directly.`);
+  return { action: 'direct', route: 'live_direct', type: null, effort, started: null };
 }

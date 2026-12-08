@@ -489,3 +489,141 @@ pub fn window_at(x: f64, y: f64) -> Option<Win> {
 pub fn front_title() -> String {
     text_of(front_hwnd())
 }
+
+// ---------- event-driven foreground watch (jarvis-hands watch-front) ----------
+
+/// The last foreground identity we reported, and when we last looked. Windows fires a name-change event for
+/// every keystroke in some apps; the 250 ms settle plus the signature check keep that from flooding stdout.
+#[derive(Default)]
+struct FrontDedup {
+    signature: Option<(String, String, String)>,
+    at: Option<std::time::Instant>,
+    pending: bool,
+}
+
+impl FrontDedup {
+    fn ready(&self, now: std::time::Instant, debounce: Duration) -> bool {
+        self.at.is_none_or(|t| now.duration_since(t) >= debounce)
+    }
+
+    fn changed(&self, app: &str, title: &str, url: &str) -> bool {
+        self.signature.as_ref().is_none_or(|s| s.0 != app || s.1 != title || s.2 != url)
+    }
+
+    /// Record whether events arrived and check if we should probe now. Bursts inside the debounce window mark
+    /// `pending = true` so the final settled window is still emitted once the debounce expires.
+    fn should_check(&mut self, signalled: bool, now: std::time::Instant, debounce: Duration) -> bool {
+        if signalled {
+            self.pending = true;
+        }
+        if self.pending && self.ready(now, debounce) {
+            self.pending = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn accept(&mut self, app: &str, title: &str, url: &str, now: std::time::Instant) {
+        self.signature = Some((app.to_owned(), title.to_owned(), url.to_owned()));
+        self.at = Some(now);
+    }
+}
+
+/// The same data as `front`, as a one-line event for a watcher. Jarvis's own overlay is never a "front" change.
+fn front_changed() -> Option<Value> {
+    let w = resolve("front")?;
+    if is_jarvis(w.pid, &w.exe) {
+        return None;
+    }
+    let title = if front_pid() == Some(w.pid) { front_title() } else { w.title.clone() };
+    let url = if crate::logic::is_browser(&w.exe) { crate::uia::browser_address(&w).unwrap_or_default() } else { String::new() };
+    Some(json!({ "type": "front_changed", "app": w.app, "title": title, "url": url, "pid": w.pid, "hwnd": w.id }))
+}
+
+/// Runs until killed: one JSON line on stdout whenever the active app, title or URL actually changes.
+/// Both event hooks are out-of-context, so the callback only posts to a channel; all Win32/UIA reads happen here.
+#[cfg(windows)]
+pub fn watch_front() -> ! {
+    use std::sync::mpsc::{self, TryRecvError};
+    use windows::Win32::UI::Accessibility::SetWinEventHook;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, MSG,
+        PM_REMOVE, WINEVENT_OUTOFCONTEXT,
+    };
+
+    let (tx, rx) = mpsc::channel::<()>();
+    // SAFETY: the callback only checks HWND/pid and posts to the channel; no blocking calls, no shared state.
+    unsafe extern "system" fn on_event(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, hwnd: windows::Win32::Foundation::HWND, _: i32, _: i32, _: u32, _: u32) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        let pid = pid_of(hwnd);
+        if pid != 0 && !is_jarvis(pid, &proc_names(pid).1) {
+            TX.get().and_then(|t| t.lock().ok()).and_then(|g| g.send(()).ok());
+        }
+    }
+    static TX: std::sync::OnceLock<std::sync::Mutex<mpsc::Sender<()>>> = std::sync::OnceLock::new();
+
+    let _hooks = unsafe {
+        TX.set(std::sync::Mutex::new(tx)).ok();
+        let a = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT);
+        let b = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT);
+        (a, b)
+    };
+    // Create this thread's message queue: out-of-context events arrive as messages on it.
+    let mut msg = MSG::default();
+    let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, windows::Win32::UI::WindowsAndMessaging::PM_NOREMOVE) };
+
+    let debounce = Duration::from_millis(250);
+    let mut seen = FrontDedup::default();
+    loop {
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            unsafe { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); }
+        }
+        let mut signalled = false;
+        loop {
+            match rx.try_recv() {
+                Ok(()) => signalled = true,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        let now = std::time::Instant::now();
+        if seen.should_check(signalled, now, debounce) {
+            if let Some(v) = front_changed() {
+                let app = v["app"].as_str().unwrap_or("");
+                let title = v["title"].as_str().unwrap_or("");
+                let url = v["url"].as_str().unwrap_or("");
+                if seen.changed(app, title, url) {
+                    println!("{v}");
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                }
+                seen.accept(app, title, url, now);
+            }
+        }
+        sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn front_dedup_ignores_repeats_and_waits_out_a_burst() {
+        let mut d = FrontDedup::default();
+        let t0 = std::time::Instant::now();
+        let debounce = Duration::from_millis(250);
+        assert!(d.changed("Notepad", "Untitled", ""), "the first window is news");
+        assert!(d.should_check(true, t0, debounce));
+        d.accept("Notepad", "Untitled", "", t0);
+        assert!(!d.changed("Notepad", "Untitled", ""), "same window is not news");
+        // Rapid burst arrives at +100ms: deferred rather than dropped.
+        assert!(!d.should_check(true, t0 + Duration::from_millis(100), debounce), "a rapid burst is deferred");
+        // No further event at +260ms, yet the settled burst now flushes cleanly.
+        assert!(d.should_check(false, t0 + Duration::from_millis(260), debounce), "settled burst emits after debounce");
+        assert!(!d.should_check(false, t0 + Duration::from_millis(270), debounce), "nothing pending once flushed");
+    }
+}

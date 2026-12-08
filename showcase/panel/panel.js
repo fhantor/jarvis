@@ -929,12 +929,22 @@
   // Wayland: the commands to bind to keys in the desktop's settings (no app may hold its own shortcuts there).
   // A command shows only after copying it failed, so it can be copied by hand.
   const BIND_ROWS = [['talk', 'Talk to me'], ['summon', 'Show or hide me'], ['ask', 'Ask me'], ['list', 'Your list'], ['panel', 'This panel']];
+  const CALL_STATE_LABEL = { standby: 'Standby', active_call: 'Active Call', soft_sleep: 'Soft Sleep', acting: 'Acting' };
+  const CALL_STATE_HINT = {
+    standby: 'No live call open.', active_call: 'Listening and ready; talk any time.',
+    soft_sleep: 'The call is open but quiet; your voice wakes it.', acting: 'A tool is running, so the call stays awake.',
+  };
   // Full duplex: which side cancels my echo, the helper's live AEC/VAD state, and the opt-in ambient gate.
   function duplexGroup() {
     const caps = state.audioCaps ?? {}, vd = state.vad ?? {};
     const aec = caps.aec == null ? 'unknown' : caps.aec ? 'on' : 'off';
     const vad = caps.vad == null ? 'VAD unknown' : caps.vad ? (vd.speech ? 'Voice detected' : 'Listening') : 'VAD off';
+    const callState = CALL_STATE_LABEL[state.callState] ? state.callState : 'standby';
     return group('Full duplex', 'Talk over me the way you would over a person.', null,
+      el('div', { className: 'setting call-state' },
+        el('span', {}, 'Call state', el('small', { className: 'wrap', textContent: CALL_STATE_HINT[callState] })),
+        el('span', { className: `pill state-${callState}`, role: 'status', 'data-k': 'call-state', textContent: CALL_STATE_LABEL[callState] })),
+      toggle('Active-window awareness', 'Notice app and window changes for context, without polling the screen.', state.windowWatch !== false, () => act('windowwatch'), 'windowwatch'),
       picks('Echo gate', [['auto', 'Auto (AEC)'], ['on', 'Always gate'], ['off', 'Full duplex']], state.echoGateMode ?? 'auto', (x) => act(`echogate_${x}`), 'echogate',
         { auto: 'Follow the helper: gate my echo only where there is no AEC.', on: 'Always cut my echo locally. Barge-in may take a moment.', off: 'Never gate: always send the real mic. Needs AEC.' }),
       el('p', { className: 'why voice-badge', role: 'status', 'data-k': 'audio-badge', textContent: `AEC ${aec} · ${vad}` }),
@@ -1091,6 +1101,8 @@
           state.sync.dir ? [state.sync.paused ? link('Sync anyway', () => act('syncallow'), { k: 'syncallow', danger: true, aria: 'Sync anyway, removing those items on every computer' }) : null,
             link('Stop', () => act('syncstop'), { k: 'syncstop', aria: 'Stop syncing memory' })] : link('Set up', () => act('syncsetup'), { k: 'syncsetup', aria: 'Set up memory sync' })) : null),
       state.decision ? group('Decision layer', 'Quick calibrated checks before acting, clicking or listening.', null,
+        toggle('Smart routing', 'Pick the route and the best thinking effort for each request.', state.smartRouting !== false, () => act('smartrouting'), 'smartrouting'),
+        state.routing?.route ? el('div', { className: 'setting' }, el('span', {}, 'Last route', el('small', { textContent: `${state.routing.route}${state.routing.effort ? ` · ${state.routing.effort} effort` : ''}${state.routing.usedDecision ? ' · decided' : ''}` }))) : null,
         toggle('Decision layer', 'Use gemini-decision-1 for fast yes/no checks; falls back to local safety rules.', state.decision.on, () => act('decisionlayer'), 'decisionlayer'),
         state.decision.on ? [
           el('div', { className: 'setting' }, el('span', {}, 'Model', el('small', { textContent: state.decision.model }))),
@@ -1524,6 +1536,10 @@
       audioCaps: { aec: q.get('aec') !== 'off', loopback: true, vad: q.get('vad') !== 'off' },
       vad: { speech: false, prob: 0 },
       voiceHotkeys: { ptt: 'Control+Alt+KeyV', liveToggle: 'Control+Alt+KeyB', quickMute: 'Control+Alt+KeyM', highlight: 'Control+Alt+KeyH', emergencyAbort: 'Control+Alt+KeyX' },
+      // Phase 3: ?call=active_call|soft_sleep|acting shows the pill, ?routing=off / ?window=off toggle the switches.
+      callState: ['standby', 'active_call', 'soft_sleep', 'acting'].includes(q.get('call')) ? q.get('call') : 'standby',
+      smartRouting: q.get('routing') !== 'off', windowWatch: q.get('window') !== 'off',
+      routing: { on: q.get('routing') !== 'off', route: q.get('route') ?? null, effort: q.get('effort') ?? null, usedDecision: q.has('decided') },
     });
     const slotLabels = { ptt: 'Push to talk', liveToggle: 'Toggle live call', quickMute: 'Quick mute', highlight: 'Highlight / ink', emergencyAbort: 'Emergency abort' };
     s.shortcuts.voiceSlots = Object.entries(s.voiceHotkeys).map(([id, accel]) => ({ id, label: slotLabels[id] ?? id, words: accel ? accel.replace(/Key([A-Z])/g, '$1').replace(/\+/g, ' + ') : 'Not set', value: accel || 'off' }));
@@ -1567,6 +1583,8 @@
       if (id.startsWith('studiovoice:') && s.studio) { s.studio.voice = id.slice(12) === 'default' ? null : id.slice(12); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('echogate_')) { s.echoGateMode = id.slice(9); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'ambientgating') { s.ambientGating = !s.ambientGating; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id === 'smartrouting') { s.smartRouting = !s.smartRouting; s.routing.on = s.smartRouting; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id === 'windowwatch') { s.windowWatch = !s.windowWatch; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('vhotkey:')) {
         const [, slot, accel] = id.split(':');
         s.voiceHotkeys[slot] = accel === 'off' ? '' : accel;

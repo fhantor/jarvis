@@ -1,9 +1,9 @@
 // One background agent, in its own process (forked by agents.mjs): a crash or a heavy task here never slows the chat.
 // It talks to the sidecar over Node's IPC channel and exits when the sidecar goes away.
 //
-// in:  {t:'start', agent, model, content} {t:'reply', id, value} {t:'steer', text} {t:'allow', on}
+// in:  {t:'start', agent, model, content} {t:'reply', id, value} {t:'steer', text} {t:'allow', on} {t:'abort', reason?}
 // out: {t:'beat'} {t:'tick'} {t:'tool', name} {t:'ui', m} (an operator's {kind:'hands'} overlay message) {t:'turn', usage} {t:'plan', text} {t:'ask', id, question} {t:'ask_cancel', id}
-//      {t:'creds', id} {t:'finish', result} {t:'end', ok, error?}
+//      {t:'creds', id} {t:'finish', result} {t:'progress', kind, ...} {t:'steered', immediate, preview} {t:'cancelled', reason} {t:'end', ok, error?}
 import { Agent } from '@kenkaiiii/gg-agent';
 import { pointScale, registerRuntimeModels } from '@kenkaiiii/gg-core';
 import { pathToFileURL } from 'node:url';
@@ -36,21 +36,40 @@ function request(msg, signal) {
   });
 }
 
-let allow = true, agent = null, route = 'api', started = false;
+let allow = true, agent = null, route = 'api', started = false, ctl = null, aborted = false;
 const queued = [];
 function steer(text) {
   const t = `(Message from the user while you work: ${text})`;
   // The API route takes it mid-run; Claude Code and Codex get it as the next turn.
-  if (route === 'api' && agent?.running) agent.steer({ role: 'user', content: t });
+  const immediate = route === 'api' && !!agent?.running;
+  if (immediate) agent.steer({ role: 'user', content: t });
   else queued.push(t);
+  return immediate;
+}
+
+/** One abort path for IPC and signals: stop the model, cut off every pending question, drop follow-ups. */
+function abort(reason = 'Stopped by user') {
+  if (aborted) return;
+  aborted = true;
+  try { ctl?.abort(); } catch { /* already aborted */ }
+  for (const [id, resolve] of waiting) { waiting.delete(id); resolve(null); }
+  queued.length = 0;
+  send({ t: 'cancelled', reason });
+  end(false, reason);
 }
 
 process.on('message', (m) => {
-  if (m?.t === 'start' && !started) { started = true; run(m).catch((e) => end(false, String(e?.message ?? e).slice(0, 300))); }
+  if (m?.t === 'start' && !started) { started = true; run(m).catch((e) => { if (!aborted) end(false, String(e?.message ?? e).slice(0, 300)); }); }
   else if (m?.t === 'reply') { const r = waiting.get(m.id); waiting.delete(m.id); r?.(m.value ?? null); }
-  else if (m?.t === 'steer' && typeof m.text === 'string') steer(m.text.slice(0, 4000));
-  else if (m?.t === 'allow') allow = !!m.on;
+  else if (m?.t === 'steer' && typeof m.text === 'string') {
+    const text = m.text.slice(0, 4000);
+    const immediate = steer(text);
+    send({ t: 'steered', immediate, preview: text.slice(0, 100) });
+  } else if (m?.t === 'allow') allow = !!m.on;
+  else if (m?.t === 'abort') abort(m.reason || 'Stopped by user');
 });
+process.on('SIGTERM', () => abort('Stopped by user'));
+process.on('SIGINT', () => abort('Stopped by user'));
 
 function end(ok, error) {
   clearInterval(beat);
@@ -109,7 +128,12 @@ async function run({ agent: a, model: md, content }) {
     {
       name: 'plan', description: 'Say what you are doing now, in one short line (under 60 characters). It shows on your row in the corner of their screen. Call it at the start of each new stage.',
       parameters: z.object({ now: z.string().min(1).max(120) }),
-      execute: async ({ now }) => { send({ t: 'plan', text: String(now).replace(/\s+/g, ' ').trim().slice(0, 60) }); return 'ok'; },
+      execute: async ({ now }) => {
+        const step = String(now).replace(/\s+/g, ' ').trim().slice(0, 60);
+        send({ t: 'plan', text: step });
+        send({ t: 'progress', kind: 'plan', step });
+        return 'ok';
+      },
     },
     {
       name: 'finish', description: `Report the result, once, when the work is done (or can't be done). outcome: one plain sentence under 90 characters. report: what you found or did, plain text under 1,200 characters, answer first${a.returns === 'answer' ? ' (required: it is passed on to them)' : ' (optional)'}. place: the folder, file or http(s) web address you worked on, if any. files: what they should open, paths from your folder (files/…), each with a few words on what it is. needs_you: under 70 characters, only if they must do something. Then stop.`,
@@ -124,7 +148,7 @@ async function run({ agent: a, model: md, content }) {
     },
   ];
   if (md.modelInfo) registerRuntimeModels([md.modelInfo]);
-  const ctl = new AbortController();
+  ctl = new AbortController();
   const budget = (md.budget ?? 100_000) * 3.6;
   const common = {
     model: md.model, system: agentSystem(a.type, { dir: a.dir, userName: a.userName, deliverTo: a.deliverTo, returns: a.returns }), tools, maxTurns: a.maxTurns ?? 80,
@@ -153,11 +177,23 @@ async function run({ agent: a, model: md, content }) {
 
   let lastTick = 0, outOfTurns = false;
   const tick = () => { const n = Date.now(); if (n - lastTick > 5000) { lastTick = n; send({ t: 'tick' }); } };
+  const detailOf = (e) => {
+    const raw = e?.args ?? e?.result ?? e?.content ?? e?.error ?? '';
+    const s = typeof raw === 'string' ? raw : JSON.stringify(raw);
+    return String(s ?? '').replace(/\s+/g, ' ').slice(0, 160);
+  };
   const once = async (input) => {
+    if (aborted) return;
     for await (const e of agentEvents(agent.prompt(input))) {
+      if (aborted) return;
       if (e.type === 'text_delta' || e.type === 'thinking_delta' || e.type === 'toolcall_delta') tick();
-      else if (e.type === 'tool_call_start') send({ t: 'tool', name: e.name });
-      else if (e.type === 'tool_call_end') tick();
+      else if (e.type === 'tool_call_start') {
+        send({ t: 'tool', name: e.name });
+        send({ t: 'progress', kind: 'tool_start', name: e.name, detail: detailOf(e) });
+      } else if (e.type === 'tool_call_end') {
+        send({ t: 'progress', kind: 'tool_end', name: e.name, ok: !e.isError, detail: detailOf(e) });
+        tick();
+      }
       else if (e.type === 'server_tool_call') send({ t: 'tool', name: 'web_search' });
       else if (e.type === 'turn_end') { const u = e.usage ?? {}; send({ t: 'turn', usage: { in: (u.inputTokens ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0), out: u.outputTokens ?? 0 } }); }
       else if (e.type === 'max_turns') outOfTurns = true;
@@ -165,9 +201,11 @@ async function run({ agent: a, model: md, content }) {
     }
   };
   await once(content);
+  if (aborted) return;
   // Claude Code and Codex have no mid-run steering: what was said meanwhile is the next turn.
-  while (queued.length && !outOfTurns) await once(queued.splice(0).join('\n'));
-  if (!result && !outOfTurns) await once('(You stopped without calling finish. Call finish now with what you made. If you couldn\'t make it, finish with an outcome that says so in plain words.)');
+  while (queued.length && !outOfTurns && !aborted) await once(queued.splice(0).join('\n'));
+  if (!result && !outOfTurns && !aborted) await once('(You stopped without calling finish. Call finish now with what you made. If you couldn\'t make it, finish with an outcome that says so in plain words.)');
+  if (aborted) return;
   if (result) return end(true);
   end(false, outOfTurns ? `Used all its ${common.maxTurns} turns` : 'Ended without a result');
 }
