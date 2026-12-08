@@ -9,7 +9,8 @@ const scoreInstructions = (f, idx) => `Rate how relevant Candidate [${idx + 1}] 
 const textOf = (f) => String(typeof f === 'string' ? f : f?.text ?? f?.content ?? '').replace(/\s+/g, ' ').trim();
 const idOf = (f) => String(typeof f === 'string' ? '' : f?.id ?? '');
 const clamp = (n) => Math.min(1, Math.max(0, n));
-const words = (s) => String(s ?? '').toLowerCase().match(/[a-z0-9]{3,}/g) ?? [];
+const words = (s) => (String(s ?? '').toLowerCase().normalize('NFC').match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) ?? [])
+  .filter((w) => w.length >= 3 || /[^\x00-\x7f]/.test(w));
 
 /** Deterministic digest of the *set* of selected memories, independent of their order or scores. */
 export function sigOfMemory(items = []) {
@@ -22,13 +23,14 @@ export function sigOfMemory(items = []) {
 
 /** Local prior: query word overlap blended with any score the retriever already supplied. */
 function priorScore(query, f) {
+  const raw = typeof f === 'object' && f !== null ? (f.score ?? f.relevance ?? f.prior) : undefined;
+  const p = raw == null ? NaN : Number(raw);
+  const supplied = Number.isFinite(p) ? clamp(p) : 0;
   const q = new Set(words(query)), t = new Set(words(textOf(f)));
-  if (!q.size || !t.size) return 0;
+  if (!q.size || !t.size) return supplied;
   let hit = 0;
   for (const w of q) if (t.has(w)) hit++;
   const overlap = hit / q.size;
-  const p = Number(typeof f === 'object' && (f?.score ?? f?.relevance ?? f?.prior));
-  const supplied = Number.isFinite(p) ? clamp(p) : 0;
   return clamp(0.7 * overlap + 0.3 * supplied);
 }
 

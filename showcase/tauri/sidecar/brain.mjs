@@ -6,6 +6,7 @@ import { REDACTION_MARKER, environmentSecrets, redactText } from '@kenkaiiii/gg-
 import { getLowestThinkingLevel, getModel, getSummaryModel } from '@kenkaiiii/gg-core';
 import { ClaudeCodeAgent } from './claudecode.mjs';
 import { agentEvents } from './agentstream.mjs';
+import { createGatewayFetch } from './local.mjs';
 import { redactArgs } from './safety.mjs';
 
 const TIMEOUT_MS = 120_000;
@@ -28,13 +29,14 @@ export function sideThinking(provider, model, cap) {
   return LEVELS.indexOf(cap) < LEVELS.indexOf(lowest) ? cap : lowest;
 }
 
-async function once({ system, text, provider, model, cc, credsFor, cwd, signal, chatThinking }) {
+async function once({ system, text, provider, model, cc, credsFor, cwd, signal, chatThinking, fetch: fetchImpl }) {
   const thinking = sideThinking(provider, model, chatThinking);
   const common = { model, system, tools: [], maxTurns: 1, thinking, signal };
   const agent = cc
     ? new ClaudeCodeAgent({ ...common, executable: cc.executable, env: cc.env, cwd })
     : new Agent({
       ...common, provider,
+      fetch: createGatewayFetch(fetchImpl),
       resolveCredentials: async () => { const c = await credsFor(model); return { apiKey: c.accessToken, ...(c.accountId !== undefined ? { accountId: c.accountId } : {}) }; },
       baseUrl: (await credsFor(model).catch(() => null))?.baseUrl,
     });

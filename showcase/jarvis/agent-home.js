@@ -465,16 +465,19 @@
       if (!a?.id) return;
       let row = rows.get(a.id);
       const fresh = !row;
-      if (e.type === 'launch' || e.type === 'update' || e.type === 'ask') {
+      if (e.type === 'launch' || e.type === 'update' || e.type === 'ask' || e.type === 'progress' || e.type === 'steered') {
         if (row?.leaving) return;
         if (!row) row = makeRow(a);
         row.agent = a;
+        // A milestone or a mid-task steer shows in the row's status without restarting or opening it.
+        if (e.type === 'progress') row.agent = { ...a, step: String(e.detail ?? a.step ?? '') };
+        if (e.type === 'steered') row.agent = { ...a, step: e.preview ? `Updated: ${e.preview}` : 'Updated instructions' };
         if (row.x.disabled && a.state !== 'failed' && e.type === 'launch') row.x.disabled = false;
         paint(row);
         showHome();
         if (fresh) {
           if (e.type === 'launch') { launch(row, hatch ? [hatch.x, hatch.y] : from); say(`${a.title} started.`); }
-          else openRow(row);
+          else if (e.type !== 'progress' && e.type !== 'steered') openRow(row);
         }
         if (e.type === 'ask') { S('remind'); say(`${a.title} is waiting for your yes: ${a.ask?.question ?? ''}`); }
         if (a.state === 'failed' && fresh) row.pose = 'fail';

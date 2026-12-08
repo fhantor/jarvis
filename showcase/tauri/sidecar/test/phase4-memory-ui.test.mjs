@@ -134,11 +134,12 @@ const asExpr = (src) => `(${src.replace(/^const \w+ = /, '').replace(/;\s*$/, ''
   // A real Live turn: fresh memory is awaited before routing, and changed ranked facts reach the call silently.
   const source = fnSrc('onUserTurn: async (text) => {', '\n  },');
   const makeTurn = ({ changed, facts }) => {
-    const calls = { prepare: [], news: [], classify: [], menu: 0 };
+    const calls = { prepare: [], news: [], classify: [], menu: 0, touch: [] };
     const scope = {
       prepareTurnMemory: async (...a) => { calls.prepare.push(a); },
       lastFrontApp: 'Safari', session: { id: 'new-session' },
       lastRerankMeta: { changed }, rankedFacts: facts,
+      touchFacts: (ids) => calls.touch.push(ids),
       liveCall: { news: (n) => { calls.news.push(n); return true; } },
       preClassifyRoute: async (...a) => { calls.classify.push(a); },
       smartRoute: null, routeMod: {}, config: {}, turnWords: '', turnImage: null,
@@ -155,6 +156,7 @@ const asExpr = (src) => `(${src.replace(/^const \w+ = /, '').replace(/;\s*$/, ''
   assert.equal(turn.calls.news.length, 1, 'changed facts are pushed to the call');
   assert.match(turn.calls.news[0], /Silent memory context — use only if relevant, do not acknowledge/);
   assert.match(turn.calls.news[0], /- f1: prefers tea\n- f2: works late/);
+  assert.deepEqual([...turn.calls.touch[0]], ['f1', 'f2'], 'the turn touches exactly the facts it just used');
   assert.equal(turn.calls.classify[0][0], 'what do you know about me?');
   assert.equal(turn.calls.classify[0][1].inCall, true);
   assert.equal(turn.calls.classify[0][1].app, 'Safari');
@@ -178,20 +180,23 @@ const asExpr = (src) => `(${src.replace(/^const \w+ = /, '').replace(/;\s*$/, ''
 {
   const source = fnSrc('const liveSystem = () => {', '\n};');
   const make = (rankedFacts, memoryPrepared) => {
-    const calls = [];
+    const calls = [], touched = [];
     const fn = vm.runInNewContext(asExpr(source), {
       rankedFacts, memoryPrepared, turnWords: 'question', lastFrontApp: 'Safari',
       prepareTurnMemory: async (...a) => { calls.push(a); },
+      touchFacts: (ids) => touched.push(ids), pickFacts: () => [],
       livePrompt: () => ({ turn: 'TURN', memory: 'MEMORY' }), system: () => 'SYSTEM',
     });
-    return { fn, calls };
+    return { fn, calls, touched };
   };
   const ready = make([{ id: 'f1' }], true);
   assert.equal(ready.fn(), 'SYSTEM\n\nTURN\nMEMORY', 'the system prompt still carries turn + memory');
   assert.equal(ready.calls.length, 0, 'no unawaited refresh when a snapshot exists');
+  assert.deepEqual([...ready.touched[0]], ['f1'], 'the live prompt touches the ranked facts');
   const off = make(null, true);
   off.fn();
   assert.equal(off.calls.length, 0, 're-ranking off (null snapshot, prepared) also skips the race');
+  assert.deepEqual([...off.touched[0]], [], 'a null snapshot still touches facts defensively');
   const cold = make(null, false);
   cold.fn();
   assert.deepEqual(cold.calls, [['question']], 'a genuinely cold connect still refreshes once');
@@ -247,6 +252,23 @@ const asExpr = (src) => `(${src.replace(/^const \w+ = /, '').replace(/;\s*$/, ''
   assert.equal(calls.saved.summary, 'handoff summary');
   assert.deepEqual(calls.latest, ['sess-1']);
   assert.equal(vm.runInContext('cachedHandoff', ctx), null, 'a handoff from another workspace is filtered');
+
+  // A fold or Live end can write a handoff even with no model configured (the guard is only about messages).
+  let writes = 0;
+  const noModel = {
+    config: {}, currentWorkspace: () => '/ws/Jarvis', path,
+    stripNote: (x) => x, transcript: () => '', userName: 'Sam', lookName: () => 'Jarvis', openCommitments: () => [],
+    loadConsolidate: async () => ({ extractEpisodeUpdate: () => ({ summary: 'ep', state: {} }), buildWorkingHandoff: () => ({ summary: 'h', openThreads: [] }) }),
+    agents: { list: () => [] },
+    storeMod: {
+      upsertEpisode: async () => { writes++; }, saveHandoff: async () => { writes++; },
+      latestHandoff: async () => null, listEpisodes: async () => [], memoryStats: async () => ({}),
+    },
+    cachedHandoff: null, cachedEpisode: null, refreshMemoryStats: async () => ({}), logLine: () => {},
+    handoffVisible: (h) => h,
+  };
+  await vm.runInContext(asExpr(source), vm.createContext(noModel))({ id: 's2', messages: [{ role: 'user', content: 'hi' }] }, 'fold');
+  assert.equal(writes, 2, 'no model needed: the episode and rolling handoff are still written');
 }
 
 // 3. Real hybrid-memory modules in an isolated data dir: retrieval, re-rank, consolidation, handoff and episode.

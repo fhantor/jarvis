@@ -598,6 +598,22 @@ mod tests {
     }
 
     #[test]
+    fn highlight_slot_decider_is_edge_triggered_and_swallowed() {
+        let mut cfg = HotkeysConfig::default();
+        cfg.set(Slot::Highlight, Combo::parse("ctrl+h"));
+        let mut d = Decider::new();
+        let down = KeyEvent { vk: b'H' as u16, pressed: true, mods: keys::CONTROL };
+        assert_eq!(d.on_event(&cfg, down), Some(Hit { slot: Slot::Highlight, pressed: true, swallow: true }));
+        assert_eq!(d.on_event(&cfg, down), None, "a held highlight key fires only once");
+        let up = KeyEvent { vk: b'H' as u16, pressed: false, mods: keys::CONTROL };
+        assert_eq!(d.on_event(&cfg, up), Some(Hit { slot: Slot::Highlight, pressed: false, swallow: true }));
+        assert_eq!(d.on_event(&cfg, up), None, "the release edge fires only once");
+        // Keys outside the combo pass through untouched; the slot rearms for the next press.
+        assert_eq!(d.on_event(&cfg, KeyEvent { vk: b'J' as u16, pressed: true, mods: keys::CONTROL }), None);
+        assert_eq!(d.on_event(&cfg, down), Some(Hit { slot: Slot::Highlight, pressed: true, swallow: true }));
+    }
+
+    #[test]
     fn releasing_a_modifier_before_the_main_key_ends_the_hold() {
         let mut cfg = HotkeysConfig::default();
         cfg.set(Slot::Ptt, Combo::parse("ctrl+space"));

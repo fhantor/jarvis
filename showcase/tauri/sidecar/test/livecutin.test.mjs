@@ -53,7 +53,7 @@ const setup = async () => {
   const { s, call, speech } = await setup();
   s.server(her('AAAA'));
   for (const f of frames(0.3, 8)) call.pcm(f); // 8 × 21 ms = 168 ms
-  assert.deepEqual(speech().at(-1), { kind: 'speech', stop: true }, 'she stops before Gemini says interrupted');
+  assert.deepEqual(speech().at(-1), { kind: 'speech', stop: true, fadeMs: 45 }, 'she stops before Gemini says interrupted');
   const n = speech().length;
   s.server(her('BBBB')); // still the cut reply: dropped
   assert.equal(speech().length, n);

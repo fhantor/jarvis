@@ -3,7 +3,7 @@
 // small SMILES reader for molecules, a small LaTeX reader for maths, the layering of flow diagrams and the countries a
 // map can show. No model-written code ever runs: the overlay only draws these structures.
 import { z } from 'zod';
-import { checkUrl } from './safety.mjs';
+import { checkFetch } from './safety.mjs';
 import { COUNTRIES } from './countries.mjs';
 
 export const LIMITS = { beats: 12, marks: 40, points: 200, parts3d: 40, atoms: 120, photoBytes: 800_000, iconBytes: 64_000,
@@ -451,10 +451,10 @@ export const describeParts = (entries) => entries.map(([id, p]) => `${id} ${p.de
 // ---------------------------------------------------------------- photos and favicons
 // Fetched through the same rules as web_fetch (public http(s) only, every redirect checked), size-capped, and handed
 // to the overlay as data URLs so it can dither them on its canvas without loading anything itself.
-async function getChecked(url, { fetchImpl = fetch, max, accept }) {
+async function getChecked(url, { fetchImpl = fetch, lookup, max, accept }) {
   let at = String(url), res;
   for (let hop = 0; ; hop++) {
-    const v = checkUrl(at);
+    const v = await checkFetch(at, lookup ? { lookup } : undefined);
     if (v.level === 'block') throw new Error(`Blocked for safety: ${v.reason}`);
     res = await fetchImpl(at, { headers: { 'user-agent': 'Jarvis-Sidekick', accept }, redirect: 'manual', signal: AbortSignal.timeout(10_000) });
     const next = res.status >= 300 && res.status < 400 && res.headers.get('location');
@@ -476,29 +476,29 @@ async function imageData(url, opts) {
   return `data:${type};base64,${buf.toString('base64')}`;
 }
 /** A named thing's picture: its Wikipedia summary thumbnail (query), or a picture URL the model already found. */
-export async function photoFor({ query, url }, { fetchImpl = fetch } = {}) {
-  if (url) return { src: await imageData(url, { fetchImpl, max: LIMITS.photoBytes }), credit: new URL(url).hostname.replace(/^www\./, '') };
+export async function photoFor({ query, url }, { fetchImpl = fetch, lookup } = {}) {
+  if (url) return { src: await imageData(url, { fetchImpl, lookup, max: LIMITS.photoBytes }), credit: new URL(url).hostname.replace(/^www\./, '') };
   // Titles are case-sensitive after the first letter, which Wikipedia always capitalises.
   const title = String(query).trim().replace(/\s+/g, '_'), page = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title.charAt(0).toUpperCase() + title.slice(1))}`;
-  const { buf } = await getChecked(page, { fetchImpl, max: 200_000, accept: 'application/json' });
+  const { buf } = await getChecked(page, { fetchImpl, lookup, max: 200_000, accept: 'application/json' });
   let j; try { j = JSON.parse(buf.toString('utf8')); } catch { throw new Error(`No Wikipedia page for "${query}".`); }
   const pic = j?.thumbnail?.source ?? j?.originalimage?.source;
   if (!pic) throw new Error(`Wikipedia has no picture for "${query}".`);
-  return { src: await imageData(pic, { fetchImpl, max: LIMITS.photoBytes }), title: j.title ?? query, credit: 'Wikipedia' };
+  return { src: await imageData(pic, { fetchImpl, lookup, max: LIMITS.photoBytes }), title: j.title ?? query, credit: 'Wikipedia' };
 }
 // What a model can be shown: not a drawing file (svg) or an icon.
 const LOOKABLE = /^image\/(png|jpe?g|gif|webp)$/;
 /** The pictures the model has looked at (the see_photo tool). Labels go on a picture by where its parts are, which
  *  the model can't know for a picture it hasn't seen: a labelled photo is refused until its picture has been looked
  *  at, and the card then shows that very picture. */
-export function createPhotos({ fetchImpl = fetch, max = 12 } = {}) {
+export function createPhotos({ fetchImpl = fetch, lookup, max = 12 } = {}) {
   const seen = new Map();
   const key = (m) => (m.url ? `url ${String(m.url).trim()}` : `query ${String(m.query ?? '').trim().toLowerCase().replace(/[\s_]+/g, ' ')}`);
   return {
     /** Fetches the picture a photo mark would show and returns it for the model to look at: { title, mediaType, data }. */
     async see({ query, url }) {
       if (!query && !url) throw new Error('Give query (a thing with a Wikipedia page) or url (a link to a picture).');
-      const got = await photoFor({ query, url }, { fetchImpl }), m = /^data:([^;]+);base64,(.*)$/s.exec(got.src);
+      const got = await photoFor({ query, url }, { fetchImpl, lookup }), m = /^data:([^;]+);base64,(.*)$/s.exec(got.src);
       if (!m || !LOOKABLE.test(m[1])) throw new Error("That picture is a kind that can't be looked at here (a drawing file or an icon). Try another picture, or show this one without labels.");
       const k = key({ query, url });
       seen.delete(k); seen.set(k, got);
@@ -515,16 +515,16 @@ export function createPhotos({ fetchImpl = fetch, max = 12 } = {}) {
       return null;
     },
     /** The picture for a photo mark: the one looked at, else fetched now. */
-    get: async (m) => seen.get(key(m)) ?? photoFor({ query: m.query, url: m.url }, { fetchImpl }),
+    get: async (m) => seen.get(key(m)) ?? photoFor({ query: m.query, url: m.url }, { fetchImpl, lookup }),
   };
 }
 const icons = new Map();
 /** A site's favicon as a data URL (cached), or null: the overlay draws a dot instead. */
-export async function faviconFor(link, { fetchImpl = fetch } = {}) {
+export async function faviconFor(link, { fetchImpl = fetch, lookup } = {}) {
   let host;
   try { const u = new URL(String(link)); if (!/^https?:$/.test(u.protocol)) return null; host = u.hostname; } catch { return null; }
   if (icons.has(host)) return icons.get(host);
-  const got = await imageData(`https://${host}/favicon.ico`, { fetchImpl, max: LIMITS.iconBytes }).catch(() => null);
+  const got = await imageData(`https://${host}/favicon.ico`, { fetchImpl, lookup, max: LIMITS.iconBytes }).catch(() => null);
   icons.set(host, got);
   return got;
 }

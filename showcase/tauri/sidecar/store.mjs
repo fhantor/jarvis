@@ -566,13 +566,16 @@ export async function applySynced({ commitments, facts }, basis) {
 const FACT_CAP = 150;
 export const listFacts = () => loadMemory().facts.slice();
 
+/** Dedupe key that keeps every script's letters, numbers and combining marks, so Bengali facts don't all collapse. */
+const factKey = (s) => String(s ?? '').toLowerCase().normalize('NFC').replace(/[^\p{L}\p{N}\p{M}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+
 /** Saves a fact; a near-duplicate of an existing one replaces it instead of piling up. */
 export async function addFact(text, opts = {}) {
   const facts = loadMemory().facts;
   if (memoryReadOnly) return null; // never mutate a memory.json owned by a newer app
   const t = String(text).trim().replace(/\s+/g, ' ').slice(0, 240);
-  const key = t.toLowerCase().replace(/[^a-z0-9 ]/g, '');
-  const same = facts.find((f) => f.text.toLowerCase().replace(/[^a-z0-9 ]/g, '') === key);
+  const key = factKey(t);
+  const same = key ? facts.find((f) => factKey(f.text) === key) : undefined;
   if (same) {
     same.updatedAt = Date.now();
     if (opts?.project !== undefined) same.project = String(opts.project);
@@ -594,7 +597,8 @@ export async function addFact(text, opts = {}) {
 // Picks which facts go into the prompt: the newest few always, then the ones that share words with
 // what's being talked about, then the most recently used. Keeps the prompt small as memory grows.
 const STOP = new Set('the a an and or but to of in on at for with is are was were be it this that my me i you your his her its our their what how when where why can do does just like about from have has had will would should could not no yes so if then than'.split(' '));
-const words = (t) => new Set(String(t).toLowerCase().match(/[a-z0-9]{3,}/g)?.filter((w) => !STOP.has(w)) ?? []);
+const words = (t) => new Set((String(t ?? '').toLowerCase().normalize('NFC').match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) ?? [])
+  .filter((w) => !STOP.has(w) && (w.length >= 3 || /[^\x00-\x7f]/.test(w))));
 export function pickFacts(context = '', limit = 40) {
   const facts = loadMemory().facts;
   if (facts.length <= limit) return facts.slice();
@@ -612,11 +616,12 @@ export function pickFacts(context = '', limit = 40) {
 export function touchFacts(ids) {
   const facts = loadMemory().facts;
   if (memoryReadOnly) return;
-  const now = Date.now(), set = new Set(ids);
+  const now = Date.now(), set = new Set(ids), touched = [];
   for (const f of facts) if (set.has(f.id)) {
     f.usedAt = now;
-    if (!memoryReadOnly) mirror((db) => db.upsertFact({ ...f })); // keeps SQLite recency in step with memory.json
+    touched.push({ id: f.id, usedAt: now });
   }
+  if (touched.length && !memoryReadOnly) mirror((db) => db.touchFacts(touched, now)); // one transaction per turn
 }
 
 export async function clearFacts() {
@@ -728,9 +733,9 @@ const preSqliteFacts = (query, opts = {}) => {
  * authoritative when readable; an unreadable one leaves SQLite untouched and is only read from backups.
  */
 export async function searchMemoryCandidates(query, opts = {}) {
-  loadMemory(); // initialises memoryReadOnly even if no other store API ran yet
-  if (memoryReadOnly) return pickFacts(query, Number(opts?.limit) || 20);
+  // Read the JSON again: a v2 written since loadMemory() must switch us off SQLite before any lookup.
   const disk = freshJsonFacts(), limit = Number(opts?.limit) || 20;
+  if (memoryReadOnly) return pickFacts(query, limit);
   const rows = await withMemDb((db) => {
     if (disk.trusted) {
       // A digest catches additions, deletions and edits of text/project/kind even at equal fact counts.

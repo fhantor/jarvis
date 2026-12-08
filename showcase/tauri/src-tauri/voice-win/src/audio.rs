@@ -62,6 +62,7 @@ pub struct FarEnd {
 
 impl FarEnd {
     const CAP: usize = RATE as usize;
+    pub const MAX_LAG: usize = 288; // AecFilter::default(): 32 delay + 256 taps (18 ms @ 16 kHz)
 
     pub fn push(&self, data: &[f32]) {
         if data.is_empty() {
@@ -80,6 +81,23 @@ impl FarEnd {
     pub fn take(&self, n: usize) -> Vec<f32> {
         let mut q = self.samples.lock().unwrap();
         (0..n).map(|_| q.pop_front().unwrap_or(0.0)).collect()
+    }
+
+    /// As `take`, but keeps at most `max_lag` older samples buffered so the far-end frames stay aligned with the
+    /// mic frames the AEC filter is actually cancelling (and a stalled reader can't desync it by seconds).
+    pub fn take_aligned(&self, n: usize, max_lag: usize) -> Vec<f32> {
+        let mut q = self.samples.lock().unwrap();
+        let limit = n.saturating_add(max_lag);
+        if q.len() > limit {
+            let drop_n = q.len() - n;
+            q.drain(..drop_n);
+        }
+        (0..n).map(|_| q.pop_front().unwrap_or(0.0)).collect()
+    }
+
+    /// Drops buffered samples without clearing `running` (used on mic start while loopback is active).
+    pub fn flush_samples(&self) {
+        self.samples.lock().unwrap().clear();
     }
 
     pub fn reference_available(&self) -> bool {
@@ -148,9 +166,16 @@ impl Sink {
         self.dsp.is_some()
     }
 
+    pub fn has_onnx_vad(&self) -> bool {
+        self.vad.as_ref().is_some_and(VadDetector::has_onnx)
+    }
+
     fn start(&mut self, rate: u32, channels: usize) {
         self.resampler = Some(Resampler::new(rate));
         self.channels = channels.max(1);
+        if self.dsp.as_ref().is_some_and(DspPipeline::has_aec) {
+            far_end().flush_samples();
+        }
     }
 
     /// Interleaved samples at the rate and channel count given to start().
@@ -167,7 +192,11 @@ impl Sink {
             r.push(&self.mono, &mut self.out);
         }
         let (out, rms) = if let Some(dsp) = self.dsp.as_mut() {
-            let far = far_end().take(self.out.len());
+            let far = if dsp.has_aec() {
+                far_end().take_aligned(self.out.len(), FarEnd::MAX_LAG)
+            } else {
+                Vec::new()
+            };
             let cleaned = dsp.process(&self.out, &far);
             if let Some(vad) = self.vad.as_mut() {
                 if let Some((speech, prob)) = vad.process(&cleaned) {
@@ -557,7 +586,7 @@ mod wasapi_loopback {
         CoUninitialize();
     }
 
-    fn capture_thread(ready: Sender<bool>) {
+    fn capture_thread(ready: Sender<bool>, ev_tx: Sender<Ev>) {
         let (mut client, mut capture, mut fmt) = (null_mut(), null_mut(), null_mut());
         // SAFETY: all COM pointers come from CoCreateInstance / Activate / GetService and are released in `close`.
         let mut resampler = Resampler::new(0);
@@ -565,6 +594,7 @@ mod wasapi_loopback {
         let mut out = Vec::new();
         let mut is_float = false;
         let mut channels = 1usize;
+        let mut fatal_err = false;
         let opened = unsafe {
             if !open(&mut client, &mut capture, &mut fmt) {
                 false
@@ -587,22 +617,33 @@ mod wasapi_loopback {
         }
         log(&format!("WASAPI loopback on ({channels} ch, {})", if is_float { "float32" } else { "int16" }));
         const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
-        while !stop_flag().load(Ordering::Relaxed) {
+        while !fatal_err && !stop_flag().load(Ordering::Relaxed) {
             let cvt = unsafe { vtbl::<CaptureVtbl>(capture) };
             let mut packets = 0u32;
-            if failed(unsafe { (cvt.get_next_packet_size)(capture, &mut packets) }) || packets == 0 {
+            let hr = unsafe { (cvt.get_next_packet_size)(capture, &mut packets) };
+            if failed(hr) {
+                fatal_err = true;
+                break;
+            }
+            if packets == 0 {
                 unsafe { Sleep(10) };
                 continue;
             }
             while packets > 0 && !stop_flag().load(Ordering::Relaxed) {
                 let (mut data, mut frames, mut flags, mut device_pos, mut qpc_pos) = (null_mut(), 0u32, 0u32, 0u64, 0u64);
                 let hr = unsafe { (cvt.get_buffer)(capture, &mut data, &mut frames, &mut flags, &mut device_pos, &mut qpc_pos) };
-                if failed(hr) || frames == 0 {
+                if failed(hr) {
+                    fatal_err = true;
+                    break;
+                }
+                if frames == 0 {
                     break;
                 }
                 let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
                 if !silent && data.is_null() {
-                    unsafe { (cvt.release_buffer)(capture, frames) };
+                    if failed(unsafe { (cvt.release_buffer)(capture, frames) }) {
+                        fatal_err = true;
+                    }
                     break;
                 }
                 mono.clear();
@@ -626,24 +667,33 @@ mod wasapi_loopback {
                 out.clear();
                 resampler.push(&mono, &mut out);
                 far_end().push(&out);
-                unsafe { (cvt.release_buffer)(capture, frames) };
+                if failed(unsafe { (cvt.release_buffer)(capture, frames) }) {
+                    fatal_err = true;
+                    break;
+                }
                 if failed(unsafe { (cvt.get_next_packet_size)(capture, &mut packets) }) {
+                    fatal_err = true;
                     break;
                 }
             }
         }
         far_end().set_running(false);
+        far_end().flush_samples();
         unsafe { close(client, capture, fmt) };
+        // A real capture failure must invalidate the caps we first reported, but an intentional stop must not.
+        if fatal_err && !stop_flag().load(Ordering::Relaxed) {
+            let _ = ev_tx.send(Ev::LoopbackStopped);
+        }
         log("WASAPI loopback stopped");
     }
 
     /// Start genuine render loopback. Returns only once COM/IAudioClient setup has succeeded or failed.
-    pub fn start() -> bool {
+    pub fn start(ev_tx: Sender<Ev>) -> bool {
         if stop_flag().load(Ordering::Relaxed) || far_end().running.load(Ordering::Relaxed) {
             return far_end().running.load(Ordering::Relaxed);
         }
         let (tx, rx) = mpsc::channel();
-        let handle = thread::spawn(move || capture_thread(tx));
+        let handle = thread::spawn(move || capture_thread(tx, ev_tx));
         *THREAD.lock().unwrap() = Some(handle);
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(true) => true,
@@ -670,8 +720,8 @@ mod wasapi_loopback {
 }
 
 #[cfg(windows)]
-pub fn start_loopback() -> bool {
-    wasapi_loopback::start()
+pub fn start_loopback(ev_tx: Sender<Ev>) -> bool {
+    wasapi_loopback::start(ev_tx)
 }
 
 #[cfg(windows)]
@@ -680,7 +730,8 @@ pub fn stop_loopback() {
 }
 
 #[cfg(not(windows))]
-pub fn start_loopback() -> bool {
+pub fn start_loopback(ev_tx: Sender<Ev>) -> bool {
+    let _ = ev_tx;
     false
 }
 
@@ -755,8 +806,12 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    // `far_end()` is a global: every test that touches it holds this so parallel tests can't steal its samples.
+    static GLOBAL_FAR_END: Mutex<()> = Mutex::new(());
+
     #[test]
     fn far_end_ring_buffers_reference_and_caps_it() {
+        let _guard = GLOBAL_FAR_END.lock().unwrap();
         let fe = FarEnd::default();
         assert!(!fe.reference_available());
         assert_eq!(fe.take(2), vec![0.0, 0.0], "no loopback means silence, never a panic");
@@ -773,6 +828,41 @@ mod tests {
         assert!(!far_end().reference_available());
         // Feeding the ring is not the same as a live WASAPI loopback thread.
         assert!(!loopback_active());
+    }
+
+    #[test]
+    fn far_end_flush_samples_preserves_running_and_take_aligned_caps_lag() {
+        let _guard = GLOBAL_FAR_END.lock().unwrap();
+        far_end().clear();
+        far_end().set_running(true);
+        far_end().push(&vec![0.25; FarEnd::CAP + FarEnd::MAX_LAG + 64]);
+        let aligned = far_end().take_aligned(32, FarEnd::MAX_LAG);
+        assert_eq!(aligned.len(), 32);
+        assert!(aligned.iter().all(|s| *s == 0.25), "the retained tail is the one aligned with the mic");
+        assert!(far_end().samples.lock().unwrap().len() <= 32 + FarEnd::MAX_LAG, "the far-end lag is capped");
+        assert!(loopback_active(), "draining the ring never turns a live loopback off");
+        far_end().flush_samples();
+        assert!(loopback_active(), "flushing stale samples keeps the loopback running");
+        assert!(far_end().take_aligned(4, FarEnd::MAX_LAG).iter().all(|s| *s == 0.0));
+        assert_eq!(far_end().take(2), vec![0.0, 0.0], "plain take is unchanged");
+        far_end().clear();
+    }
+
+    #[test]
+    fn sink_start_with_aec_flushes_stale_far_end_without_clearing_running() {
+        let _guard = GLOBAL_FAR_END.lock().unwrap();
+        far_end().clear();
+        far_end().set_running(true); // simulate a live loopback feeding the old session
+        far_end().push(&vec![0.9; 512]);
+        assert!(far_end().reference_available());
+        let (tx, _rx) = mpsc::channel();
+        let mut sink = Sink::new(Arc::new(Mutex::new(Vec::new())), tx);
+        sink.set_duplex(true, false, None);
+        assert!(!sink.has_onnx_vad(), "no VAD was asked for");
+        sink.start(RATE, 1);
+        assert!(loopback_active(), "start() must not clear() the ring and stop the loopback");
+        assert!(far_end().take_aligned(4, FarEnd::MAX_LAG).iter().all(|s| *s == 0.0), "stale far-end audio is gone");
+        far_end().clear();
     }
 
     #[test]

@@ -53,7 +53,16 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
   let session = null, gen = 0, handle = null, stopped = true, tries = 0;
   let turn = 0, audioOut = false, heard = '', said = '';
   let userTurn = true; // the next words heard start a new turn of theirs
+  let userTurnDispatched = false; // the current words have already been sent to the caller as a userTurn
+  const pendingNotes = []; // notes from a moment without a socket: held until the silent reconnect opens one
   const live = { state: 'closed' };
+  // Send the user's words as soon as they are known, before her answer or a tool makes the turn end.
+  const dispatchUserTurn = () => {
+    if (!userTurnDispatched && heard.trim()) {
+      userTurnDispatched = true;
+      emit({ type: 'userTurn', text: heard.trim() });
+    }
+  };
   const setState = (s) => {
     if (live.state !== s) { live.state = s; emit({ type: 'state', state: s }); }
     if (s === 'listening' && pendingReconfig && session && !stopped && handle && !audioOut) {
@@ -66,6 +75,8 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     stopped = true; gen++;
     try { session?.close(); } catch {}
     session = null;
+    pendingNotes.length = 0;
+    userTurnDispatched = false;
   };
   const fail = (reason, message) => {
     hangUp();
@@ -73,10 +84,11 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     setState('closed');
   };
   const endTurn = () => {
+    dispatchUserTurn(); // routing starts on the words, not after their caption
     if (heard) emit({ type: 'caption', who: 'user', text: heard, done: true });
     if (said) emit({ type: 'caption', who: 'jarvis', text: said, done: true });
     if (audioOut) emit({ type: 'audioEnd', id: `live-${turn}` });
-    heard = said = ''; audioOut = false; turn++; userTurn = true;
+    heard = said = ''; audioOut = false; turn++; userTurn = true; userTurnDispatched = false;
   };
 
   const config = () => {
@@ -100,23 +112,29 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     tries = 0;
     if (m.sessionResumptionUpdate?.resumable && m.sessionResumptionUpdate.newHandle) handle = m.sessionResumptionUpdate.newHandle;
     if (m.goAway) { if (handle || silentReconnect) open(true, { hadHandle: !!handle }); return; }
-    if (userTurn && m.serverContent?.inputTranscription?.text) { userTurn = false; emit({ type: 'turn' }); }
+    const c = m.serverContent;
+    // A cut-in wipes what was half heard: those words must never become the next turn's request.
+    if (c?.interrupted) {
+      emit({ type: 'interrupted' });
+      audioOut = false; heard = ''; said = ''; turn++; userTurn = true; userTurnDispatched = false;
+      setState('listening');
+    }
+    if (userTurn && c?.inputTranscription?.text) { userTurn = false; emit({ type: 'turn' }); }
+    if (c?.inputTranscription?.text) {
+      heard += c.inputTranscription.text;
+      emit({ type: 'caption', who: 'user', text: heard, done: false });
+      if (c.inputTranscription.finished) dispatchUserTurn();
+    }
     if (m.toolCall) {
+      dispatchUserTurn();
       setState('thinking');
       emit({ type: 'toolCall', calls: (m.toolCall.functionCalls ?? []).map(({ id, name, args }) => ({ id, name, args: args ?? {} })) });
     }
     if (m.toolCallCancellation) emit({ type: 'toolCancel', ids: m.toolCallCancellation.ids ?? [] });
-    const c = m.serverContent;
     if (!c) return;
-    if (c.interrupted) {
-      emit({ type: 'interrupted' });
-      audioOut = false; said = ''; turn++;
-      setState('listening');
-    }
-    if (c.inputTranscription?.text) {
-      heard += c.inputTranscription.text;
-      emit({ type: 'caption', who: 'user', text: heard, done: false });
-    }
+    // Streaming inputTranscription chunks arrive before the utterance ends: only her answer (or the finished
+    // transcript above) may hand the words over, or the first partial chunk would send one word as the request.
+    if (c.modelTurn?.parts?.length || c.outputTranscription?.text) dispatchUserTurn();
     for (const p of c.modelTurn?.parts ?? []) {
       const d = p.inlineData;
       if (!d?.data || !/^audio\//.test(d.mimeType ?? '')) continue;
@@ -140,6 +158,7 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     // No handle on a plain close is still the legacy error unless silent retry was explicitly enabled.
     if (!had && !silentReconnect) return fail('dropped', e?.reason || `The Live call closed (code ${e?.code ?? '?'})`);
     if (tries >= RETRIES) return fail('dropped', 'The Live call kept dropping');
+    session = null; // the socket is gone: notes wait here until the silent reconnect opens a new one
     const ms = silentReconnect ? delayOf({ tries: tries + 1 }) : 0; // legacy handle-reconnects were immediate
     if (ms > 0) await new Promise((r) => setTimeout(r, ms));
     else await Promise.resolve(); // 0 keeps tests synchronous enough to observe with one tick
@@ -158,6 +177,7 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     if (!resuming) setState('connecting');
     const k = val(key);
     if (!k) return fail('key', 'No Gemini key: add one on the keys card');
+    const reqEffort = val(effort) ?? currentEffort;
     try {
       const s = await (connect ?? geminiConnect(k))({
         model,
@@ -170,9 +190,13 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       });
       if (g !== gen || stopped) { try { s.close(); } catch {} return; }
       session = s; ready = true;
-      appliedEffort = val(effort) ?? currentEffort;
+      appliedEffort = reqEffort;
       pendingReconfig = false;
       if (!resuming) tries = 0; // a clean new call starts its retry budget over
+      // Notes held through the drop go into the new session before its reconnected event (silent: no state flash).
+      while (pendingNotes.length && session && !stopped) {
+        send('sendRealtimeInput', { text: pendingNotes.shift() });
+      }
       if (resuming) emit({ type: 'reconnected', attempt: tries, resumed: !!hadHandle, hadHandle: !!hadHandle });
       setState('listening');
     } catch (err) {
@@ -185,7 +209,8 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
   Object.assign(live, {
     async start() {
       if (!stopped) return;
-      stopped = false; handle = null; tries = 0; userTurn = true;
+      stopped = false; handle = null; tries = 0; userTurn = true; userTurnDispatched = false;
+      pendingNotes.length = 0;
       await open(false);
     },
     stop() {
@@ -198,7 +223,12 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     /** One picture (a screenshot or a crop) into the call. */
     pushImage(data, mimeType = 'image/png') { send('sendRealtimeInput', { video: { data: b64(data), mimeType } }); },
     /** A line of text for her to take in and answer (e.g. a background agent's news). */
-    pushNote(text) { send('sendRealtimeInput', { text: String(text) }); },
+    pushNote(text) {
+      if (stopped) return;
+      const line = String(text);
+      if (session) send('sendRealtimeInput', { text: line });
+      else pendingNotes.push(line);
+    },
     setEffort(level) {
       const next = level || null;
       const changed = currentEffort !== next;
@@ -218,5 +248,6 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     respond(functionResponses) { send('sendToolResponse', { functionResponses }); },
   });
   Object.defineProperty(live, 'effort', { get: () => currentEffort, enumerable: true });
+  Object.defineProperty(live, 'ready', { get: () => !!session && !stopped, enumerable: true });
   return live;
 }

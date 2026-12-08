@@ -259,4 +259,21 @@ for (const { skipAllow, answer, runs, asks } of [
   brain.stop();
 }
 
+{ // A pending reconnect is not a quiet moment: news waits, then flushes on the reconnected event.
+  const t = fakeTransport(), out = [];
+  const brain = createLiveBrain({ emit: (e) => out.push(e), tools: [], system: () => '', key: 'k', model: 'm',
+    connect: t.connect, reconnectDelayMs: 25, retryNoHandle: true, restoreContext: () => ({}) });
+  await brain.start();
+  t.calls[0].server({ sessionResumptionUpdate: { resumable: true, newHandle: 'h-quiet' } });
+  t.calls[0].params.callbacks.onclose({ code: 1006, reason: '' });
+  assert.equal(brain.quiet(), false, 'a dropped socket is never quiet, even while state still says listening');
+  brain.news('report from the background agent');
+  assert.equal(t.calls[0].sent.filter((m) => /report from the background agent/.test(m.realtime?.text ?? '')).length, 0,
+    'the note is held, not sent into the dead socket');
+  await until(() => t.calls.length === 2);
+  await new Promise((r) => setTimeout(r, 10));
+  const notes = t.calls[1].sent.filter((m) => m.realtime?.text).map((m) => m.realtime.text);
+  assert.ok(notes.some((n) => /report from the background agent/.test(n)), 'held news flushes on reconnected');
+  brain.stop();
+}
 console.log('livebrain: ok');

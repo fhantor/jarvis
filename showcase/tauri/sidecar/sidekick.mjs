@@ -375,8 +375,11 @@ function highlightKeys() {
   const h = keys().highlight, want = DEFAULT_KEYS.highlight ?? ['control', 'command'];
   const pairs = highlightChords(process.platform).map((c) => [sortMods(c).join('+'), pairWords(c)]);
   const taken = samePair(want, keys().talk) ? 'talk' : samePair(want, keys().write) ? 'type-to-ask' : '';
+  // `saveKeys` records the default pair even after a clash, so the reason must not depend on an unset saved value.
+  // An explicit non-default pick is not a fallback: don't blame it on a clash with the default pair.
   const note = !h ? 'Highlighting is off. Pick a key pair below to circle part of the screen.'
-    : taken && config.keys?.highlight === undefined ? `${pairWords(want)} are your ${taken} keys, so highlighting uses ${pairWords(h)}.`
+    : taken && (config.keys?.highlight === undefined || samePair(config.keys.highlight, want))
+      ? `${pairWords(want)} are your ${taken} keys, so highlighting uses ${pairWords(h)}.`
       : `Hold ${pairWords(h)} and circle part of the screen.`;
   return { value: h ? sortMods(h).join('+') : 'off', pairs, words: h ? pairWords(h) : null, note };
 }
@@ -1090,7 +1093,7 @@ async function prepareTurnMemory(context = '', session = null) {
 }
 /** Episodic state + working handoff: written after a memory pass or a fold, never into the second brain's _raw/. */
 async function updateMemoryScaffolding(s, why) {
-  if (!s?.messages?.length || !config.model) return;
+  if (!s?.messages?.length) return;
   const workspace = currentWorkspace(), mc = await loadConsolidate();
   const recent = s.messages.slice(-8);
   const summary = String(s.summary ?? stripNote(transcript(recent, userName, stripNote)).slice(0, 1200));
@@ -1723,7 +1726,9 @@ const liveSystem = () => {
   // a one-shot fallback for a connect that beats both — never an unawaited race on every system() call.
   // With re-ranking off rankedFacts stays null on purpose, so memoryPrepared guards that case too.
   if (rankedFacts == null && !memoryPrepared) prepareTurnMemory(turnWords || lastFrontApp).catch(() => {});
-  const l = livePrompt('', { live: true }); return `${system()}\n\n${l.turn}\n${l.memory}`;
+  const l = livePrompt('', { live: true });
+  if (typeof touchFacts === 'function') touchFacts((rankedFacts ?? pickFacts('', 40)).map((f) => f.id));
+  return `${system()}\n\n${l.turn}\n${l.memory}`;
 };
 let cursorSeq = 0;
 async function refreshCursorContext() {
@@ -1786,18 +1791,20 @@ const liveCall = createLiveCall({
   echoGate: () => echoGateActive(),
   // A hung-up call gets the memory pass a Classic conversation gets when it ends (logged as memory, why live_<how>).
   onEnd: (messages, why) => { liveCall.setActing?.(false); return memoryPass({ id: 'live', messages }, `live_${why}`); },
+  onCallState: () => panel(), // the pill follows Standby / Active / Soft Sleep / Acting
   // Live turns classify and execute decision-driven routes (subagent_* / gui_executor) and apply Live effort.
   onUserTurn: async (text) => {
     await prepareTurnMemory(text || lastFrontApp, session); // fresh ranked facts, handoff and episode for this turn
     if (lastRerankMeta.changed && rankedFacts?.length) {
       liveCall.news?.((`[Silent memory context — use only if relevant, do not acknowledge]\n${rankedFacts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}`));
     }
+    if (typeof touchFacts === 'function') touchFacts((rankedFacts ?? []).map((f) => f.id)); // these facts are this turn's
     await preClassifyRoute(text, { inCall: true, app: lastFrontApp });
     if (smartRoute && typeof routeMod.dispatchRoute === 'function') {
       await routeMod.dispatchRoute({
         routeInfo: smartRoute, text, image: turnImage, inCall: true,
         allowActions: !!config.allowActions, subagentsEnabled: !!config.subagents,
-        supported: levelsOf(config.provider, liveModelOf(config)), slot: 'default',
+        supported: levelsOf('gemini', liveModelOf(config)), slot: 'default',
         setting: config.efforts?.default ?? '', fallback: CHAT_THINKING,
         startAgent: (args) => agents.start(args),
         runGui: async ({ text: t, effort, image: img }) => {
@@ -1845,7 +1852,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       runGui: async ({ text: t, effort, image: img }) => {
         await refreshCursorContext();
         frontNow = await frontWithin(whereNow());
-        if (config.subagents && smartRoute?.confidence >= 0.75) {
+        if (config.subagents && smartRoute?.usedDecision) {
           const title = String(t ?? '').trim().replace(/\s+/g, ' ').slice(0, 48) || 'GUI task';
           const a = await agents.start({ type: 'operator', title, brief: String(t ?? ''), effort, ...(img ? { inputs: ['snap'] } : {}) });
           return { type: 'operator', agent: a, started: a?.id ?? null };
@@ -1857,10 +1864,20 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     if ((d?.action === 'subagent' || (d?.action === 'gui_executor' && d?.started)) && d.started) {
       const label = d.type || 'operator';
       const ack = `Started ${label} agent: ${d.agent?.title ?? d.started}.`;
+      // This turn still belongs in the conversation: the ack is said/shown exactly as a normal reply's would be.
+      await resumed;
+      if (!session) session = newSession(config.provider, config.model);
+      session.messages.push({ role: 'user', content: text });
+      session.messages.push({ role: 'assistant', content: [{ type: 'text', text: ack }] });
+      session.lastActiveAt = Date.now();
+      agent = null; saveSession(session); activity.asked(text);
+      const voice = VOICE_ON() ? speech.start() : (speech.stop(), null);
+      turnVoice = voice;
       ui({ kind: 'agent', e: { type: 'start' } });
+      ui({ kind: 'agent', e: { type: 'emote', action: 'happy' } });
       ui({ kind: 'agent', e: { type: 'text', text: ack } });
-      ui({ kind: 'agent', e: { type: 'done' } });
-      say(ack, 'happy');
+      ui({ kind: 'agent', e: { type: 'done', speech: voice?.id ?? null } });
+      voice?.say(ack); voice?.end();
       menu();
       return;
     }
@@ -2899,7 +2916,8 @@ function onHotkey(m) {
     if (!muted) ui({ kind: 'live', muted: false });
     say(muted ? 'Muted.' : 'Mic back on.', 'calm');
     panel();
-  } else if (slot === 'emergencyAbort') emergencyAbort();
+  } else if (slot === 'highlight') areaSnap(); // same hold as circling: grab the area the helper is pointing at
+  else if (slot === 'emergencyAbort') emergencyAbort();
 }
 // Emergency Abort: everything that can make noise or keep working is cancelled synchronously, before any await.
 // Budget: under 150 ms from the key press to the last cancel here (the network cut follows as fast as it can).

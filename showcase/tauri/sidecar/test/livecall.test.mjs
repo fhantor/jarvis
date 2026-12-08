@@ -384,8 +384,8 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.match(src, /m\.type === 'live_hangup'\) \{ if \(!liveCall\.hangUp\(m\.via === 'esc' \? 'esc' : 'tap'\)\) ui\(\{ kind: 'live', state: 'closed' \}\); \}/,
     "the overlay's Esc hangs up through the same path, and with no call left (a respawned sidecar) it still tells the overlay the call is closed so Esc is let go");
   // Live mode starts the helper even with Classic talking off (macOS: the only helper with a Live mic).
-  assert.match(src, /const liveTalk = \(\) => MAC && voiceModeOf\(config\) === 'live';/);
-  assert.match(src, /type: 'voice_config', enabled: VOICE_OK && \(liveTalk\(\) \|\| \(config\.voice && voiceReady\(\)\)\),/);
+  assert.match(src, /const liveTalk = \(\) => VOICE_OK && voiceModeOf\(config\) === 'live';/);
+  assert.match(src, /type: 'voice_config', enabled: VOICE_OK && \(liveTalk\(\) \|\| \(config\.voice && \(voiceReady\(\) \|\| cloudStt\)\)\),/);
   // One source for the helper's live mode: voice_config. A restarted helper is sent the whole config again.
   assert.match(src, /m\.type === 'voice_ready'\) \{[^\n]*voiceConfig\(\);/);
   assert.doesNotMatch(src, /type: 'live_mode'/);
@@ -393,7 +393,7 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.doesNotMatch(rust, /Some\("live_mode"\)/, 'Rust has no separate live_mode message');
   // The Live prompt: Classic's live state without its Voice line (hold to talk, a pause sends), and making it leaves
   // the facts the last Classic request used alone (touchFacts marks those after the reply).
-  assert.match(src, /const liveSystem = \(\) => \{ const l = livePrompt\('', \{ live: true \}\);/);
+  assert.match(src, /const liveSystem = \(\) => \{[\s\S]{0,500}const l = livePrompt\('', \{ live: true \}\);/);
   const lp = src.slice(src.indexOf('const livePrompt = '), src.indexOf('return { turn, memory };', src.indexOf('const livePrompt = ')));
   assert.match(lp, /const livePrompt = \(context = '', \{ live = false \} = \{\}\) => \{/);
   assert.match(lp, /if \(!live\) lastFactIds = facts\.map/);
@@ -402,7 +402,8 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   // One path starts a request in both modes: Classic per message, Live per turn of theirs in the call.
   assert.match(src, /const startRequest = \(\) => \(requestNo = nextTurn\(\)\);/);
   assert.match(src, /const turn = startRequest\(\);/, 'Classic starts its request through it');
-  assert.match(src.slice(src.indexOf('const liveCall = createLiveCall(')), /^[^]{0,900}newTurn: startRequest,/, 'Live starts each turn through it');
+  const lc = src.indexOf('const liveCall = createLiveCall(');
+  assert.match(src.slice(lc, lc + 3000), /newTurn: \(\) => \{ const n = startRequest\(\);[\s\S]{0,200}return n; \},/, 'Live starts each turn through it');
 }
 
 { // "Hey Jarvis" right after a hang-up doesn't open a new call while her last words may still be coming out of the

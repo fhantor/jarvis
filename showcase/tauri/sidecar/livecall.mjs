@@ -57,6 +57,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   let ready = false, pending = []; // ready: the call is up; pending: crops waiting for it
   let turn = null; // her reply on screen: { shown, speech }
   let request; // the request their turn started (newTurn's), for the log
+  let userTurnFired = false; // this turn's words have already been handed to onUserTurn (live.mjs fires them early)
   let speechId = null; // the reply audio playing now
   let playEnd = 0, wakeAfter = 0; // when her voice received so far ends playing; no wake opens a call before wakeAfter
   let cutId = null, loudMs = 0; // cutId: the reply he cut in on (its late audio is dropped); loudMs: how long he's been loud
@@ -154,7 +155,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     flushDraws();
     ready = false; pending = [];
     capture(false);
-    clearIdle(); activeTools.clear(); externalActing = false;
+    clearIdle(); activeTools.clear(); externalActing = false; userTurnFired = false;
     ui({ kind: 'speech', stop: true });
     endTurn();
     speechId = null;
@@ -170,7 +171,15 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       case 'turn':
         stats.turns++;
         request = newTurn();
+        userTurnFired = false; // their next words belong to this new turn
         noteActivity();
+        return;
+      case 'userTurn':
+        // Live.mjs sends the words as soon as they are known, before her answer or a tool call arrives.
+        if (!userTurnFired && e.text?.trim()) {
+          userTurnFired = true;
+          try { Promise.resolve(onUserTurn(e.text.trim())).catch(() => {}); } catch {}
+        }
         return;
       case 'state':
         if (e.state === 'closed') return; // closed() runs once, from hangUp or the error
@@ -196,7 +205,9 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         if (speechId === e.id) speechId = null;
         return;
       case 'interrupted':
+        turnDone('user'); // anything half heard is closed with the cut-in, not carried into the next turn
         turnDone('jarvis'); // her half-said reply
+        userTurnFired = false;
         flushDraws();
         ui({ kind: 'speech', stop: true });
         speechId = null;
@@ -208,7 +219,16 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         words[e.who === 'user' ? 'user' : 'jarvis'].text = e.text;
         if (e.done) turnDone(e.who === 'user' ? 'user' : 'jarvis');
         if (e.who === 'user') stats.heard = Math.max(stats.heard, e.text.length);
-        if (e.who === 'user') { if (e.done && e.text?.trim()) { try { Promise.resolve(onUserTurn(e.text.trim())).catch(() => {}); } catch {} } if (!e.done) ui({ kind: 'live', heard: e.text }); return; }
+        if (e.who === 'user') {
+          // Fallback for transports that never send userTurn: a finished raw caption starts the turn.
+          if (e.done && !userTurnFired && e.text?.trim()) {
+            userTurnFired = true;
+            try { Promise.resolve(onUserTurn(e.text.trim())).catch(() => {}); } catch {}
+          }
+          if (e.done) userTurnFired = false;
+          if (!e.done) ui({ kind: 'live', heard: e.text });
+          return;
+        }
         startTurn();
         if (e.text.length > turn.shown.length && e.text.startsWith(turn.shown)) {
           ui({ kind: 'agent', e: { type: 'text', text: e.text.slice(turn.shown.length) } });
@@ -300,6 +320,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       micMuted = false; vadInfo = { speech: null, prob: 0 };
       stats = newStats();
       messages = []; words = { user: { text: '', kept: 0 }, jarvis: { text: '', kept: 0 } };
+      userTurnFired = false;
       log('live_start', {});
       if (currentEffort) b.setEffort?.(currentEffort);
       await b.start();

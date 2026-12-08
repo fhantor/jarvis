@@ -82,7 +82,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
     live.pushNote(parts.join('\n'));
     void e; // reconnected payload is intentionally not discussed with the user
   }
-  const quiet = () => live.state === 'listening' && !running.size;
+  const quiet = () => live.state === 'listening' && live.ready !== false && !running.size;
   const flush = () => { while (held.length && quiet()) live.pushNote(held.shift()); };
   const live = createLive({
     ...liveOpts,
@@ -100,7 +100,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
       emit(e);
       if (e.type === 'caption' && e.done) record(e.who === 'jarvis' ? 'jarvis' : 'user', e.text);
       if (e.type === 'toolEnd') record('tool', `${e.name}: ${String(e.output ?? '').slice(0, 160)}`);
-      if (e.type === 'reconnected') restore(e); // silent: no state flash, just a compact note into the new session
+      if (e.type === 'reconnected') { restore(e); flush(); } // silent: no state flash, just compact notes into the new session
       if (e.type === 'state') flush();
     },
   });

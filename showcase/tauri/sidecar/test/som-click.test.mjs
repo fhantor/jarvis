@@ -269,7 +269,7 @@ console.log(JSON.stringify(o));
   assert.equal(JSON.parse(actCall[1]).window, 42, 'UIA mark fallback retains lastRead.win even with DOM active');
   const sidekickSrc = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
   assert.match(sidekickSrc, /async function refreshCursorContext\(\) \{\s*const seq = \+\+cursorSeq;\s*lastCursorContext = '';/, 'Live/Classic refresh clears stale cursor context synchronously');
-  assert.match(sidekickSrc, /makeBrain: async \(emit\) => \{\s*await refreshCursorContext\(\);/, 'Live session open awaits fresh cursor context');
+  assert.match(sidekickSrc, /makeBrain: async \(emit\) => \{[\s\S]{0,400}await refreshCursorContext\(\);/, 'Live session open awaits fresh cursor context');
   bridge.close();
   process.env.JARVIS_HANDS = prevHands;
 }

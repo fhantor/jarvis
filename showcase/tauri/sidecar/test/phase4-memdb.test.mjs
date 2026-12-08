@@ -409,3 +409,60 @@ console.log('corrupt JSON without backup tests: passed');
   await T.closeMemDb();
 }
 console.log('external project edit tests: passed');
+
+// ---------- Bengali NFC matching through embeddings and FTS5 ----------
+{
+  const precomposed = '\u09DF', decomposed = '\u09AF\u09BC';
+  // U+09DF is a composition exclusion, so NFC keeps the decomposed spelling; both must still be safe FTS tokens.
+  assert.match(ftsQuery(precomposed), /^"[^\s"]+"$/, 'a precomposed Bengali letter is one quoted token');
+  assert.match(ftsQuery(decomposed), /^"[^\s"]+"$/, 'a Bengali letter with a nukta is one quoted token');
+  assert.deepEqual(embedText(decomposed), embedText(decomposed.normalize('NFC')), 'embeddings are NFC-stable');
+  const dir = mk('bengali-fts'), db = createMemDb({ dir, jsonPath: file(dir, 'memory.json') });
+  await db.open();
+  db.upsertFact({ id: 'bn-decomp', text: `আমি ${decomposed} আছি`, createdAt: 1 });
+  db.upsertFact({ id: 'bn-composed', text: `আমি ${precomposed} আছি`, createdAt: 2 });
+  assert.ok(db.searchHybrid(decomposed, { limit: 10 }).some((r) => r.id === 'bn-decomp'), 'decomposed query finds decomposed text');
+  assert.ok(db.searchHybrid(precomposed, { limit: 10 }).some((r) => r.id === 'bn-composed'), 'precomposed query finds precomposed text');
+  close(db);
+}
+console.log('Bengali NFC search tests: passed');
+
+// ---------- batched touchFacts persists across a reopen ----------
+{
+  const dir = mk('touch-batch'), jsonPath = file(dir, 'memory.json');
+  const db = createMemDb({ dir, jsonPath });
+  await db.open();
+  db.upsertFact({ id: 't1', text: 'One fact about tea', createdAt: 1 });
+  db.upsertFact({ id: 't2', text: 'Two fact about coffee', createdAt: 2 });
+  db.touchFacts([{ id: 't1', usedAt: 111 }, { id: 't2', usedAt: 222 }]);
+  close(db);
+  const again = createMemDb({ dir, jsonPath });
+  await again.open();
+  const rows = again.searchHybrid('fact', { limit: 10 });
+  assert.equal(rows.find((r) => r.id === 't1').usedAt, 111, 'first batched timestamp persisted');
+  assert.equal(rows.find((r) => r.id === 't2').usedAt, 222, 'second batched timestamp persisted');
+  close(again);
+}
+console.log('batched touchFacts tests: passed');
+
+// ---------- a version 2 written mid-run bypasses SQLite entirely ----------
+{
+  const baseDir = mk('v2-midrun');
+  const S = await importStore('phase4-v2mid', baseDir);
+  const jsonPath = file(S.DIR, 'memory.json');
+  fs.mkdirSync(S.DIR, { recursive: true });
+  fs.writeFileSync(jsonPath, JSON.stringify({ version: 1, commitments: [], facts: [] }));
+  await S.addFact('Alpha fact about tea');
+  await S.flushWrites();
+  assert.ok((await S.searchMemoryCandidates('tea', { limit: 10 })).some((r) => /Alpha/.test(r.text)));
+  const direct = createMemDb({ dir: S.DIR, jsonPath });
+  await direct.open();
+  direct.upsertFact({ id: 'sentinel', text: 'Sentinel only in SQLite', createdAt: 5 });
+  close(direct);
+  fs.writeFileSync(jsonPath, JSON.stringify({ version: 2, things: ['from the future'] }));
+  assert.equal((await S.searchMemoryCandidates('Sentinel', { limit: 10 })).some((r) => r.id === 'sentinel'), false,
+    'a mid-run v2 never reads SQLite rows');
+  assert.equal(S.syncSnapshot().readOnly, true, 'read-only mode was detected from disk');
+  await S.closeMemDb();
+}
+console.log('mid-run memory version tests: passed');

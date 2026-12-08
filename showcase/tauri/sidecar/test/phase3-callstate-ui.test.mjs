@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { CALL_STATES, createLiveCall } from '../livecall.mjs';
+import { createLive } from '../live.mjs';
 
 const read = (p) => fs.readFileSync(fileURLToPath(new URL(p, import.meta.url)), 'utf8');
 const side = read('../sidekick.mjs'), panel = read('../../../panel/panel.js'), css = read('../../../panel/panel.css');
@@ -160,7 +161,7 @@ function rig({ softSleepMs = 30 } = {}) {
   assert.ok(side.includes('await preClassifyRoute(turnWords'), 'classification runs before routeForTurn');
   assert.ok(side.includes('!turnNamed') && side.includes('!/^backup/.test(slot)') && side.includes('!setting'),
     'an explicit model, effort or backup chain is never overridden');
-  assert.ok(side.includes('restoreContext') && side.includes("livePrompt('', { live: true }).turn"), 'Live reconnects restore state');
+  assert.ok(side.includes('restoreContext') && side.includes('liveState: `${lp.turn}\\n${lp.memory}`'), 'Live reconnects restore turn and memory');
   assert.ok(side.includes("await import('./windowwatch.mjs')") && side.includes('createWindowWatcher({'), 'the watcher is imported defensively');
   assert.ok(side.includes("liveCall.callState === 'active_call'") && side.includes("reason: 'window_switch'"),
     'window switches only act on an awake call');
@@ -176,6 +177,14 @@ function rig({ softSleepMs = 30 } = {}) {
   assert.ok(side.includes("id === 'smartrouting'") && side.includes("id === 'windowwatch'"), 'both toggles have actions');
   assert.ok(side.includes('stopWindowWatch();') && side.includes('ensureWindowWatch();'), 'the watcher starts and stops with the app');
   assert.ok(side.includes("m.type === 'front_changed'") && side.includes('windowWatcher?.notifyFront?.(m)'), 'shell front events feed the watcher');
+  assert.ok(side.includes('onCallState: () => panel()'), 'call-state changes refresh the panel pill');
+  assert.ok(side.includes("levelsOf('gemini', liveModelOf(config))"), 'Live effort levels follow the Gemini model');
+  assert.ok(side.includes("else if (slot === 'highlight') areaSnap()"), 'the highlight hotkey grabs the area');
+  assert.ok(side.includes("session.messages.push({ role: 'user', content: text })") && side.includes("saveSession(session); activity.asked(text)"),
+    'the Classic dispatch ack is saved as a real turn');
+  const agentHome = read('../../../jarvis/agent-home.js');
+  assert.ok(agentHome.includes("e.type === 'progress' || e.type === 'steered'") && agentHome.includes('Updated: ${e.preview}'),
+    'agent rows show milestone progress and mid-task steers');
 }
 
 // 4. Panel controls, pill and preview scenarios.
@@ -190,5 +199,57 @@ function rig({ softSleepMs = 30 } = {}) {
     'the browser preview can show and flip every new control');
   assert.ok(css.includes('.call-state .pill.state-active_call') && css.includes('.call-state .pill.state-soft_sleep'),
     'the pill has state styling');
+}
+// 5. Medium #10: the words arrive before the turn ends, and a cut-in wipes stale heard text.
+{
+  const turns = [];
+  let emit = null;
+  const brain = { start() { emit({ type: 'state', state: 'listening' }); }, stop() {}, quiet: () => true,
+    pushAudio() {}, pushImage() {}, news() {}, setEffort() {} };
+  const call = createLiveCall({
+    makeBrain: async (e) => { emit = e; return brain; },
+    ui() {}, send() {}, ask: async () => null, toClassic() {}, softSleepMs: 0,
+    onUserTurn: (t) => { turns.push(t); },
+  });
+  await call.toggle();
+  // live.mjs's userTurn comes first; the raw caption fallback must not start the same turn twice.
+  emit({ type: 'userTurn', text: 'click save' });
+  emit({ type: 'caption', who: 'user', text: 'click save', done: false });
+  emit({ type: 'caption', who: 'user', text: 'click save', done: true });
+  await wait(5);
+  assert.deepEqual(turns, ['click save'], 'one turn, fired before turnComplete');
+  // A cut-in clears whatever was half heard, so the next turn is a fresh request.
+  emit({ type: 'caption', who: 'user', text: 'half heard', done: false });
+  emit({ type: 'interrupted' });
+  emit({ type: 'userTurn', text: 'fresh words' });
+  await wait(5);
+  assert.deepEqual(turns, ['click save', 'fresh words'], 'a cut-in does not leak old words into the next turn');
+  call.hangUp('tap');
+}
+// 6. A streaming inputTranscription is one utterance: no userTurn on its first partial chunk, only its finished
+// transcript (or her first answer) hands over every word heard so far.
+{
+  const turns = [];
+  let callbacks = null;
+  const session = { sendRealtimeInput() {}, sendClientContent() {}, sendToolResponse() {}, close() {} };
+  const live = createLive({
+    connect: async (params) => { callbacks = params.callbacks; return session; },
+    emit: (e) => { if (e.type === 'userTurn') turns.push(e.text); },
+    key: 'k', model: 'm', voice: 'v', systemInstruction: '',
+  });
+  await live.start();
+  const server = (m) => callbacks.onmessage(m);
+  server({ serverContent: { inputTranscription: { text: 'Open ', finished: false } } });
+  assert.deepEqual(turns, [], 'a partial transcription chunk does not dispatch one word as the turn');
+  server({ serverContent: { inputTranscription: { text: 'my notes', finished: true } } });
+  assert.deepEqual(turns, ['Open my notes'], 'the finished utterance delivers all of its words');
+  server({ serverContent: { turnComplete: true } });
+  // Her answer arrives before `finished` does: it still hands over all the words, not the first chunk.
+  server({ serverContent: { inputTranscription: { text: 'Check ', finished: false } } });
+  server({ serverContent: { inputTranscription: { text: 'the build', finished: false } } });
+  assert.deepEqual(turns, ['Open my notes'], 'partial chunks keep waiting while the utterance continues');
+  server({ serverContent: { outputTranscription: { text: 'Sure.' } } });
+  assert.deepEqual(turns, ['Open my notes', 'Check the build'], 'her answer dispatches the whole utterance, never a partial chunk');
+  live.stop();
 }
 console.log('phase3 call-state/UI tests: passed');

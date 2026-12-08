@@ -23,6 +23,34 @@ assert.equal(sideThinking('huggingface', 'deepseek-ai/DeepSeek-V4.1-Flash', 'low
   await assert.rejects(oneShot({ provider: 'anthropic', model: 'claude-haiku-5-5', system: 's', text: 't', run: async () => { throw new Error('down'); } }), /down/, 'no second try on the same model');
 }
 
+// Side calls use a gateway-aware fetch: a 400 rejecting reasoning_effort gets one retry without it.
+{
+  const { createGatewayFetch, clearGatewayFetchCache } = await import('../local.mjs');
+  clearGatewayFetchCache();
+  const calls = [];
+  const impl = async (url, init) => {
+    const b = JSON.parse(init.body);
+    calls.push(b);
+    return 'reasoning_effort' in b ? { status: 400, clone: () => ({ text: async () => '400 Bad Request: Unknown parameter: reasoning_effort' }) } : { status: 200 };
+  };
+  let forwarded;
+  const r = await oneShot({
+    provider: 'opencode-zen', model: 'deepseek-v4.1-flash-free', system: 's', text: 't', fetch: impl,
+    run: async (o) => { forwarded = o.fetch; return 'ok'; },
+  });
+  assert.equal(r.text, 'ok', 'the side call still completes');
+  assert.equal(forwarded, impl, 'oneShot forwards the caller fetch to once(), which wraps it with createGatewayFetch');
+  // The wrapper once() installs around that fetch: a 400 rejecting reasoning_effort gets exactly one retry.
+  const wrapped = createGatewayFetch(impl);
+  const res = await wrapped('https://opencode.ai/zen/v1/chat/completions', {
+    body: JSON.stringify({ model: 'deepseek-v4.1-flash-free', reasoning_effort: 'high', messages: [] }),
+  });
+  assert.equal(res.status, 200, 'the retry without the rejected parameter succeeds');
+  assert.equal(calls.length, 2, 'exactly one retry');
+  assert.equal('reasoning_effort' in calls[1], false, 'the retry omits reasoning_effort');
+  clearGatewayFetchCache();
+}
+
 // The reply: JSON (fenced or not), facts redacted and checked, replaces only for ids that exist.
 {
   const reply = '```json\n{"summary": "Ken asked to tidy the Downloads folder and it was done.", "facts": [' +

@@ -1,6 +1,6 @@
-// The highlight keys (hold ⌃⌘ to circle part of the screen, macOS): the real sidekick.mjs spawned with a temp HOME
-// and data dir, driven over its stdin line protocol. The keybinds it sends the shell carry the highlight pair, which
-// is never the talk or type-to-ask pair, and the panel's Shortcuts page shows it. Run: npm test
+// The highlight keys (hold ⌃⌘ to circle part of the screen, macOS and Windows): the real sidekick.mjs spawned with a
+// temp HOME and data dir, driven over its stdin line protocol. The keybinds it sends the shell carry the highlight
+// pair, which is never the talk or type-to-ask pair, and the panel's Shortcuts page shows it. Run: npm test
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 const SIDEKICK = fileURLToPath(new URL('../sidekick.mjs', import.meta.url));
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-highlight-'));
 const MAC = process.platform === 'darwin';
+const CIRCLE_OK = MAC || process.platform === 'win32';
 
 function start() {
   const env = { ...process.env, HOME: home, USERPROFILE: home, JARVIS_DATA_DIR: path.join(home, 'data') };
@@ -47,27 +48,27 @@ const isKeys = (m) => m.type === 'keybinds';
 const isPanel = (m) => m.type === 'panel' && m.msg?.kind === 'state';
 
 // The system prompt (template literals in sidekick.mjs, read as text): circling is described with the highlight keys
-// on the Mac, not the talk keys, in the Shortcuts line, the picture line and the Live call's Voice line.
+// wherever they are available (Mac and Windows), in the Shortcuts line, the picture line and the Live call's Voice line.
 {
   const src = fs.readFileSync(SIDEKICK, 'utf8');
   const how = src.slice(src.indexOf('const circleHow = '), src.indexOf('\n', src.indexOf('const circleHow = ')));
-  assert.match(how, /MAC \? \(keys\(\)\.highlight \? `while holding \$\{highlightWords\(\)\}, moving the cursor round something/, 'the Mac names the highlight keys');
-  assert.match(how, /while holding the talk keys/, 'Windows still circles with its talk keys');
+  assert.match(how, /\(keys\(\)\.highlight \? `while holding \$\{highlightWords\(\)\}, moving the cursor round something/, 'the highlight pair is named when set');
+  assert.match(how, /: 'circling part of the screen is off'/, 'with no pair set, circling is off');
   assert.match(src, /\$\{CIRCLE_OK \? `; \$\{circleHow\(\)\}` : ''\}/, 'the Shortcuts line uses it');
-  assert.match(src, /marked by circling it with the \$\{MAC \? 'highlight' : 'talk'\} keys while talking \(teal pen strokes\)/);
-  assert.match(src.slice(src.indexOf('const LIVE_VOICE_LINE = ')), /^[^\n]*\$\{MAC && keys\(\)\.highlight \? `; holding \$\{highlightWords\(\)\} and circling something shows it to you` : ''\}/);
+  assert.match(src, /marked by circling it with the \$\{CIRCLE_OK \? 'highlight' : 'talk'\} keys \(teal pen strokes\)/);
+  assert.match(src.slice(src.indexOf('const LIVE_VOICE_LINE = ')), /^[^\n]*\$\{CIRCLE_OK && keys\(\)\.highlight \? `; holding \$\{highlightWords\(\)\} and circling something shows it to you` : ''\}/);
   assert.doesNotMatch(src, /while holding the talk keys, moving the cursor round something circles it[^\n]*" : ''\}/, 'no fixed talk-keys line left');
 }
 
 const s = start();
 try {
   const first = await s.next(isKeys, 'the keybinds sent at start');
-  assert.deepEqual(first.talk, ['control', 'option'], 'talk stays ⌃⌥');
-  if (MAC) assert.deepEqual(first.highlight, ['control', 'command'], 'the keybinds carry the highlight pair: ⌃⌘ by default');
-  else assert.equal(first.highlight ?? null, null, 'no highlight keys off the Mac yet');
+  assert.deepEqual(first.talk, ['control', 'option'], 'talk stays ⌃⌥ / Ctrl+Alt');
+  assert.deepEqual(first.highlight, ['control', 'command'], 'the keybinds carry the default highlight pair');
 
-  if (MAC) {
-    // Type-to-ask moved onto ⌃⌘: highlight steps aside to ⌥⇧, and the panel says so.
+  if (CIRCLE_OK) {
+    const noteRe = MAC ? /Control\+Command/ : /Ctrl\+Win/;
+    // Type-to-ask moved onto ⌃⌘ / Ctrl+Win: highlight steps aside to ⌥⇧, and the panel says so.
     let from = s.out.length;
     s.send({ type: 'set_keys', write: ['control', 'command'] });
     const moved = await s.next((m) => isKeys(m) && m.write?.includes('command') && m.write?.includes('control'), 'keybinds after the clash', from);
@@ -77,24 +78,56 @@ try {
     const page = await s.next(isPanel, 'the panel state', from);
     const h = page.msg.state.shortcuts.highlight;
     assert.equal(h.value, 'option+shift');
-    assert.match(h.note, /Control\+Command/, 'the panel says why it moved');
+    assert.match(h.note, noteRe, 'the panel says why it moved');
 
-    // Talk onto ⌥⇧ too: no pair is left, so highlight is off, and the panel says that.
+    // Talk onto ⌥⇧ too: the first fallback is taken, so the third pair (⌃⌥ / Ctrl+Alt) is used next.
     from = s.out.length;
     s.send({ type: 'set_keys', talk: ['option', 'shift'] });
-    const off = await s.next((m) => isKeys(m) && m.talk?.includes('shift'), 'keybinds with highlight off', from);
-    assert.equal(off.highlight, null, 'both fallbacks taken: highlight is off');
+    const second = await s.next((m) => isKeys(m) && m.talk?.includes('shift'), 'keybinds after the second clash', from);
+    assert.deepEqual(second.highlight, ['control', 'option'], 'two clashes fall through to the third pair');
     from = s.out.length;
     s.send({ type: 'panel_open' });
-    const page2 = await s.next(isPanel, 'the panel state', from);
-    assert.equal(page2.msg.state.shortcuts.highlight.value, null);
-    assert.match(page2.msg.state.shortcuts.highlight.note, /off/i);
+    const page2 = await s.next(isPanel, 'the panel state with the fallback', from);
+    assert.equal(page2.msg.state.shortcuts.highlight.value, 'control+option');
 
-    // Type-to-ask back on ⌥⌘ and talk on ⌃⌥: highlight comes back to ⌃⌘ (the fallback was never saved over it).
+    // Both original pairs freed again: highlight comes back to its default (the fallbacks were never saved over it).
     from = s.out.length;
-    s.send({ type: 'set_keys', talk: ['control', 'option'], write: ['option', 'command'] });
-    const back = await s.next((m) => isKeys(m) && m.talk?.includes('control') && m.write?.includes('option'), 'keybinds back to the defaults', from);
-    assert.deepEqual(back.highlight, ['control', 'command'], 'highlight is ⌃⌘ again');
+    s.send({ type: 'set_keys', talk: ['control', 'option'], write: MAC ? ['option', 'command'] : ['control', 'shift'] });
+    const back = await s.next((m) => isKeys(m) && m.talk?.includes('control') && m.write?.includes(MAC ? 'option' : 'shift'), 'keybinds back to the defaults', from);
+    assert.deepEqual(back.highlight, ['control', 'command'], 'highlight is back to the default pair');
+
+    from = s.out.length;
+    s.send({ type: 'set_keys', highlight: 'off' });
+    s.send({ type: 'panel_open' });
+    const offPage = await s.next((m) => isPanel(m) && m.msg.state.shortcuts.highlight.value === 'off', 'the panel state with highlight off', from);
+    assert.equal(offPage.msg.state.shortcuts.highlight.value, 'off', 'the menu can turn highlighting off');
+
+    // An explicit non-default pick is not a fallback: even with type-to-ask on the default pair, the panel must
+    // describe the chosen pair as held rather than blame a clash that never applied to it.
+    from = s.out.length;
+    s.send({ type: 'set_keys', talk: ['option', 'shift'] });
+    await s.next((m) => isKeys(m) && m.talk?.includes('shift'), 'keybinds after moving talk off the default pair', from);
+    from = s.out.length;
+    s.send({ type: 'set_keys', highlight: ['control', 'option'] });
+    const picked = await s.next((m) => isKeys(m) && m.highlight?.includes('control') && m.highlight?.includes('option'), 'keybinds with an explicit highlight pair', from);
+    assert.deepEqual(picked.highlight, ['control', 'option'], 'the explicit pick is used');
+    from = s.out.length;
+    s.send({ type: 'set_keys', write: ['control', 'command'] });
+    await s.next((m) => isKeys(m) && m.write?.includes('command') && m.write?.includes('control'), 'keybinds after write takes the default highlight pair', from);
+    from = s.out.length;
+    s.send({ type: 'panel_open' });
+    const pickedPage = await s.next(isPanel, 'the panel state with an explicit highlight pick', from);
+    const explicit = pickedPage.msg.state.shortcuts.highlight;
+    assert.equal(explicit.value, 'control+option', 'the explicit pick stays in use');
+    assert.match(explicit.note, /^Hold /, 'the explicit pick is described as held, not as a fallback');
+    assert.doesNotMatch(explicit.note, noteRe, 'the clash note never blames an explicit non-default pick');
+
+    // Back to the defaults, cleanly (write must leave Control+Command before highlight can return to it).
+    from = s.out.length;
+    s.send({ type: 'set_keys', write: MAC ? ['option', 'command'] : ['control', 'shift'] });
+    s.send({ type: 'set_keys', talk: ['control', 'option'], highlight: ['control', 'command'] });
+    await s.next((m) => isKeys(m) && m.talk?.includes('control') && m.talk?.includes('option') && m.highlight?.includes('command'),
+      'keybinds back to the defaults after the explicit-pick case', from);
   }
   console.log('highlight tests: passed');
 } finally { await s.stop(); }

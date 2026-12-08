@@ -255,10 +255,11 @@ export async function dispatchRoute({
       const title = String(text ?? '').trim().replace(/\s+/g, ' ').slice(0, 48) || `Smart ${type}`;
       try {
         const agent = await startAgent({ type, title, brief: String(text ?? ''), effort, ...(image ? { inputs: ['snap'] } : {}) });
-        setActing?.(true);
+        if (agent?.id ?? agent) setActing?.(true);
         if (inCall) notifyLive?.(`[Route ${route}, effort ${effort}] Started background ${type} agent ${agent?.id ?? ''}. Tell the user briefly and report updates.`);
         return { action: 'subagent', route, type, effort, agent, started: agent?.id ?? null };
       } catch (err) {
+        setActing?.(false);
         return { action: 'direct_fallback', route, type, effort, started: null, error: String(err?.message ?? err) };
       }
     }
@@ -266,10 +267,10 @@ export async function dispatchRoute({
     return { action: 'delegate_hint', route, type, effort, started: null };
   }
   if (route === 'gui_executor') {
-    setActing?.(true);
     if (allowActions && typeof runGui === 'function') {
       try {
         const guiResult = await runGui({ text, effort, image, inCall, routeInfo });
+        setActing?.(!!guiResult?.started);
         if (inCall && guiResult?.started) {
           notifyLive?.(`[Route gui_executor, effort ${effort}] Started GUI operator ${guiResult.started}. Tell the user briefly and report completion.`);
         } else if (inCall) {
@@ -277,6 +278,7 @@ export async function dispatchRoute({
         }
         return { action: 'gui_executor', route, type: guiResult?.type ?? null, effort, executed: true, agent: guiResult?.agent ?? null, started: guiResult?.started ?? null, context: guiResult?.context ?? null };
       } catch (err) {
+        setActing?.(false);
         return { action: 'direct_fallback', route, type: 'operator', effort, started: null, error: String(err?.message ?? err) };
       }
     }
@@ -284,13 +286,16 @@ export async function dispatchRoute({
       const title = String(text ?? '').trim().replace(/\s+/g, ' ').slice(0, 48) || 'GUI task';
       try {
         const agent = await startAgent({ type: 'operator', title, brief: String(text ?? ''), effort, ...(image ? { inputs: ['snap'] } : {}) });
+        setActing?.(!!(agent?.id ?? agent));
         if (inCall) notifyLive?.(`[Route gui_executor, effort ${effort}] Started GUI operator ${agent?.id ?? ''}. Tell the user briefly.`);
         return { action: 'gui_executor', route, type: 'operator', effort, executed: true, agent, started: agent?.id ?? null };
       } catch (err) {
+        setActing?.(false);
         return { action: 'direct_fallback', route, type: 'operator', effort, started: null, error: String(err?.message ?? err) };
       }
     }
     if (inCall) notifyLive?.(`[Route gui_executor, effort ${effort}] GUI task: use read_window / act_in_app directly on the active window.`);
+    setActing?.(false);
     return { action: 'gui_executor', route, type: null, effort, executed: false, started: null };
   }
   if (inCall && !isChitchat(text)) notifyLive?.(`[Route live_direct, effort ${effort}] Answer concisely and directly.`);

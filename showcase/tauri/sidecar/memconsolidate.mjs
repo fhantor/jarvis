@@ -62,7 +62,9 @@ export async function consolidateFacts({ incoming = [], existing = [], decision 
       }
       const exact = existingList.find((e) => norm(e) === norm(text));
       const temporal = TEMPORAL.test(text);
-      if ((exact || bestJ >= 0.85) && !temporal) {
+      // An explicit replacement takes priority over the duplicate shortcut: the caller knows which fact this corrects.
+      const explicit = typeof raw === 'object' && raw?.replaces ? String(raw.replaces) : null;
+      if ((exact || bestJ >= 0.85) && !temporal && !explicit) {
         const existingId = idOf(exact ?? best);
         out.skipped.push({ text, reason: 'skip_duplicate', existingId });
         out.actions.push({ action: 'skip_duplicate', text, existingId });
@@ -95,7 +97,6 @@ export async function consolidateFacts({ incoming = [], existing = [], decision 
         out.actions.push({ action: 'skip_rejected', text });
         continue;
       }
-      const explicit = typeof raw === 'object' && raw?.replaces ? String(raw.replaces) : null;
       if (explicit || sup || (temporal && best && bestJ >= 0.25)) {
         const replaces = explicit || idOf(best) || textOf(best);
         out.supersedes.push({ text, replaces });

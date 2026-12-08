@@ -88,7 +88,9 @@ pub enum Ev {
     Text { take: u64, text: String, last: bool, wake: bool },
     EngineFailed(String),
     /// The app reports what full-duplex processing is actually active (never a crash on headless machines).
-    AudioCaps { aec: bool, loopback: bool, vad: bool },
+    AudioCaps { aec: bool, loopback: bool, vad: bool, vad_onnx: bool },
+    /// A running WASAPI loopback capture died on its own: the previously reported caps are now stale.
+    LoopbackStopped,
     /// A VAD state transition from the mic stream.
     Vad { speech: bool, prob: f64 },
     /// A registered global hotkey fired; `slot` is the slot name the sidecar expects.
@@ -337,7 +339,11 @@ struct Voice {
     aec_on: bool,
     vad_on: bool,
     vad_speech: bool,
+    /// Last known state of the Silero ONNX model, so caps are re-emitted only on a real change.
+    vad_onnx: Option<bool>,
     voice_dir: Option<PathBuf>,
+    /// A PTT hotkey slot is being held: releasing the talk chord must not end its take.
+    ptt_held: bool,
     // The Windows key-swallowing hotkey engine; None in unit tests (no keyboard hook needed).
     hotkeys: Option<HotkeyEngine>,
     tx: Sender<Ev>,
@@ -402,7 +408,9 @@ impl Voice {
             aec_on: false,
             vad_on: false,
             vad_speech: false,
+            vad_onnx: None,
             voice_dir: None,
+            ptt_held: false,
             hotkeys: None,
             tx,
             t0: Instant::now(),
@@ -539,7 +547,8 @@ impl Voice {
                 }
             }
             Phase::Holding => {
-                if released {
+                // A held PTT slot owns the take: releasing the talk chord (or an unrelated key) must not send it.
+                if !self.ptt_held && released {
                     self.end("released", now);
                     self.finish();
                 } else if now - self.listen_at > MAX_SESSION {
@@ -692,16 +701,47 @@ impl Voice {
         }
     }
 
+    /// Truthful ONNX status for the caps line: the DSP VAD fallback stays on when there is no usable model.
+    fn probe_vad_onnx(&mut self) -> bool {
+        if let Some(true) = self.vad_onnx {
+            return true;
+        }
+        let has = self.voice_dir.as_deref().is_some_and(|d| {
+            d.join("silero_vad.onnx").is_file() && vad::VadDetector::new(Some(d)).has_onnx()
+        });
+        self.vad_onnx = Some(has);
+        has
+    }
+
+    fn sync_vad_onnx(&mut self, onnx: bool) {
+        if self.vad_on && self.vad_onnx != Some(onnx) {
+            self.vad_onnx = Some(onnx);
+            self.emit_audio_caps();
+        }
+    }
+
+    fn emit_audio_caps(&self) {
+        let vad_onnx = self.vad_on && self.vad_onnx.unwrap_or(false);
+        let _ = self.tx.send(Ev::AudioCaps {
+            aec: self.aec_on,
+            loopback: audio::loopback_active(),
+            vad: self.vad_on,
+            vad_onnx,
+        });
+    }
+
     fn open_audio(&mut self) -> Result<(), MicError> {
         self.buf.lock().unwrap().clear();
         self.floor = NoiseFloor::default();
         let mut sink = Sink::new(self.buf.clone(), self.tx.clone());
         sink.set_duplex(self.aec_on, self.vad_on, self.voice_dir.as_deref());
+        let onnx = sink.has_onnx_vad();
         let started = match &self.test_audio {
             Some(p) => audio::play_file(p, sink).map_err(|e| MicError::new("failed", e)),
             None => audio::open_mic(sink),
         };
         self.source = Some(started?);
+        self.sync_vad_onnx(onnx);
         Ok(())
     }
 
@@ -739,6 +779,7 @@ impl Voice {
         if !matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
             return;
         }
+        self.ptt_held = false;
         let shown = self.phase != Phase::Armed;
         self.report_empty = shown;
         self.phase = Phase::Finishing;
@@ -853,6 +894,7 @@ impl Voice {
     }
 
     fn cancel(&mut self) {
+        self.ptt_held = false;
         self.stop_audio();
         self.buf.lock().unwrap().clear();
         self.tail_until = None;
@@ -900,20 +942,33 @@ impl Voice {
         }
     }
 
-    /// A real push-to-talk slot: holding it opens the mic, letting go submits the take. Only the key events are
-    /// sent to the sidecar (it owns the Live call); the take itself stays here, as with the modifier chord.
+    /// A real push-to-talk slot: holding it opens the mic and keeps the take in `Holding`, letting go submits it.
+    /// Only the key events are sent to the sidecar (it owns the Live call); the take itself stays here, as with
+    /// the modifier chord. `ptt_held` keeps a chord release from ending a take owned by this hotkey.
     fn ptt(&mut self, pressed: bool) {
         if self.live_mode {
             return; // Live calls are toggled by the sidecar from the hotkey line
         }
         if pressed {
             if matches!(self.phase, Phase::Idle | Phase::Wake) {
-                self.toggle();
+                self.stop_wake();
+                let now = self.now();
+                self.arm(now);
+                if self.phase != Phase::Armed {
+                    return; // opening audio failed and already cancelled/errored
+                }
+                self.ptt_held = true;
+                self.phase = Phase::Holding;
+                self.blocked = true;
+                self.show_listening("hold", now);
             }
-        } else if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
-            let now = self.now();
-            self.end("ptt released", now);
-            self.finish();
+        } else if self.ptt_held {
+            self.ptt_held = false;
+            if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
+                let now = self.now();
+                self.end("ptt released", now);
+                self.finish();
+            }
         }
     }
 
@@ -956,6 +1011,7 @@ impl Voice {
         self.live_buf.lock().unwrap().clear();
         let mut sink = Sink::new(self.live_buf.clone(), self.tx.clone());
         sink.set_duplex(self.aec_on, self.vad_on, self.voice_dir.as_deref());
+        let onnx = sink.has_onnx_vad();
         let started = match &self.test_audio {
             Some(p) => audio::play_file(p, sink).map_err(|e| MicError::new("failed", e)),
             None => audio::open_mic(sink),
@@ -964,6 +1020,7 @@ impl Voice {
             Ok(src) => {
                 self.live_source = Some(src);
                 self.live_capture = true;
+                self.sync_vad_onnx(onnx);
                 log("live capture on");
             }
             Err(e) => {
@@ -978,11 +1035,13 @@ impl Voice {
     /// silence (or the app's own playback reference) and every capability is reported honestly.
     fn set_duplex(&mut self, aec: bool, vad: bool) {
         // The sidecar answers every caps line with a duplex command: only report a real change to avoid a loop.
-        let changed = self.aec_on != aec || self.vad_on != vad;
+        let was = (self.aec_on, self.vad_on, audio::loopback_active(), self.vad_onnx.unwrap_or(false));
         self.aec_on = aec;
         self.vad_on = vad;
+        let vad_onnx_now = if vad { self.probe_vad_onnx() } else { false };
+        self.vad_onnx = Some(vad_onnx_now);
         if aec && !audio::loopback_active() {
-            audio::start_loopback();
+            audio::start_loopback(self.tx.clone());
         }
         if !aec {
             audio::stop_loopback();
@@ -992,8 +1051,9 @@ impl Voice {
             self.set_live_capture(false);
             self.set_live_capture(true);
         }
-        if changed {
-            let _ = self.tx.send(Ev::AudioCaps { aec, loopback: audio::loopback_active(), vad });
+        let now = (self.aec_on, self.vad_on, audio::loopback_active(), self.vad_onnx.unwrap_or(false));
+        if was != now {
+            self.emit_audio_caps();
         }
     }
 
@@ -1222,6 +1282,10 @@ impl Voice {
                 }
                 // Multi-slot, key-swallowing global hotkeys: reconfigure the Windows hook in place.
                 Some("hotkeys") => {
+                    // A rebind can remove or move the held PTT slot: let go of it first so no take is stuck.
+                    if self.ptt_held {
+                        self.ptt(false);
+                    }
                     let cfg = HotkeysConfig::from_json(&msg);
                     if let Some(engine) = self.hotkeys.as_mut() {
                         engine.reconfigure(cfg);
@@ -1262,8 +1326,13 @@ impl Voice {
                 self.engine = None;
                 self.engine_error = Some(e);
             }
-            Ev::AudioCaps { aec, loopback, vad } => {
-                emit(json!({ "type": "audio_caps", "aec": aec, "loopback": loopback, "vad": vad }));
+            Ev::AudioCaps { aec, loopback, vad, vad_onnx } => {
+                emit(json!({ "type": "audio_caps", "aec": aec, "loopback": loopback, "vad": vad, "vad_onnx": vad_onnx }));
+            }
+            Ev::LoopbackStopped => {
+                if self.aec_on {
+                    self.emit_audio_caps();
+                }
             }
             Ev::Vad { speech, prob } => {
                 self.vad_speech = speech;
@@ -1374,7 +1443,7 @@ fn main() {
     });
 
     emit(json!({ "type": "ready", "engine": "parakeet", "model": voice.engine.is_some() }));
-    let _ = tx.send(Ev::AudioCaps { aec: false, loopback: audio::loopback_active(), vad: false });
+    let _ = tx.send(Ev::AudioCaps { aec: false, loopback: audio::loopback_active(), vad: false, vad_onnx: false });
     loop {
         let quit = match rx.recv_timeout(Duration::from_millis(16)) {
             Ok(ev) => {
@@ -1522,11 +1591,52 @@ mod tests {
         v.handle(Ev::Cmd(json!({ "cmd": "duplex", "aec": true, "vad": true })));
         assert!(v.aec_on && v.vad_on, "the command turns both on");
         match rx.try_recv().expect("a capability report") {
-            Ev::AudioCaps { aec, loopback: _, vad } => assert!(aec && vad),
+            Ev::AudioCaps { aec, loopback: _, vad, vad_onnx } => assert!(aec && vad && !vad_onnx, "no ONNX model: VAD falls back to DSP"),
             _ => panic!("unexpected event"),
         }
         v.handle(Ev::Cmd(json!({ "cmd": "duplex", "aec": false, "vad": false })));
         assert!(!v.aec_on && !v.vad_on);
+    }
+
+    #[test]
+    fn loopback_stopped_event_re_emits_audio_caps_with_loopback_false() {
+        let (tx, rx) = mpsc::channel();
+        let mut v = Voice::new(None, None, tx);
+        v.aec_on = true;
+        v.vad_on = true;
+        v.vad_onnx = Some(false);
+        v.handle(Ev::LoopbackStopped);
+        match rx.try_recv().expect("a fresh capability report") {
+            Ev::AudioCaps { aec, loopback, vad, vad_onnx } => {
+                assert!(aec && vad, "the DSP is still on");
+                assert!(!loopback, "a dead loopback can no longer be reported as available");
+                assert!(!vad_onnx);
+            }
+            _ => panic!("unexpected event"),
+        }
+        // A late notification when AEC is off must not send stale caps to the sidecar.
+        v.aec_on = false;
+        v.handle(Ev::LoopbackStopped);
+        assert!(rx.try_recv().is_err(), "no caps re-emit without AEC");
+    }
+
+    #[test]
+    fn probe_vad_onnx_is_false_without_model_dir_and_when_file_is_corrupt() {
+        let (tx, _rx) = mpsc::channel();
+        let mut v = Voice::new(None, None, tx);
+        assert!(!v.probe_vad_onnx(), "no model folder means no ONNX VAD");
+        assert_eq!(v.vad_onnx, Some(false));
+
+        let dir = std::env::temp_dir().join(format!("jarvis-voice-vad-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let model = dir.join("silero_vad.onnx");
+        std::fs::write(&model, b"this is not an onnx model").expect("corrupt model file");
+        v.voice_dir = Some(dir.clone());
+        v.vad_onnx = None;
+        assert!(!v.probe_vad_onnx(), "a corrupt model is not a usable ONNX VAD");
+        assert_eq!(v.vad_onnx, Some(false));
+        let _ = std::fs::remove_file(&model);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
@@ -1539,12 +1649,35 @@ mod tests {
     }
 
     #[test]
+    fn highlight_hotkey_emits_press_and_release_without_changing_phase() {
+        assert_eq!(hotkey_events(Slot::Highlight.as_str(), true), vec![
+            json!({ "type": "hotkey", "slot": "highlight", "pressed": true }),
+        ]);
+        assert_eq!(hotkey_events(Slot::Highlight.as_str(), false), vec![
+            json!({ "type": "hotkey", "slot": "highlight", "pressed": false }),
+        ]);
+        let (tx, _events) = mpsc::channel();
+        let mut v = Voice::new(None, None, tx);
+        v.handle(Ev::Hotkey { slot: Slot::Highlight, pressed: true });
+        assert_eq!(v.phase, Phase::Idle, "highlight never arms a take");
+        assert!(v.source.is_none(), "and never opens the mic");
+        v.handle(Ev::Hotkey { slot: Slot::Highlight, pressed: false });
+        assert_eq!(v.phase, Phase::Idle, "nor does its release");
+        assert!(!v.ptt_held, "highlight is not a push-to-talk slot");
+    }
+
+    #[test]
     fn ptt_press_holds_and_release_submits_the_take() {
         let (mut v, jobs, wav) = voice();
         v.handle(Ev::Hotkey { slot: Slot::Ptt, pressed: true });
-        assert_eq!(v.phase, Phase::HandsFree, "press opens the mic");
+        assert_eq!(v.phase, Phase::Holding, "press opens the mic and holds the take");
         assert!(v.source.is_some());
         v.on_level(0.5);
+        // The talk chord going away must not end a take held by the PTT hotkey.
+        let t = v.now();
+        v.tick_keys(t, keys::Held { mods: 0, altgr: false });
+        v.tick_keys(t + 5.0, keys::Held { mods: 0, altgr: false });
+        assert_eq!(v.phase, Phase::Holding, "a released chord cannot submit a held PTT take");
         v.handle(Ev::Hotkey { slot: Slot::Ptt, pressed: false });
         assert_eq!(v.phase, Phase::Finishing, "release submits what was said");
         v.tail_until = Some(0.0);

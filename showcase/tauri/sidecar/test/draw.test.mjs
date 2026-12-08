@@ -214,6 +214,24 @@ console.log('shape radius tests: passed');
   assert.equal(calls.length, n, 'favicons are cached per site');
   assert.equal(await faviconFor('https://nothing.example.net/', { fetchImpl: fake({}) }), null, 'no favicon: a dot instead');
   assert.equal(await faviconFor('javascript:alert(1)'), null, 'not a web link');
+  // DNS rebinding: a public name that resolves to a private address is refused on every hop.
+  const rebindLookup = async (host) => host === 'rebind-dest.example.org' ? [{ address: '127.0.0.1' }] : [{ address: '93.184.216.34' }];
+  const directCalls = [];
+  const rebindDirect = async (url) => { directCalls.push(url); return res(200, png, { 'content-type': 'image/png' }); };
+  await assert.rejects(photoFor({ url: 'https://rebind-dest.example.org/a.png' }, { fetchImpl: rebindDirect, lookup: rebindLookup }), /Blocked for safety/, 'a rebinding host is refused before the first request');
+  assert.equal(directCalls.length, 0, 'nothing was fetched from the rebinding host');
+  const hopCalls = [];
+  const viaRedirect = async (url) => {
+    hopCalls.push(url);
+    return url === 'https://redirect.example.org/a.png' ? res(302, '', { location: 'https://rebind-dest.example.org/secret.png' }) : res(200, png, { 'content-type': 'image/png' });
+  };
+  await assert.rejects(photoFor({ url: 'https://redirect.example.org/a.png' }, { fetchImpl: viaRedirect, lookup: rebindLookup }), /Blocked for safety/, 'a rebinding redirect is refused');
+  assert.equal(hopCalls.length, 1, 'the redirect target was never fetched');
+  // A fresh host: icons caches by hostname, so this one must not be the site used above.
+  const icoCalls = [];
+  const rebindIcon = async (url) => { icoCalls.push(url); return res(200, png, { 'content-type': 'image/x-icon' }); };
+  assert.equal(await faviconFor('https://rebind.example.org/story', { fetchImpl: rebindIcon, lookup: async () => [{ address: '10.0.0.5' }] }), null, 'a rebinding favicon host is refused');
+  assert.equal(icoCalls.length, 0, 'no favicon request reached the rebinding host');
   // Looked-at pictures: labels are refused until the picture has been seen, and the card then gets that same picture.
   const { createPhotos } = await import('../draw.mjs');
   const photos = createPhotos({ fetchImpl: wiki, max: 2 });

@@ -6,6 +6,7 @@ import {
 } from '../route.mjs';
 import { createLive } from '../live.mjs';
 import { createLiveBrain } from '../livebrain.mjs';
+import { CALL_STATES, createLiveCall } from '../livecall.mjs';
 
 const tick = () => new Promise((r) => setTimeout(r, 5));
 const fakeTransport = ({ fail = null } = {}) => {
@@ -287,3 +288,73 @@ console.log('silent reconnect tests: passed');
   live.stop();
 }
 console.log('livebrain restoration tests: passed');
+
+// ---------- High #3: a routed call never stays in Acting after the work ends (or never started) ----------
+{
+  const { dispatchRoute } = await import('../route.mjs');
+  const acted = [];
+  const base = { routeInfo: { route: 'gui_executor', effort: 'low', usedDecision: true }, text: 'click Save',
+    supported: ['low', 'medium', 'high'], setActing: (on) => acted.push(on), notifyLive: () => {} };
+  const noActions = await dispatchRoute({ ...base, allowActions: false, inCall: true });
+  assert.equal(noActions.executed, false);
+  assert.deepEqual(acted, [false], 'actions off: Acting is cleared, not stranded');
+
+  const guiContext = await dispatchRoute({ ...base, allowActions: true, inCall: true,
+    runGui: async () => ({ type: 'gui_context', context: 'the front window' }) });
+  assert.equal(guiContext.type, 'gui_context');
+  assert.equal(acted.at(-1), false, 'a plain gui_context does not leave the call Acting');
+
+  const guiThrow = await dispatchRoute({ ...base, allowActions: true,
+    runGui: async () => { throw new Error('runGui broke'); } });
+  assert.equal(guiThrow.action, 'direct_fallback');
+  assert.equal(acted.at(-1), false, 'a throwing runGui clears Acting');
+
+  const agentThrow = await dispatchRoute({ ...base, allowActions: true, subagentsEnabled: true,
+    startAgent: async () => { throw new Error('startAgent broke'); } });
+  assert.equal(agentThrow.action, 'direct_fallback');
+  assert.equal(acted.at(-1), false, 'a throwing startAgent clears Acting');
+
+  const started = await dispatchRoute({ ...base, allowActions: true,
+    runGui: async () => ({ type: 'operator', started: 'op9' }) });
+  assert.equal(started.started, 'op9');
+  assert.equal(acted.at(-1), true, 'a real operator really does put the call in Acting');
+
+  // The same contract against the real state machine: Acting from a tool always returns to Active Call on its end.
+  const states = [];
+  let emit = null;
+  const brain = { start() { emit({ type: 'state', state: 'listening' }); }, stop() {}, quiet: () => true,
+    pushAudio() {}, pushImage() {}, news() {} };
+  const call = createLiveCall({ makeBrain: async (e) => { emit = e; return brain; },
+    ui() {}, send() {}, ask: async () => null, toClassic() {}, softSleepMs: 0,
+    onCallState: (next) => states.push(next) });
+  await call.toggle();
+  assert.equal(call.callState, CALL_STATES.ACTIVE);
+  emit({ type: 'tool', id: 't1', name: 'read_window', args: {} });
+  assert.equal(call.callState, CALL_STATES.ACTING);
+  call.setActing(false);
+  emit({ type: 'toolEnd', id: 't1', output: 'ok', ok: true });
+  assert.equal(call.callState, CALL_STATES.ACTIVE, 'the last tool ending leaves Active Call');
+  assert.ok(states.includes(CALL_STATES.ACTING) && states.at(-1) === CALL_STATES.ACTIVE);
+  call.hangUp('tap');
+}
+
+// ---------- High #4: news held across a setEffort reconnect and a socket drop, with no state flash ----------
+{
+  const t = fakeTransport(), out = [];
+  const brain = createLiveBrain({ emit: (e) => out.push(e), tools: [], system: () => 'S', key: 'k', model: 'm',
+    connect: t.connect, reconnectDelayMs: 20, retryNoHandle: true, restoreContext: () => ({}) });
+  await brain.start();
+  t.calls[0].server({ sessionResumptionUpdate: { resumable: true, newHandle: 'hold-news' } });
+  const before = out.length;
+  brain.setEffort('high'); // a silent reconnect starts here
+  brain.news('agent finished while we reconnect');
+  assert.equal(brain.quiet(), false, 'a pending reconnect is not a quiet moment');
+  t.calls[0].drop(1006, '');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.ok(!out.slice(before).some((e) => e.type === 'state' && ['connecting', 'closed'].includes(e.state)),
+    'neither a reconfig nor a drop flashes connecting/closed');
+  const notes = t.calls.at(-1).sent.filter((m) => m.realtime?.text).map((m) => m.realtime.text);
+  assert.ok(notes.some((n) => /agent finished while we reconnect/.test(n)), 'held news reaches the new session');
+  brain.stop();
+}
+console.log('routing/reconnect regressions: passed');

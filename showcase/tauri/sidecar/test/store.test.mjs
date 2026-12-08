@@ -174,6 +174,25 @@ console.log('store tests: all passed');
   console.log('fact relevance tests: passed');
 }
 
+// Non-Latin facts must not collapse to one empty dedupe key, and Bengali queries must still pick them.
+{
+  const B = await import(STORE + '?bengali');
+  await B.clearFacts();
+  const a = await B.addFact('আমি ঢাকায় থাকি');
+  const b = await B.addFact('আমি চট্টগ্রামে থাকি');
+  const c = await B.addFact('আমার প্রিয় খাবার ভাত');
+  assert.equal(new Set([a.id, b.id, c.id]).size, 3, 'three distinct Bengali facts stay distinct');
+  const punct = await B.addFact('আমি ঢাকায় থাকি!');
+  assert.equal(punct.id, a.id, 'a punctuation-only difference dedupes');
+  const decomposed = await B.addFact('আমি য\u09BC আছি');
+  const composed = await B.addFact('আমি \u09DF আছি');
+  assert.equal(composed.id, decomposed.id, 'NFC-equivalent spellings dedupe');
+  for (let i = 0; i < 40; i++) await B.addFact(`filler ${i} about weather`);
+  const picked = B.pickFacts('আমি ঢাকায় থাকি', 12); // above the 8 newest always kept, so relevance can win
+  assert.ok(picked.some((f) => f.id === a.id), 'a Bengali query retrieves the Bengali fact');
+  console.log('Bengali facts tests: passed');
+}
+
 // Regression: older messages kept changing between requests, which broke the prompt cache every time.
 // Now everything before the newest request is rewritten the same way on every call.
 {

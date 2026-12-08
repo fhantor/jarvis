@@ -52,13 +52,15 @@ const THINKING_PARAM_BY_PROVIDER = {
   commandcode: 'reasoning_effort', 'opencode-zen': 'reasoning_effort', 'opencode-go-custom': 'reasoning_effort',
 };
 const THINKING_NAME_RE = /(?:deepseek|glm|zhipu|kimi|moonshot|xiaomi|qwen)/i;
+const GATEWAY_URL_RE = /opencode|commandcode|command-code|zen/i;
 
 /** Which wire parameter a gateway/model expects: an OpenAI-style `reasoning_effort` or a `thinking` block. */
 export function thinkingParamFor({ provider = '', model = '', baseUrl = '' } = {}) {
   const p = String(provider || '').toLowerCase();
   if (THINKING_PARAM_BY_PROVIDER[p]) return THINKING_PARAM_BY_PROVIDER[p];
+  // A gateway speaks OpenAI-style effort even when its model id is a DeepSeek/GLM one.
+  if (GATEWAY_URL_RE.test(String(baseUrl))) return 'reasoning_effort';
   if (THINKING_NAME_RE.test(String(model))) return 'thinking';
-  if (/opencode|commandcode|command-code|zen/i.test(String(baseUrl))) return 'reasoning_effort';
   return 'reasoning_effort';
 }
 
@@ -96,6 +98,25 @@ export function createGatewayFetch(fetchImpl = fetch, cache = gatewayRejections)
     let request = init, parsed = body;
     if (body && rejected.size) {
       parsed = Object.fromEntries(Object.entries(body).filter(([k]) => !rejected.has(k)));
+      request = { ...init, body: JSON.stringify(parsed) };
+    }
+    // Gateways accept only bounded effort levels and a single wire parameter. Direct OpenAI-style URLs are left
+    // completely alone: only known gateway hosts get rewritten here.
+    if (parsed && GATEWAY_URL_RE.test(String(url ?? ''))) {
+      parsed = Object.fromEntries(Object.entries(parsed).filter(([k]) => !rejected.has(k)));
+      if (Object.prototype.hasOwnProperty.call(parsed, 'reasoning_effort')) {
+        const v = thinkingValueFor(parsed.reasoning_effort, 'reasoning_effort');
+        if (v === undefined) delete parsed.reasoning_effort; else parsed.reasoning_effort = v;
+      }
+      if (Object.prototype.hasOwnProperty.call(parsed, 'thinking')
+        && thinkingParamFor({ model: parsed.model, baseUrl: url }) === 'reasoning_effort'
+        && !rejected.has('reasoning_effort')) {
+        const t = parsed.thinking;
+        const level = t && typeof t === 'object' ? (t.type === 'disabled' ? 'off' : (t.level ?? t.budget ?? t.effort ?? 'medium')) : t;
+        const v = thinkingValueFor(level, 'reasoning_effort');
+        delete parsed.thinking;
+        if (v !== undefined) parsed.reasoning_effort = v;
+      }
       request = { ...init, body: JSON.stringify(parsed) };
     }
     const response = await fetchImpl(url, request);

@@ -241,4 +241,28 @@ assert.equal(thinkingParamRejected('400 Bad Request: invalid api key'), false);
   await fetch('https://x/v1/chat/completions', { body: 'not json' });
   assert.equal(calls.length, 2);
 }
+// Gateway URLs win over a DeepSeek-looking model id, and gateway bodies are normalised before the request.
+assert.equal(thinkingParamFor({ model: 'deepseek/deepseek-v4.1-flash', baseUrl: 'https://api.commandcode.ai/provider/v1' }), 'reasoning_effort', 'a gateway speaks OpenAI-style effort even for a DeepSeek model id');
+assert.equal(thinkingParamFor({ model: 'glm-5', baseUrl: 'https://opencode.ai/zen/v1' }), 'reasoning_effort');
+{
+  const cache = new Map(), calls = [];
+  const impl = async (url, init) => { calls.push(JSON.parse(init.body)); return { status: 200 }; };
+  const fetch = createGatewayFetch(impl, cache);
+  await fetch('https://api.commandcode.ai/provider/v1/chat/completions', {
+    body: JSON.stringify({ model: 'deepseek/deepseek-v4.1-flash', reasoning_effort: 'xhigh', thinking: { type: 'enabled', level: 'max' }, messages: [] }),
+  });
+  const sent = calls[0];
+  assert.equal(sent.reasoning_effort, 'high', 'xhigh/max are clamped to high on a gateway');
+  assert.equal(Object.prototype.hasOwnProperty.call(sent, 'thinking'), false, 'thinking is converted to reasoning_effort on a gateway');
+  calls.length = 0;
+  await fetch('https://api.openai.com/v1/chat/completions', {
+    body: JSON.stringify({ model: 'gpt-5', reasoning_effort: 'xhigh', thinking: { type: 'enabled' } }),
+  });
+  assert.deepEqual(calls[0], { model: 'gpt-5', reasoning_effort: 'xhigh', thinking: { type: 'enabled' } }, 'direct OpenAI-style URLs are never rewritten');
+  calls.length = 0;
+  await fetch('https://opencode.ai/zen/v1/chat/completions', {
+    body: JSON.stringify({ model: 'deepseek-v4.1-flash-free', thinking: { type: 'disabled' } }),
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(calls[0], 'reasoning_effort'), false, 'disabled thinking is omitted, not sent as off');
+}
 console.log('local: ok');

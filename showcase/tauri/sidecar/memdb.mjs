@@ -22,7 +22,7 @@ async function loadSqlite() {
 const hash = (s) => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; };
 const terms = (text) => {
   // Keep combining marks (\p{M}) inside a word: Bengali/Indic vowel signs and viramas must not be stripped apart.
-  const t = String(text ?? '').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').trim();
+  const t = String(text ?? '').toLowerCase().normalize('NFC').replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').trim();
   const out = t ? t.split(/\s+/).filter(Boolean) : [];
   for (const w of out.slice()) for (let i = 0; i + 3 <= w.length; i++) out.push(`^${w.slice(i, i + 3)}$`);
   return out;
@@ -52,7 +52,7 @@ export function cosineSimilarity(a, b) {
 
 /** FTS5 query from arbitrary words: only alphanumeric tokens, each quoted and joined with OR — never syntax errors. */
 export function ftsQuery(text) {
-  const words = String(text ?? '').toLowerCase().match(/[a-z0-9]+/g)?.slice(0, 24) ?? [];
+  const words = String(text ?? '').toLowerCase().normalize('NFC').match(/[\p{L}\p{N}\p{M}]+/gu)?.slice(0, 24) ?? [];
   return words.map((w) => `"${w}"`).join(' OR ');
 }
 
@@ -81,7 +81,7 @@ function ftsDelete(db, id) {
   for (const r of rows) del.run(r.rowid);
 }
 function ftsInsert(db, id, text) {
-  db.prepare('INSERT INTO facts_fts(id, text) VALUES (?, ?)').run(id, String(text ?? ''));
+  db.prepare('INSERT INTO facts_fts(id, text) VALUES (?, ?)').run(id, String(text ?? '').normalize('NFC'));
 }
 
 /** Stable digest of active facts, so an add, delete or edit of text/project/kind is detectable at equal counts. */
@@ -226,6 +226,19 @@ export function createMemDb({ dir = dataPaths().dir, jsonPath = path.join(dir, '
       d.exec('BEGIN');
       try { d.prepare('DELETE FROM facts').run(); d.prepare('DELETE FROM facts_fts').run(); d.exec('COMMIT'); }
       catch (e) { d.exec('ROLLBACK'); throw e; }
+    },
+    /** One transaction for a whole turn's recency updates, instead of one mirror per fact. */
+    touchFacts(facts = [], usedAt = now()) {
+      const d = active();
+      d.exec('BEGIN');
+      try {
+        const put = d.prepare('UPDATE facts SET used_at = ? WHERE id = ?');
+        for (const f of Array.isArray(facts) ? facts : []) {
+          if (!f?.id) continue;
+          put.run(Number(f.usedAt) || Number(usedAt) || now(), String(f.id));
+        }
+        d.exec('COMMIT');
+      } catch (e) { d.exec('ROLLBACK'); throw e; }
     },
     /**
      * Make active SQLite facts exactly match authoritative memory.json in one transaction: add missing ids, refresh

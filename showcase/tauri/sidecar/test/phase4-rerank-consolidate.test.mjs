@@ -196,4 +196,30 @@ const noulDecision = (answers = {}, audit = { checks: [] }) => ({
   assert.match(episode.state.lastIntent, /budget/);
   assert.equal(episode.updatedAt, 5678);
 }
+// 6. Bengali word overlap outranks a high supplied prior; a supplied score survives when no words match.
+{
+  const bn = await rerankMemories({
+    query: 'আমি ঢাকায় থাকি',
+    candidates: [{ id: 'bn', text: 'আমি ঢাকায় থাকি এখন', score: 0 }, { id: 'hi', text: 'completely unrelated note', score: 1 }],
+    topK: 2, minK: 1, scoreThreshold: 0.1,
+  });
+  assert.equal(bn.facts[0].id, 'bn', 'Bengali overlap beats a high prior');
+
+  const ascii = await rerankMemories({
+    query: 'C++',
+    candidates: [{ id: 'p', text: 'zz unrelated', score: 0.9 }, { id: 'q', text: 'yy unrelated', score: 0.1 }],
+    topK: 2, minK: 1, scoreThreshold: 0.01,
+  });
+  assert.equal(ascii.facts[0].id, 'p', 'with no usable words the supplied score decides');
+}
+
+// 7. An explicit replaces wins over the local skip_duplicate shortcut.
+{
+  const r = await consolidateFacts({
+    incoming: [{ text: 'Lives in Seattle and likes rain', replaces: 'f-old' }],
+    existing: [{ id: 'f-old', text: 'Lives in Seattle and likes rain' }],
+  });
+  assert.equal(r.skipped.some((s) => s.reason === 'skip_duplicate'), false, 'explicit replacement is not skipped');
+  assert.equal(r.supersedes[0]?.replaces, 'f-old');
+}
 console.log('phase4 rerank/consolidate tests: passed');
