@@ -49,7 +49,7 @@ const frameLevel = (data) => {
  * the tools and what they returned), for the memory pass Classic runs when a conversation ends; only when he said
  * enough (MIN_LEARN_CHARS), and never when the app quits.
  */
-export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () => null, hangUpHint = '', newTurn = () => {}, log = () => {}, inkStarted = () => {}, onEnd = () => {}, holdMs = DRAW_HOLD_MS, cutIn = CUT_IN, echoGate = false, now = Date.now }) {
+export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () => null, hangUpHint = '', newTurn = () => {}, log = () => {}, inkStarted = () => {}, onEnd = () => {}, holdMs = DRAW_HOLD_MS, cutIn = CUT_IN, echoGate = false, vad = null, now = Date.now }) {
   let brain = null, call = 0, capturing = false, opening = false;
   let ready = false, pending = []; // ready: the call is up; pending: crops waiting for it
   let turn = null; // her reply on screen: { shown, speech }
@@ -57,6 +57,17 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   let speechId = null; // the reply audio playing now
   let playEnd = 0, wakeAfter = 0; // when her voice received so far ends playing; no wake opens a call before wakeAfter
   let cutId = null, loudMs = 0; // cutId: the reply he cut in on (its late audio is dropped); loudMs: how long he's been loud
+  // echoGate: true = cancel her echo locally by zero-filling while she speaks; false = AEC handles it, so the real
+  // mic frames go in (full duplex, barge-in works). A function is evaluated per frame (a live AEC/QoS decision).
+  const echoGateOn = () => (typeof echoGate === 'function' ? !!echoGate() : !!echoGate);
+  let micMuted = false; // Quick Mute: keep the call up but stop sending mic frames
+  let vadInfo = { speech: null, prob: 0 }; // optional VAD metadata from the helper (vadEvent / vad gate)
+  const vadAllows = () => {
+    if (typeof vad === 'function') return !!vad(vadInfo);
+    if (vad && typeof vad.enabled === 'function') return !!vad.enabled(vadInfo);
+    if (vadInfo.speech != null) return !!vadInfo.speech;
+    return true; // no VAD in play: pcm behaves exactly as it always did
+  };
   // draw in the call: its lines are said by her after the tool answers, so its overlay segments are held here (by
   // tool call id) and released when her voice after that answer starts. answered: the answer went out.
   const held = new Map(); // id → { segs: [ui message], answered, timer }
@@ -223,33 +234,46 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       if (me !== call) return b.stop(); // hung up (a mode switch, sleep) while it was being made
       opening = false;
       brain = b;
+      micMuted = false; vadInfo = { speech: null, prob: 0 };
       stats = newStats();
       messages = []; words = { user: { text: '', kept: 0 }, jarvis: { text: '', kept: 0 } };
       log('live_start', {});
       await b.start();
     },
     hangUp,
+    /** Quick Mute: silence the mic without ending the call. Returns the new state. */
+    setMuted(on) { micMuted = !!on; loudMs = 0; if (micMuted) ui({ kind: 'live', muted: true }); return micMuted; },
+    isMuted: () => micMuted,
+    /** Optional VAD metadata from the helper; never required for pcm(data) to keep working. */
+    vadEvent(speech, prob = 0) { vadInfo = { speech: !!speech, prob: Number(prob) || 0 }; return { ...vadInfo }; },
+    vadState: () => ({ ...vadInfo }),
     /** A problem outside the call itself (the helper's mic): hang up and show the card. */
     fail,
     pcm(data) {
-      if (!brain) return;
-      if (echoGate && (speechId || now() < playEnd + 450)) {
+      if (!brain || micMuted) return;
+      const gate = echoGateOn(); // dynamic: a function follows AEC state change to change mid-call
+      if (gate && (speechId || now() < playEnd + 450)) {
         const bytes = Buffer.from(String(data ?? ''), 'base64').length;
         if (bytes > 0) brain.pushAudio(Buffer.alloc(bytes).toString('base64'));
         loudMs = 0;
         return;
       }
+      // AEC is active (or she isn't talking): send the real mic frames, so a barge-in can be heard by Gemini.
       brain.pushAudio(data);
       const { rms, ms } = frameLevel(data);
       stats.ms += ms; stats.sq += rms * rms * ms; stats.peak = Math.max(stats.peak, rms);
-      if (!cutIn || !speechId) { loudMs = 0; return; }
+      if (!cutIn || !speechId || !vadAllows()) { loudMs = 0; return; }
       loudMs = rms >= cutIn.rms ? loudMs + ms : 0;
       if (loudMs < cutIn.holdMs) return;
-      // He's talking over her: stop her now; Gemini's `interrupted` follows and ends the turn.
+      // He's talking over her: fade her out smoothly now; Gemini's `interrupted` follows and ends the turn.
       loudMs = 0; cutId = speechId; speechId = null;
-      ui({ kind: 'speech', stop: true });
+      ui({ kind: 'speech', stop: true, fadeMs: 45 });
     },
-    pushImage(data, mimeType) { brain?.pushImage(data, mimeType); },
+    /** Pushes a picture into an open or connecting call, queueing until listening if still connecting (never opens a closed call). */
+    pushImage(data, mimeType) {
+      if (brain && ready) return brain.pushImage(data, mimeType);
+      if (brain || opening) pending.push([data, mimeType]);
+    },
     /** A crop for the call: straight in when it is up, held until it is listening while it connects, and it opens a call when there is none. */
     async look(data, mimeType) {
       pending.push([data, mimeType]);

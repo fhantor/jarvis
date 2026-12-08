@@ -1,7 +1,7 @@
 // What the model is told about each system, and which features each one gets. Run: npm test
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { canCircle, canSnap, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, highlightChord, highlightChords, samePair, seesPointer, writeChord, writeChords } from '../platform.mjs';
+import { canCircle, canSnap, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, highlightChord, highlightChords, samePair, seesPointer, writeChord, writeChords, VOICE_HOTKEY_SLOTS, voiceHotkeyDefaults, voiceHotkeys } from '../platform.mjs';
 
 const win = platformLine('win32', { arch: 'x64', release: '10.0.22631' });
 assert.match(win, /^Platform: Windows 11 on x64\./);
@@ -114,6 +114,29 @@ for (const p of ['darwin', 'win32']) {
     assert.ok(h === null || (!samePair(h, talk) && !samePair(h, write)), `${p}: never talk (${talk}) or type-to-ask (${write})`);
   }
 }
+// Always-on voice: five single-key slots per platform, all distinct and free of the existing shortcuts.
+{
+  for (const p of ['darwin', 'win32', 'linux']) {
+    const d = voiceHotkeyDefaults(p);
+    assert.deepEqual(Object.keys(d), VOICE_HOTKEY_SLOTS);
+    assert.equal(new Set(Object.values(d)).size, 5, `${p}: no two slots share a key`);
+    assert.deepEqual(voiceHotkeys(p), d, `${p}: a fresh config gets the defaults`);
+    assert.deepEqual(voiceHotkeys(p, d), d, `${p}: the defaults survive a save`);
+  }
+  assert.match(voiceHotkeyDefaults('win32').ptt, /^Control\+Shift\+/);
+  assert.match(voiceHotkeyDefaults('darwin').ptt, /^Control\+Alt\+/);
+  const d = voiceHotkeyDefaults('darwin');
+  assert.equal(voiceHotkeys('darwin', { ptt: 'F8', quickMute: 'option+command', emergencyAbort: 7 }).ptt, 'F8', 'F-keys are kept');
+  assert.equal(voiceHotkeys('darwin', { ptt: 'F8', quickMute: 'option+command', emergencyAbort: 7 }).quickMute, d.quickMute, 'a bare modifier pair is saved as talk, not as an accelerator');
+  assert.equal(voiceHotkeys('darwin', { ptt: 'F8', emergencyAbort: 7 }).emergencyAbort, d.emergencyAbort, 'a bad value falls back');
+  const dupe = voiceHotkeys('darwin', { ptt: d.liveToggle });
+  assert.equal(dupe.ptt, d.liveToggle, 'an explicitly saved key wins');
+  assert.equal(dupe.liveToggle, '', 'the default that would double-bind steps aside');
+  assert.equal(voiceHotkeys('darwin', { highlight: 'off' }).highlight, '', "'off' unbinds a slot");
+  assert.equal(voiceHotkeys('darwin', {}, [d.ptt]).ptt, '', 'a key reserved by the existing shortcuts never binds');
+  for (const p of ['darwin', 'win32', 'linux']) for (const v of Object.values(voiceHotkeys(p))) assert.ok(v === '' || /^(F([1-9]|1[0-2])|((Control|Alt|Shift|Command|Win|Super)\+)+[A-Za-z0-9]+)$/.test(v), `${p}: ${v} is a usable accelerator`);
+}
+
 console.log('platform tests: passed');
 
 // Regression (#65): the type-to-ask tap can be turned off, and then no pair is taken.

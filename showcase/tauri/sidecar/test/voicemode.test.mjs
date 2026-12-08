@@ -91,4 +91,38 @@ assert.match(rl, /\$\('gvoice'\)\.value = state\.liveVoice/);
 assert.match(guide, /if \(replies\.live\(\)\) \{ state\.liveVoice = v; send\(\{ type: 'ob_livevoice', voice: v \}\); \}/);
 assert.match(page, /<p class="lead" id="voice-lead">/);
 assert.match(src('../../../onboarding/onboarding.css'), /\.rows\[hidden\] \{ display: none; \}/, 'Live hides the mic rows (a grid ignores hidden)');
+// Always-on voice (Phase 2): the sidecar owns the settings and the IPC, the panel owns the controls.
+assert.match(side, /echoGateMode: 'auto'/);
+assert.match(side, /ambientGating: false/);
+assert.match(side, /hotkeys: voiceHotkeyDefaults\(process\.platform\)/);
+assert.match(side, /import \{ createAmbientGate \} from '\.\/ambient\.mjs'/);
+assert.match(side, /echoGate: \(\) => echoGateActive\(\)/, 'the live call follows the AEC decision per frame');
+assert.match(side, /cmd: 'duplex', aec: config\.echoGateMode !== 'on', vad: true/);
+assert.match(side, /!\(voiceCaps\.aec && voiceCaps\.loopback !== false\)/);
+assert.match(side, /cmd: 'hotkeys', slots: hotkeys\(\)/);
+assert.match(side, /m\.type === 'audio_caps'\) onAudioCaps\(m\)/);
+assert.match(side, /m\.type === 'vad'\) onVad\(m\)/);
+assert.match(side, /m\.type === 'hotkey'\) onHotkey\(m\)/);
+assert.match(side, /m\.type === 'abort'\) emergencyAbort\(\)/);
+assert.match(side, /ui\(\{ kind: 'speech', stop: true, fadeMs: 45 \}\)/, 'an abort uses the smooth cut');
+assert.match(side, /liveCall\.setMuted\(!liveCall\.isMuted\(\)\)/, 'Quick Mute toggles the call itself');
+assert.match(side, /ambientGate\.shouldRespond\(\{ transcript: text/);
+assert.match(panel, /picks\('Echo gate', \[\['auto', 'Auto \(AEC\)'\], \['on', 'Always gate'\], \['off', 'Full duplex'\]\]/);
+assert.match(panel, /toggle\('Ambient speech gating'/);
+assert.match(panel, /voiceSlotRows\(sc\.voiceSlots\)/);
+assert.match(panel, /vhotkey:\$\{id\}/);
+// A wake-word take is never filtered: onVoice forwards the flag, onSpoken passes it to the ambient gate.
+assert.ok(side.includes("onSpoken(m.text.trim(), m.area, { wakeWordUsed })"), 'a final voice take forwards wakeWordUsed');
+assert.ok(side.includes('onSpoken(text, m.area, { wakeWordUsed })'), 'a cloud STT take forwards wakeWordUsed');
+assert.ok(side.includes('wakeWordUsed: false, inCall: liveCall.open') || side.includes('wakeWordUsed, inCall: liveCall.open'), 'the gate sees wakeWordUsed');
+assert.ok(side.includes('wakeWordUsed, inCall: liveCall.open'), 'the gate gets the real flag, not a hard-coded false');
+// A circled area is user-initiated; idle/periodic frames are gated and skipped when there is nothing to see.
+assert.ok(side.includes("reason: 'voice_with_area'") && side.includes('userInitiated: true'), 'a circled area is never gated away');
+assert.ok(side.includes("reason: String(m.reason ?? 'idle_frame')") && side.includes('userInitiated: false'), 'an idle frame is not user-initiated');
+assert.ok(side.includes("m.type === 'idle_frame'") && side.includes("m.changed === true"), 'idle_frame events carry a changed flag');
+assert.ok(side.includes("onIdleFrame({ reason: 'idle_frame', changed: false, app, title })"), 'the periodic screen poll uses the idle gate');
+assert.ok(side.includes('if (d?.inspect === false) { logLine(\'idle_vision\', { skipped: true'), 'a rejected idle frame is never captured or sent');
+assert.ok(side.includes('if (!liveCall.open || !config.ambientGating) return;') && side.includes('liveCall.pushImage('), 'idle vision never reopens a closed call');
+assert.ok(side.includes("ui({ kind: 'hotkey', slot, pressed })") && side.includes('if (!pressed) return;'), 'Ptt release only updates the overlay');
+assert.ok(side.includes("if (slot === 'ptt') { interruptQuietly('ptt'); speech.stop();"), 'Ptt press clears her voice, the helper owns the mic');
 console.log('voice mode tests: passed');

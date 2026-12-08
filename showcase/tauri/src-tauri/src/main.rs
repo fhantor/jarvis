@@ -1827,6 +1827,10 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
             });
             WRITE_CHORD.store(write.unwrap_or(0), Ordering::Relaxed);
         }
+        // Always-on voice: the sidecar configures full-duplex AEC/VAD and the key-swallowing hotkey slots in
+        // the helper over the same stdin it already uses for talk/mics. The helper's replies come back as the
+        // audio_caps / vad / hotkey / abort lines forwarded by voice::live_line.
+        Some("voice_cmd") => to_voice(app, &voice::voice_cmd(&msg)),
         // Listen right away, hands-free (after an area snap: snap, then just talk).
         // wait: seconds the mic waits for words (auto-listen's setting, #44).
         Some("listen") => to_voice(app, &json!({ "cmd": "listen", "wait": msg.get("wait").cloned().unwrap_or(Value::Null) })),

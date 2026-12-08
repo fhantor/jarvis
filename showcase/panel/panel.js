@@ -929,6 +929,17 @@
   // Wayland: the commands to bind to keys in the desktop's settings (no app may hold its own shortcuts there).
   // A command shows only after copying it failed, so it can be copied by hand.
   const BIND_ROWS = [['talk', 'Talk to me'], ['summon', 'Show or hide me'], ['ask', 'Ask me'], ['list', 'Your list'], ['panel', 'This panel']];
+  // Full duplex: which side cancels my echo, the helper's live AEC/VAD state, and the opt-in ambient gate.
+  function duplexGroup() {
+    const caps = state.audioCaps ?? {}, vd = state.vad ?? {};
+    const aec = caps.aec == null ? 'unknown' : caps.aec ? 'on' : 'off';
+    const vad = caps.vad == null ? 'VAD unknown' : caps.vad ? (vd.speech ? 'Voice detected' : 'Listening') : 'VAD off';
+    return group('Full duplex', 'Talk over me the way you would over a person.', null,
+      picks('Echo gate', [['auto', 'Auto (AEC)'], ['on', 'Always gate'], ['off', 'Full duplex']], state.echoGateMode ?? 'auto', (x) => act(`echogate_${x}`), 'echogate',
+        { auto: 'Follow the helper: gate my echo only where there is no AEC.', on: 'Always cut my echo locally. Barge-in may take a moment.', off: 'Never gate: always send the real mic. Needs AEC.' }),
+      el('p', { className: 'why voice-badge', role: 'status', 'data-k': 'audio-badge', textContent: `AEC ${aec} · ${vad}` }),
+      toggle('Ambient speech gating', 'Only answer words that sound meant for me, not the TV or someone nearby.', !!state.ambientGating, () => act('ambientgating'), 'ambientgating'));
+  }
   // Talking to me, and when the mic opens without a key.
   function listeningPage() {
     const v = state.voice;
@@ -937,14 +948,14 @@
     const tabs = [['talking', 'Talking'], ['handsfree', 'Hands-free']], t = pageTab('listening', tabs);
     const head = el('div', { className: 'mhead' }, tabRow('Listening', 'listen-panel', tabs, t, (id) => { ui.tabs.listening = id; }));
     return [head, tabPanel('listen-panel', t, t === 'talking'
-      ? group(null, 'Speak instead of typing.', null,
+      ? [group(null, 'Speak instead of typing.', null,
         toggle('Voice control', v.download
           ? (v.download.status === 'downloading' ? `Downloading the voice model… ${v.download.pct}%` : v.download.status === 'error' ? 'The download failed' : `Needs a ${v.download.size} download`)
           : v.keys ? `Hold ${v.keys} to talk` : 'Press your talk shortcut to talk', v.on, () => act('voice'), 'voice'),
         v.download && v.download.status !== 'downloading' ? el('div', { className: 'links' }, link(v.download.status === 'error' ? 'Retry the download' : `Download (${v.download.size})`, () => act('voicedl'), { k: 'voicedl' })) : null,
         micPicker(v),
         v.mac ? toggle('Mute Mac while talking', 'Other sounds go quiet while you talk', v.mute, () => act('mutetalk'), 'mutetalk') : null,
-        (v.on || state.voiceMode === 'live') ? speakPicker(v) : null)
+        (v.on || state.voiceMode === 'live') ? speakPicker(v) : null), duplexGroup()]
       : group(null, 'When the mic opens without a key.', null,
         toggle('Auto-listen', needs(v.listenEvery ? 'Mic opens after every spoken reply.' : 'Mic opens when I ask you something.'), v.autoListen, () => act('autolisten'), 'autolisten'),
         v.autoListen && v.listenChoices ? el('div', { className: 'reveal', 'data-anim': 'listen-more' },
@@ -958,6 +969,22 @@
   }
   // The keys that work from anywhere. On Wayland no app may hold its own, so it lists the commands to bind instead.
   const SHORTCUT_LABELS = { talkKey: 'Custom talk key', summon: 'Show or hide me', snap: 'Ask about an area', list: 'Your list' };
+  const VOICE_SLOT_HINTS = {
+    ptt: 'Hold to talk without the talk keys.', liveToggle: 'Open or hang up a Live call.',
+    quickMute: 'Silence the mic while keeping the call up.', highlight: 'Circle something to show me.',
+    emergencyAbort: 'Stop me at once: the turn, my voice and any agents.',
+  };
+  // The five always-on voice slots. Change, then press the new keys (F1–F12 or Ctrl/Alt/Win + key); Clear unbinds.
+  function voiceSlotRows(slots) {
+    return slots.map(({ id, label, words, value }) => {
+      const which = `vhotkey:${id}`, rec = ui.rec === which;
+      return el('div', { className: `setting${rec ? ' recording' : ''}` },
+        el('span', {}, label, el('small', { className: 'cmd wrap', textContent: rec ? 'Press the new keys…' : words, 'aria-live': rec ? 'polite' : null, 'data-tip': VOICE_SLOT_HINTS[id] ?? null })),
+        el('span', { className: 'row-btns' },
+          value !== 'off' && !rec ? link('Clear', () => act(`${which}:off`), { k: `clear-${which}`, aria: `Unbind ${label.toLowerCase()}` }) : null,
+          link(rec ? 'Cancel' : 'Change', () => { ui.rec = rec ? null : which; render(`rec-${which}`); }, { k: `rec-${which}`, aria: rec ? `Stop changing ${label.toLowerCase()}` : `Change ${label.toLowerCase()}` })));
+    });
+  }
   function shortcutsPage() {
     const b = state.bind, sc = state.shortcuts, w = state.writeKeys;
     if (b) {
@@ -973,6 +1000,8 @@
           Object.fromEntries(sc.talk.pairs.map(([id, keys]) => [id, id === 'off'
             ? 'Disable modifier-key talk so those keys stay free for other apps. Use Custom talk key below instead.'
             : `Hold ${keys} to talk. If they’re your typing keys, the two swap.`])))) : null,
+      sc.voiceSlots?.length ? group('Always-on voice', 'Five keys I watch anywhere: talk, the live call, mute, highlight and Emergency Abort.', null,
+        voiceSlotRows(sc.voiceSlots)) : null,
       sc.highlight ? group('Highlight', 'Hold two keys and move the cursor round something to circle and show it to me.', null,
         sc.highlight.pairs
           ? picks('Highlight keys', [...sc.highlight.pairs, ['off', 'Off']], sc.highlight.value ?? 'off', (x) => act(`highlight:${x}`), 'highlight',
@@ -1330,7 +1359,8 @@
     const fnKey = /^F([1-9]|1[0-2])$/.test(e.code);
     if (!fnKey && !mods.some((x) => x !== 'Shift')) { note(state.os === 'mac' ? 'Hold Control, Option or Command too (or press F1–F12).' : 'Hold Ctrl, Alt or Win too (or press F1–F12).', true); return; }
     ui.rec = null;
-    act(`shortcut:${which}:${[...mods, e.code].join('+')}`);
+    const accel = [...mods, e.code].join('+');
+    act(which.startsWith('vhotkey:') ? `${which}:${accel}` : `shortcut:${which}:${accel}`);
     render(`rec-${which}`);
   }, true);
   // Radio groups: arrows move the choice, like the setup guide's.
@@ -1488,6 +1518,15 @@
       update: { available: new URLSearchParams(location.search).has('update') && new URLSearchParams(location.search).get('update') !== 'failed' ? '0.9.1' : null, installing: false, checking: false, result: null },
       intro: false,
     };
+    // Always-on voice: ?aec=off / ?vad=off show the badge's other states, ?ambient turns the gate on.
+    Object.assign(s, {
+      echoGateMode: 'auto', ambientGating: q.has('ambient'),
+      audioCaps: { aec: q.get('aec') !== 'off', loopback: true, vad: q.get('vad') !== 'off' },
+      vad: { speech: false, prob: 0 },
+      voiceHotkeys: { ptt: 'Control+Alt+KeyV', liveToggle: 'Control+Alt+KeyB', quickMute: 'Control+Alt+KeyM', highlight: 'Control+Alt+KeyH', emergencyAbort: 'Control+Alt+KeyX' },
+    });
+    const slotLabels = { ptt: 'Push to talk', liveToggle: 'Toggle live call', quickMute: 'Quick mute', highlight: 'Highlight / ink', emergencyAbort: 'Emergency abort' };
+    s.shortcuts.voiceSlots = Object.entries(s.voiceHotkeys).map(([id, accel]) => ({ id, label: slotLabels[id] ?? id, words: accel ? accel.replace(/Key([A-Z])/g, '$1').replace(/\+/g, ' + ') : 'Not set', value: accel || 'off' }));
     if (q.has('busy')) Object.assign(s, { busy: true, status: { state: 'busy', text: 'Reading notes.md' } });
     if (q.has('empty')) Object.assign(s, { recent: [], facts: [], commitments: [], jobs: [], skills: [], connections: [], usage: null });
     if (q.has('many')) {
@@ -1526,6 +1565,14 @@
       if (id.startsWith('size:')) { s.size = id.slice(5); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('tts:')) { s.tts = id.slice(4); s.studio = s.tts === 'voicestudio' ? STUDIO[q.get('studio')] ?? STUDIO.on : null; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('studiovoice:') && s.studio) { s.studio.voice = id.slice(12) === 'default' ? null : id.slice(12); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id.startsWith('echogate_')) { s.echoGateMode = id.slice(9); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id === 'ambientgating') { s.ambientGating = !s.ambientGating; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id.startsWith('vhotkey:')) {
+        const [, slot, accel] = id.split(':');
+        s.voiceHotkeys[slot] = accel === 'off' ? '' : accel;
+        s.shortcuts.voiceSlots = s.shortcuts.voiceSlots.map((v) => v.id === slot ? { ...v, value: s.voiceHotkeys[slot] || 'off', words: s.voiceHotkeys[slot] ? s.voiceHotkeys[slot].replace(/Key([A-Z])/g, '$1').replace(/\+/g, ' + ') : 'Not set' } : v);
+        setTimeout(() => window.__panel({ kind: 'state', state: s }), 120);
+      }
       if (id === 'secondbrainclear') { s.secondBrain = { saved: null, using: null, missing: false, found: [] }; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       // The Second brain page's checks and saves, answered with sample results (everything there, or to be made).
       const sbm = args.msg;

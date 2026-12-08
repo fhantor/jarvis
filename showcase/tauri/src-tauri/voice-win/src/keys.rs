@@ -7,6 +7,18 @@ pub const OPTION: u8 = 2;
 pub const SHIFT: u8 = 4;
 pub const COMMAND: u8 = 8;
 
+/// Which modifier bit a Win32 virtual key represents (used by the global hotkey hook to track modifier state).
+/// Left/right variants count alike; right Alt (AltGr) counts as Option for hotkeys, unlike for the talk chord.
+pub fn mod_from_vk(vk: u16) -> Option<u8> {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => Some(SHIFT),       // VK_SHIFT, VK_LSHIFT, VK_RSHIFT
+        0x11 | 0xA2 | 0xA3 => Some(CONTROL),     // VK_CONTROL, VK_LCONTROL, VK_RCONTROL
+        0x12 | 0xA4 | 0xA5 => Some(OPTION),      // VK_MENU, VK_LMENU, VK_RMENU
+        0x5B | 0x5C => Some(COMMAND),            // VK_LWIN, VK_RWIN
+        _ => None,
+    }
+}
+
 pub fn mask(names: &[String]) -> Option<u8> {
     let mut m = 0u8;
     for n in names {
@@ -181,6 +193,16 @@ pub use imp::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_keys_map_to_modifier_bits() {
+        assert_eq!(mod_from_vk(0x11), Some(CONTROL));
+        assert_eq!(mod_from_vk(0xA2), Some(CONTROL));
+        assert_eq!(mod_from_vk(0x10), Some(SHIFT));
+        assert_eq!(mod_from_vk(0xA5), Some(OPTION));
+        assert_eq!(mod_from_vk(0x5C), Some(COMMAND));
+        assert_eq!(mod_from_vk(b'M' as u16), None);
+    }
 
     #[test]
     fn chords_need_two_different_known_modifiers() {

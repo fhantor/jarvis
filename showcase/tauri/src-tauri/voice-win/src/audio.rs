@@ -2,13 +2,16 @@
 // both answer) or a WAV file played in real time (dev tests), both mixed down to mono 16 kHz for Parakeet and
 // metered for the listening animation.
 
+use crate::aec::DspPipeline;
+use crate::vad::VadDetector;
 use crate::{Ev, RATE};
 #[cfg(any(windows, target_os = "linux"))]
 use crate::log;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Mono, any rate in, 16 kHz out. Each output sample averages the input it covers (a box filter),
 /// which is enough anti-aliasing for speech.
@@ -46,7 +49,71 @@ impl Resampler {
     }
 }
 
-/// Where captured audio goes: the take buffer (16 kHz mono) and level events.
+/// The far-end (speaker) reference for echo cancellation: 16 kHz mono samples written by WASAPI loopback, or by
+/// the app's own playback ring through `feed_far`. Capped at a second so a stalled reader can't grow it forever.
+#[derive(Default)]
+pub struct FarEnd {
+    samples: Mutex<VecDeque<f32>>,
+    /// Whether any reference is available (system loopback or the app's own playback).
+    has_reference: AtomicBool,
+    /// True only while the genuine WASAPI loopback thread is running.
+    running: AtomicBool,
+}
+
+impl FarEnd {
+    const CAP: usize = RATE as usize;
+
+    pub fn push(&self, data: &[f32]) {
+        if data.is_empty() {
+            return;
+        }
+        let mut q = self.samples.lock().unwrap();
+        q.extend(data.iter().copied());
+        while q.len() > Self::CAP {
+            q.pop_front();
+        }
+        drop(q);
+        self.has_reference.store(true, Ordering::Relaxed);
+    }
+
+    /// Up to `n` reference samples, zero-padded when no loopback is feeding the ring.
+    pub fn take(&self, n: usize) -> Vec<f32> {
+        let mut q = self.samples.lock().unwrap();
+        (0..n).map(|_| q.pop_front().unwrap_or(0.0)).collect()
+    }
+
+    pub fn reference_available(&self) -> bool {
+        self.has_reference.load(Ordering::Relaxed)
+    }
+
+    /// Set by the WASAPI loopback thread once the capture client is started, and cleared when it stops.
+    pub fn set_running(&self, on: bool) {
+        self.running.store(on, Ordering::Relaxed);
+    }
+
+    pub fn clear(&self) {
+        self.samples.lock().unwrap().clear();
+        self.has_reference.store(false, Ordering::Relaxed);
+        self.running.store(false, Ordering::Relaxed);
+    }
+}
+
+static FAR_END: OnceLock<FarEnd> = OnceLock::new();
+pub fn far_end() -> &'static FarEnd {
+    FAR_END.get_or_init(FarEnd::default)
+}
+
+/// Feed internal playback into the reference ring when system loopback isn't available.
+pub fn feed_far(data: &[f32]) {
+    far_end().push(data);
+}
+
+/// Honest status: true only if a real WASAPI render loopback capture is running.
+pub fn loopback_active() -> bool {
+    far_end().running.load(Ordering::Relaxed)
+}
+
+/// Where captured audio goes: the take buffer (16 kHz mono), level events, and the full-duplex DSP chain.
 pub struct Sink {
     buf: Arc<Mutex<Vec<f32>>>,
     tx: Sender<Ev>,
@@ -54,11 +121,31 @@ pub struct Sink {
     channels: usize,
     mono: Vec<f32>,
     out: Vec<f32>,
+    dsp: Option<DspPipeline>,
+    vad: Option<VadDetector>,
 }
 
 impl Sink {
     pub fn new(buf: Arc<Mutex<Vec<f32>>>, tx: Sender<Ev>) -> Self {
-        Sink { buf, tx, resampler: None, channels: 1, mono: Vec::new(), out: Vec::new() }
+        Sink { buf, tx, resampler: None, channels: 1, mono: Vec::new(), out: Vec::new(), dsp: None, vad: None }
+    }
+
+    /// Enable/disable AEC + VAD for this stream. The voice model folder is where `silero_vad.onnx` is looked up.
+    pub fn set_duplex(&mut self, aec: bool, vad: bool, voice_dir: Option<&Path>) {
+        if !aec && !vad {
+            self.dsp = None;
+            self.vad = None;
+            return;
+        }
+        self.dsp = Some(DspPipeline::new(aec));
+        self.vad = vad.then(|| VadDetector::new(voice_dir));
+        if let Some(dsp) = self.dsp.as_mut() {
+            dsp.reset();
+        }
+    }
+
+    pub fn has_dsp(&self) -> bool {
+        self.dsp.is_some()
     }
 
     fn start(&mut self, rate: u32, channels: usize) {
@@ -74,14 +161,30 @@ impl Sink {
         if self.mono.is_empty() {
             return;
         }
-        let rms = (self.mono.iter().map(|s| s * s).sum::<f32>() / self.mono.len() as f32).sqrt();
-        // Same scale as the Mac helper: about -55 dB is silence, -15 dB is loud speech.
-        let level = ((20.0 * rms.max(1e-7).log10() as f64 + 55.0) / 40.0).clamp(0.0, 1.0);
+        let raw_rms = (self.mono.iter().map(|s| s * s).sum::<f32>() / self.mono.len() as f32).sqrt();
         self.out.clear();
         if let Some(r) = self.resampler.as_mut() {
             r.push(&self.mono, &mut self.out);
         }
-        self.buf.lock().unwrap().extend_from_slice(&self.out);
+        let (out, rms) = if let Some(dsp) = self.dsp.as_mut() {
+            let far = far_end().take(self.out.len());
+            let cleaned = dsp.process(&self.out, &far);
+            if let Some(vad) = self.vad.as_mut() {
+                if let Some((speech, prob)) = vad.process(&cleaned) {
+                    let _ = self.tx.send(Ev::Vad { speech, prob });
+                }
+            }
+            let rms = (cleaned.iter().map(|s| s * s).sum::<f32>() / cleaned.len().max(1) as f32).sqrt();
+            (cleaned, rms)
+        } else {
+            (std::mem::take(&mut self.out), raw_rms)
+        };
+        if out.is_empty() {
+            return;
+        }
+        // Same scale as the Mac helper: about -55 dB is silence, -15 dB is loud speech.
+        let level = ((20.0 * rms.max(1e-7).log10() as f64 + 55.0) / 40.0).clamp(0.0, 1.0);
+        self.buf.lock().unwrap().extend_from_slice(&out);
         let _ = self.tx.send(Ev::Level(level));
     }
 }
@@ -254,6 +357,336 @@ pub fn has_input() -> bool {
     false
 }
 
+/// Genuine WASAPI render loopback (Windows only). `cpal`'s `build_input_stream` on a render endpoint does not
+/// request `AUDCLNT_STREAMFLAGS_LOOPBACK`, so it cannot give the AEC a far-end reference. Here we walk the COM
+/// interfaces directly: MMDeviceEnumerator → default render endpoint → IAudioClient (shared, loopback) →
+/// IAudioCaptureClient, then downmix each packet to mono and resample it into `far_end()`. Every failure
+/// (headless machine, no render endpoint, no capture client) is handled as "no loopback" and reported honestly.
+#[cfg(windows)]
+mod wasapi_loopback {
+    use super::*;
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::sync::mpsc::{self, Sender};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+    use windows_sys::core::{GUID, HRESULT};
+    use windows_sys::Win32::Media::Audio::{
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, MMDeviceEnumerator, eConsole, eRender,
+    };
+    use windows_sys::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+    use windows_sys::Win32::System::Threading::Sleep;
+
+    // Interface IDs from the Windows SDK. windows-sys only ships the CLSID for MMDeviceEnumerator.
+    const IID_ENUMERATOR: GUID = GUID::from_u128(0xa95664d2_9614_4f35_a746_de8db63617e6);
+    const IID_CLIENT: GUID = GUID::from_u128(0x1cb9ad4c_dbfa_4c32_b178_c2f568a703b2);
+    const IID_CAPTURE: GUID = GUID::from_u128(0xc8adbd64_e71e_48a0_a4de_185c395cd317);
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+    const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+    const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+
+    #[repr(C)]
+    struct WaveFormatEx {
+        tag: u16,
+        channels: u16,
+        sample_rate: u32,
+        _avg_bytes: u32,
+        _block_align: u16,
+        bits: u16,
+        _size: u16,
+    }
+
+    #[repr(C)]
+    struct EnumeratorVtbl {
+        unknown: [usize; 3],
+        _enum_audio_endpoints: usize,
+        get_default_audio_endpoint: unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> HRESULT,
+    }
+    #[repr(C)]
+    struct DeviceVtbl {
+        unknown: [usize; 3],
+        activate: unsafe extern "system" fn(*mut c_void, *const GUID, u32, *mut c_void, *mut *mut c_void) -> HRESULT,
+    }
+    #[repr(C)]
+    struct ClientVtbl {
+        unknown: [usize; 3],
+        initialize: unsafe extern "system" fn(*mut c_void, i32, u32, i64, i64, *const c_void, *const GUID) -> HRESULT,
+        _get_buffer_size: usize,
+        _get_stream_latency: usize,
+        _get_current_padding: usize,
+        _is_format_supported: usize,
+        get_mix_format: unsafe extern "system" fn(*mut c_void, *mut *mut u8) -> HRESULT,
+        _get_device_period: usize,
+        start: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        stop: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        _reset: usize,
+        _set_event_handle: usize,
+        get_service: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    }
+    #[repr(C)]
+    struct CaptureVtbl {
+        unknown: [usize; 3],
+        get_buffer: unsafe extern "system" fn(
+            *mut c_void,
+            *mut *mut u8,
+            *mut u32,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        ) -> HRESULT,
+        release_buffer: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+        get_next_packet_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    }
+
+    /// A COM pointer points to a vtable pointer at offset zero.
+    unsafe fn vtbl<T>(obj: *mut c_void) -> &'static T {
+        &**(obj as *const *const T)
+    }
+
+    unsafe fn release(obj: *mut c_void) {
+        if obj.is_null() {
+            return;
+        }
+        let vt = &**(obj as *const *const windows_sys::core::IUnknown_Vtbl);
+        (vt.Release)(obj);
+    }
+
+    fn guid_eq(a: &GUID, b: &GUID) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+
+    fn failed(hr: HRESULT) -> bool {
+        hr < 0
+    }
+
+    static STOP: OnceLock<AtomicBool> = OnceLock::new();
+    static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+    fn stop_flag() -> &'static AtomicBool {
+        STOP.get_or_init(|| AtomicBool::new(false))
+    }
+
+    /// Set up COM and the loopback client. Returns the objects to the caller, which owns every release.
+    unsafe fn open(client_out: *mut *mut c_void, capture_out: *mut *mut c_void, fmt_out: *mut *mut u8) -> bool {
+        // This is a dedicated thread, so MTA initialisation either succeeds or loopback is unavailable.
+        if failed(CoInitializeEx(null(), COINIT_MULTITHREADED as u32)) {
+            return false;
+        }
+        let mut enumerator = null_mut();
+        if failed(CoCreateInstance(
+            &MMDeviceEnumerator,
+            null_mut(),
+            CLSCTX_ALL,
+            &IID_ENUMERATOR,
+            &mut enumerator,
+        )) || enumerator.is_null() {
+            CoUninitialize();
+            return false;
+        }
+        let mut device = null_mut();
+        let get = vtbl::<EnumeratorVtbl>(enumerator).get_default_audio_endpoint;
+        let hr = get(enumerator, eRender, eConsole, &mut device);
+        release(enumerator);
+        if failed(hr) || device.is_null() {
+            CoUninitialize();
+            return false;
+        }
+        let mut client = null_mut();
+        let activate = vtbl::<DeviceVtbl>(device).activate;
+        let hr = activate(device, &IID_CLIENT, CLSCTX_ALL, null_mut(), &mut client);
+        release(device);
+        if failed(hr) || client.is_null() {
+            CoUninitialize();
+            return false;
+        }
+        let mut fmt = null_mut();
+        let get_mix = vtbl::<ClientVtbl>(client).get_mix_format;
+        if failed(get_mix(client, &mut fmt)) || fmt.is_null() {
+            release(client);
+            CoUninitialize();
+            return false;
+        }
+        let cvt = vtbl::<ClientVtbl>(client);
+        if failed((cvt.initialize)(
+            client,
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            0,
+            0,
+            fmt as *const c_void,
+            null(),
+        )) {
+            CoTaskMemFree(fmt as *const c_void);
+            release(client);
+            CoUninitialize();
+            return false;
+        }
+        let mut capture = null_mut();
+        let service = vtbl::<ClientVtbl>(client).get_service;
+        if failed(service(client, &IID_CAPTURE, &mut capture)) || capture.is_null() {
+            CoTaskMemFree(fmt as *const c_void);
+            release(client);
+            CoUninitialize();
+            return false;
+        }
+        let start = vtbl::<ClientVtbl>(client).start;
+        if failed(start(client)) {
+            release(capture);
+            CoTaskMemFree(fmt as *const c_void);
+            release(client);
+            CoUninitialize();
+            return false;
+        }
+        *client_out = client; // kept alive for the whole capture
+        *capture_out = capture;
+        *fmt_out = fmt;
+        true
+    }
+
+    unsafe fn close(client: *mut c_void, capture: *mut c_void, fmt: *mut u8) {
+        if client.is_null() {
+            return; // `open` already cleaned up after a failed setup
+        }
+        let stop = vtbl::<ClientVtbl>(client).stop;
+        stop(client);
+        release(capture);
+        CoTaskMemFree(fmt as *const c_void);
+        release(client);
+        CoUninitialize();
+    }
+
+    fn capture_thread(ready: Sender<bool>) {
+        let (mut client, mut capture, mut fmt) = (null_mut(), null_mut(), null_mut());
+        // SAFETY: all COM pointers come from CoCreateInstance / Activate / GetService and are released in `close`.
+        let mut resampler = Resampler::new(0);
+        let mut mono = Vec::new();
+        let mut out = Vec::new();
+        let mut is_float = false;
+        let mut channels = 1usize;
+        let opened = unsafe {
+            if !open(&mut client, &mut capture, &mut fmt) {
+                false
+            } else {
+                let w = &*(fmt as *const WaveFormatEx);
+                channels = w.channels.max(1) as usize;
+                is_float = w.tag == WAVE_FORMAT_IEEE_FLOAT_TAG
+                    || (w.tag == WAVE_FORMAT_EXTENSIBLE_TAG && guid_eq(&*(fmt.add(24) as *const GUID), &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT));
+                resampler = Resampler::new(w.sample_rate);
+                true
+            }
+        };
+        if opened {
+            // Mark running *before* signalling `ready` so the caller's immediate `loopback_active()` query sees `true`.
+            far_end().set_running(true);
+        }
+        let _ = ready.send(opened);
+        if !opened {
+            return; // `open` released everything it created
+        }
+        log(&format!("WASAPI loopback on ({channels} ch, {})", if is_float { "float32" } else { "int16" }));
+        const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
+        while !stop_flag().load(Ordering::Relaxed) {
+            let cvt = unsafe { vtbl::<CaptureVtbl>(capture) };
+            let mut packets = 0u32;
+            if failed(unsafe { (cvt.get_next_packet_size)(capture, &mut packets) }) || packets == 0 {
+                unsafe { Sleep(10) };
+                continue;
+            }
+            while packets > 0 && !stop_flag().load(Ordering::Relaxed) {
+                let (mut data, mut frames, mut flags, mut device_pos, mut qpc_pos) = (null_mut(), 0u32, 0u32, 0u64, 0u64);
+                let hr = unsafe { (cvt.get_buffer)(capture, &mut data, &mut frames, &mut flags, &mut device_pos, &mut qpc_pos) };
+                if failed(hr) || frames == 0 {
+                    break;
+                }
+                let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                if !silent && data.is_null() {
+                    unsafe { (cvt.release_buffer)(capture, frames) };
+                    break;
+                }
+                mono.clear();
+                if silent {
+                    // WASAPI leaves the data buffer undefined (or null) on silent packets: push silence and still release.
+                    mono.resize(frames as usize, 0.0);
+                } else {
+                    let count = frames as usize * channels;
+                    // SAFETY: WASAPI guarantees `frames * channels` samples of the mix format in this buffer until
+                    // ReleaseBuffer when AUDCLNT_BUFFERFLAGS_SILENT is not set.
+                    unsafe {
+                        if is_float {
+                            let samples = std::slice::from_raw_parts(data as *const f32, count);
+                            mono.extend(samples.chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32));
+                        } else {
+                            let samples = std::slice::from_raw_parts(data as *const i16, count);
+                            mono.extend(samples.chunks(channels).map(|f| f.iter().map(|s| *s as f32 / 32768.0).sum::<f32>() / channels as f32));
+                        }
+                    }
+                }
+                out.clear();
+                resampler.push(&mono, &mut out);
+                far_end().push(&out);
+                unsafe { (cvt.release_buffer)(capture, frames) };
+                if failed(unsafe { (cvt.get_next_packet_size)(capture, &mut packets) }) {
+                    break;
+                }
+            }
+        }
+        far_end().set_running(false);
+        unsafe { close(client, capture, fmt) };
+        log("WASAPI loopback stopped");
+    }
+
+    /// Start genuine render loopback. Returns only once COM/IAudioClient setup has succeeded or failed.
+    pub fn start() -> bool {
+        if stop_flag().load(Ordering::Relaxed) || far_end().running.load(Ordering::Relaxed) {
+            return far_end().running.load(Ordering::Relaxed);
+        }
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || capture_thread(tx));
+        *THREAD.lock().unwrap() = Some(handle);
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(true) => true,
+            Ok(false) => {
+                log("WASAPI render loopback unavailable; the AEC uses the internal reference only");
+                false
+            }
+            Err(_) => {
+                stop_flag().store(true, Ordering::Relaxed);
+                log("WASAPI render loopback timed out");
+                false
+            }
+        }
+    }
+
+    pub fn stop() {
+        stop_flag().store(true, Ordering::Relaxed);
+        if let Some(h) = THREAD.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        far_end().set_running(false);
+        stop_flag().store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+pub fn start_loopback() -> bool {
+    wasapi_loopback::start()
+}
+
+#[cfg(windows)]
+pub fn stop_loopback() {
+    wasapi_loopback::stop();
+}
+
+#[cfg(not(windows))]
+pub fn start_loopback() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn stop_loopback() {}
+
 #[cfg(any(windows, target_os = "linux"))]
 pub fn open_mic(mut sink: Sink) -> Result<Source, MicError> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -320,6 +753,41 @@ pub fn open_mic(_sink: Sink) -> Result<Source, MicError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn far_end_ring_buffers_reference_and_caps_it() {
+        let fe = FarEnd::default();
+        assert!(!fe.reference_available());
+        assert_eq!(fe.take(2), vec![0.0, 0.0], "no loopback means silence, never a panic");
+        fe.push(&[0.1, 0.2, 0.3]);
+        assert!(fe.reference_available());
+        assert_eq!(fe.take(4), vec![0.1, 0.2, 0.3, 0.0]);
+        fe.clear();
+        assert!(!fe.reference_available());
+        assert!(fe.take(2).iter().all(|s| *s == 0.0));
+        // The global ring is the one the AEC actually reads (and the app's playback can feed).
+        feed_far(&[0.4]);
+        assert!(far_end().reference_available());
+        far_end().clear();
+        assert!(!far_end().reference_available());
+        // Feeding the ring is not the same as a live WASAPI loopback thread.
+        assert!(!loopback_active());
+    }
+
+    #[test]
+    fn sink_with_duplex_writes_cleaned_audio_and_levels() {
+        let (tx, rx) = mpsc::channel();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = Sink::new(buf.clone(), tx);
+        sink.start(RATE, 1);
+        sink.set_duplex(true, true, None);
+        assert!(sink.has_dsp());
+        let speech: Vec<f32> = (0..RATE as usize / 10).map(|i| 0.3 * (i as f32 * 0.08).sin()).collect();
+        sink.feed(&speech);
+        assert!(!buf.lock().unwrap().is_empty(), "cleaned audio reaches the take buffer");
+        assert!(rx.try_iter().any(|e| matches!(e, Ev::Level(_))));
+    }
 
     #[test]
     fn resamples_48k_to_16k_in_any_chunking() {

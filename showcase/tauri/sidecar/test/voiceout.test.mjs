@@ -9,15 +9,20 @@ const src = fs.readFileSync(new URL('../../../jarvis/voice-out.js', import.meta.
 const chunk = Buffer.alloc(4410 * 2).toString('base64'); // 0.1 s at 44.1 kHz
 // A player with its own clock; starts: when each chunk was scheduled to play.
 function player(linux) {
-  const clock = { t: 0 }, starts = [];
+  const clock = { t: 0 }, starts = [], ramps = [], stops = [], gains = [];
   class AudioContext {
     constructor() { this.state = 'running'; this.destination = {}; }
     get currentTime() { return clock.t; }
     resume() {}
-    createGain() { return { gain: { value: 1, cancelScheduledValues: noop, setValueAtTime: noop, linearRampToValueAtTime: noop }, connect: noop }; }
+    createGain() {
+      const id = gains.length + 1;
+      const gain = { value: 1, cancelScheduledValues: noop, setValueAtTime: (v) => { gain.value = v; }, linearRampToValueAtTime: (v, at) => ramps.push({ v, at, gain: id }) };
+      gains.push(gain);
+      return { gain, connect: noop, disconnect: noop };
+    }
     createAnalyser() { return { connect: noop, getFloatTimeDomainData: noop }; }
     createBuffer(_c, n, rate) { return { duration: n / rate, getChannelData: () => new Float32Array(n) }; }
-    createBufferSource() { return { connect: noop, stop: noop, start(at) { starts.push({ at, d: this.buffer.duration }); } }; }
+    createBufferSource() { return { connect: noop, stop(at) { stops.push(at); }, start(at) { starts.push({ at, d: this.buffer.duration }); } }; }
   }
   const window = { Jarvis: {}, ...(linux ? { JARVIS_LINUX: 'x11' } : {}) };
   vm.runInNewContext(src, { window, AudioContext, Float32Array, Math, Set, atob: (s) => Buffer.from(s, 'base64').toString('latin1') });
@@ -25,7 +30,7 @@ function player(linux) {
   const at = (t, id) => { clock.t = t; out.handle({ id, rate: 44100, pcm: chunk }); return starts.at(-1).at - t; };
   // Silence between chunks, from the nth one on.
   const gaps = (from) => { let g = 0; for (let i = from + 1; i < starts.length; i++) g += Math.max(0, starts[i].at - (starts[i - 1].at + starts[i - 1].d)); return g; };
-  return { out, at, gaps, starts };
+  return { out, at, gaps, starts, ramps, stops, clock, gains };
 }
 const bursty = (p, id, t0) => { for (let i = 0; i < 40; i++) p.at(t0 + i * 0.1 + (i % 2 ? 0.25 : 0), id); };
 
@@ -57,5 +62,37 @@ const bursty = (p, id, t0) => { for (let i = 0; i < 40; i++) p.at(t0 + i * 0.1 +
     end = want + 0.1;
   }
   assert.equal(p.out.lead(), 0.12);
+}
+{ // A stop fades the shared gain to 0 before the sources are cut: no click on a barge-in.
+  const p = player(false);
+  p.clock.t = 0; p.at(0, 'fade');
+  p.clock.t = 1; p.out.handle({ stop: true });
+  const fade = p.ramps.at(-1);
+  assert.equal(fade.v, 0, 'the ramp ends at silence');
+  assert.ok(fade.at >= 1.04 && fade.at <= 1.06, `a 40–60 ms fade (${(fade.at - 1) * 1000} ms)`);
+  assert.ok(p.stops.length >= 1 && p.stops.at(-1) >= fade.at, 'the source is stopped after the gain reached zero');
+  assert.ok(p.out.finished('fade'), 'the stopped reply is over');
+}
+{ // A 45 ms cut-in (livecall) uses the requested ramp, still clamped to the safe window.
+  const p = player(false);
+  p.clock.t = 0; p.at(0, 'cut');
+  p.clock.t = 2; p.out.handle({ stop: true, fadeMs: 45 });
+  assert.ok(Math.abs(p.ramps.at(-1).at - 2.045) < 1e-9, `45 ms ramp (${(p.ramps.at(-1).at - 2) * 1000} ms)`);
+  const q = player(false);
+  q.clock.t = 0; q.at(0, 'long');
+  q.clock.t = 3; q.out.handle({ stop: true, fadeMs: 5000 });
+  assert.ok(q.ramps.at(-1).at <= 3.06, 'a wild fadeMs is clamped, never a drawn-out tail');
+}
+{ // Replacing a reply: a's gain fades out on its own node while b fades in on a fresh one.
+  const p = player(false);
+  p.clock.t = 0; p.at(0, 'a');
+  p.clock.t = 1; p.at(1, 'b');
+  const a = p.ramps.filter((r) => r.gain === 1), b = p.ramps.filter((r) => r.gain === 2);
+  assert.equal(p.gains.length, 2, 'one gain per reply, not a shared one');
+  assert.ok(a.some((r) => r.v === 0 && Math.abs(r.at - 1.05) < 1e-9), `a ramps to 0 over 50 ms: ${JSON.stringify(a)}`);
+  assert.ok(!a.some((r) => r.v === 1 && r.at >= 1), 'a is never brought back to full level');
+  assert.ok(b.some((r) => r.v === 1 && Math.abs(r.at - 1.03) < 1e-9), `b fades in on its own gain: ${JSON.stringify(b)}`);
+  assert.ok(p.stops.some((at) => Math.abs(at - 1.055) < 1e-9), "a's sources stop after its ramp");
+  assert.ok(!p.out.finished('b'), 'the new reply is still playing');
 }
 console.log('voiceout tests: passed');

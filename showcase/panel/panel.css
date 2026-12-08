@@ -305,6 +305,8 @@ html, body { height: 100%; background: transparent; }
 /* Why pick a choice: one line under it, quieter than the setting it explains. */
 .why { margin: -2px 0 0; font-size: var(--t-small); line-height: 1.4; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .why.late { color: var(--danger); }
+/* The helper's live AEC/VAD badge under the echo-gate pick: quiet until it reports something. */
+.voice-badge { width: fit-content; max-width: 100%; padding: 3px 8px; border: 1px solid var(--line); font-family: var(--mono); color: var(--ink-2); white-space: normal; }
 /* A longer hint (a setting's small line, or a whole sentence under a choice) wraps instead of cutting off. */
 .why.wrap, .setting > span small.wrap { white-space: normal; }
 .setting small.bad { color: var(--danger); white-space: normal; }

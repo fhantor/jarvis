@@ -36,6 +36,7 @@ import { saveCardImage } from './cardimage.mjs';
 import { cleanWakeName, wakeName } from './wakename.mjs';
 import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, LIVE_MODELS, liveModelOf, liveVoiceOf, setLiveModel, setLiveVoice, setVoiceMode, voiceModeOf } from './voicemode.mjs';
 import { cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
+import { createAmbientGate } from './ambient.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream, ThoughtFilter } from './reply.mjs';
@@ -58,7 +59,7 @@ import { GEMINI_CHOICES, GEMINI_DEFAULT_VOICE, GEMINI_LOOK_VOICES, GEMINI_MODEL,
 import { createSecrets, retryLoad, runInput } from './secrets.mjs';
 import { showTrayIcon } from './wintray.mjs';
 import { createActivity } from './activity.mjs';
-import { canCircle, canSnap, cleanMics, highlightChord, highlightChords, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
+import { canCircle, canSnap, cleanMics, highlightChord, highlightChords, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords, VOICE_HOTKEY_SLOTS, voiceHotkeyDefaults, voiceHotkeys } from './platform.mjs';
 import { openAuth, accountKeys, fallbackModel, keyCards, keyKinds, seesImages, signInCards } from './providers.mjs';
 import { OLLAMA, PROVIDER_PRESETS, connectLocal, contextNote, createGatewayFetch, downNote, forgetLocal, isSmallModel, newServer, noModelsNote, serverFor, serverList, syncLocal as syncServers, withWindow } from './local.mjs';
 import { createDecisionLayer, DECISION_MODEL } from './decision.mjs';
@@ -160,6 +161,10 @@ const DEFAULTS = {
   clickConfidenceThreshold: 0.75, // below this, a click is highlighted and confirmed instead of taken
   safetyBlockThreshold: 0.70, // at or above it, a risky action needs an explicit yes even with Skip Allow on
   ambientSpeechThreshold: 0.65, // confidence needed to treat overheard speech as a request
+  echoGateMode: 'auto', // 'auto': the audio helper's AEC decides; 'on': gate her echo locally; 'off': full-duplex barge-in
+  ambientGating: false, // opt-in: filter overheard words through the decision layer before treating them as a request
+  ambientVisionThreshold: 0.65, // confidence needed before an idle screen is captured
+  hotkeys: voiceHotkeyDefaults(process.platform), // five always-on voice slots (single accelerators, not talk pairs)
   pointAndSpeak: false, // add the words/control under the pointer to the request (Point & Speak)
   postClickVerify: false, // check a compact noul after a mark click that changed nothing on screen
   cdpPort: 9222, // local Chrome/Edge DevTools port for the browser bridge (JARVIS_CDP_PORT overrides)
@@ -222,6 +227,9 @@ let shellInfo = null; // resolves the shell's reply to it: screens, tray, panel,
   if (saved && typeof saved === 'object' && !Array.isArray(saved)) config = { ...DEFAULTS, ...saved };
   // A look that's gone (the old blob or the anime girl) is JARVIS now.
   if (!LOOKS.some(([id]) => id === config.look)) config.look = DEFAULT_LOOK;
+  // Always-on voice: a config from before these settings, or hand-edited slots, gets validated defaults.
+  if (!['auto', 'on', 'off'].includes(config.echoGateMode)) config.echoGateMode = 'auto';
+  config.hotkeys = voiceHotkeys(process.platform, config.hotkeys, reservedVoiceKeys());
   // Before voices were per look: the one picked becomes the current look's.
   for (const [one, each] of [['geminiVoice', 'geminiVoices'], ['studioVoice', 'studioVoices']]) {
     if (!(one in config)) continue;
@@ -429,6 +437,17 @@ const saveKeys = (k, explicitHighlight = false) => {
   saveConfig(); sendKeys(); menu();
 };
 const sendKeys = () => send({ type: 'keybinds', ...keys(), write: HOTKEYS_OK ? keys().write : undefined });
+// The five always-on voice slots: validated on every read, and never given a key an existing shortcut already uses.
+// On Wayland no app may hold global keys, so all five are bound in the desktop's settings instead (all '').
+function reservedVoiceKeys() {
+  const k = { ...DEFAULT_KEYS, ...(config.keys ?? {}) };
+  return [k.summon, k.snap, k.list, k.talkKey].filter(Boolean);
+}
+const hotkeys = () => (HOTKEYS_OK ? voiceHotkeys(process.platform, config.hotkeys, reservedVoiceKeys())
+  : Object.fromEntries(VOICE_HOTKEY_SLOTS.map((s) => [s, ''])));
+const HOTKEY_SLOT_OF = { ptt: 'ptt', live_toggle: 'liveToggle', mute: 'quickMute', highlight: 'highlight', abort: 'emergencyAbort' };
+const HOTKEY_LABELS = { ptt: 'Push to talk', liveToggle: 'Toggle live call', quickMute: 'Quick mute', highlight: 'Highlight / ink', emergencyAbort: 'Emergency abort' };
+const voiceSlotWords = (accel) => (!accel ? 'Not set' : accel.replace(/Key([A-Z])/g, '$1').replace(/Digit(\d)/g, '$1').replace(/\+/g, ' + '));
 // How to talk, in a sentence: hold the keys, press a custom talk key, or on Wayland press the bound command.
 const talkHow = () => (!HOTKEYS_OK ? 'Press your talk shortcut' : keys().talk ? `Hold ${talkWords().replace('+', ' and ')}` : keys().talkKey ? `Press ${keyWords(keys().talkKey)}` : 'Set a talk shortcut in Shortcuts');
 const talkHowLong = () => (!HOTKEYS_OK ? 'Press your talk shortcut, talk, then press it again (or just pause)' : keys().talk ? `${talkHow()} while you talk` : `${talkHow()}, talk, then press it again (or pause)`);
@@ -742,6 +761,16 @@ const decisionLayer = createDecisionLayer({
   model: () => config.decisionModel ?? DECISION_MODEL,
   getKey: decisionKey,
 });
+// Ambient speech gating is opt-in (off by default, so Classic and Live behave exactly as before). The gate is
+// rebuilt when the setting or its threshold changes; with enabled:false it passes every line straight through.
+const makeAmbientGate = () => createAmbientGate({
+  decision: decisionLayer,
+  speechThreshold: config.ambientSpeechThreshold,
+  visionThreshold: config.ambientVisionThreshold,
+  enabled: !!config.ambientGating,
+});
+let ambientGate = makeAmbientGate();
+const refreshAmbientGate = () => { ambientGate = makeAmbientGate(); };
 // Layer A/B: one CDP bridge per sidecar and one ephemeral mark set, shared by the chat's tools.
 const browserBridge = createBrowserBridge({ port: () => config.cdpPort ?? process.env.JARVIS_CDP_PORT ?? 9222, urlGuard: guardFetch });
 const guiMarks = createSom({ bridge: browserBridge });
@@ -1535,6 +1564,19 @@ async function refreshCursorContext() {
   }
   return lastCursorContext;
 }
+// Always-on voice: what the audio helper reports, and the live echo gate. AEC (the helper's own cancellation)
+// means her own voice can reach Gemini for barge-in, so the local zero-fill gate is off; without AEC it is on.
+let voiceCaps = { aec: null, loopback: null, vad: null };
+let vadInfo = { speech: false, prob: 0 };
+const echoGateActive = () => {
+  const mode = ['auto', 'on', 'off'].includes(config.echoGateMode) ? config.echoGateMode : 'auto';
+  if (mode === 'on') return true;
+  if (mode === 'off') return false;
+  if (voiceCaps.aec == null) return !MAC; // before the helper reports: the old per-platform behaviour
+  return !(voiceCaps.aec && voiceCaps.loopback !== false);
+};
+const sendDuplex = () => send({ type: 'voice_cmd', cmd: 'duplex', aec: config.echoGateMode !== 'on', vad: true });
+const sendHotkeys = () => send({ type: 'voice_cmd', cmd: 'hotkeys', slots: hotkeys() });
 const liveCall = createLiveCall({
   makeBrain: async (emit) => {
     await refreshCursorContext();
@@ -1548,7 +1590,7 @@ const liveCall = createLiveCall({
   log: logLine,
   inkStarted: (id, seg) => ink.started(id, seg),
   cutIn: MAC ? undefined : null,
-  echoGate: !MAC,
+  echoGate: () => echoGateActive(),
   // A hung-up call gets the memory pass a Classic conversation gets when it ends (logged as memory, why live_<how>).
   onEnd: (messages, why) => memoryPass({ id: 'live', messages }, `live_${why}`),
 });
@@ -2418,6 +2460,8 @@ function panelState() {
         ...['summon', ...(SNAP_OK ? ['snap'] : []), 'list'].map((w) => ({ id: w, words: keyWords(keys()[w]) })),
       ],
       highlight: CIRCLE_OK ? highlightKeys() : null,
+      // The five always-on voice slots, Change then press the new keys (or Clear to unbind one).
+      voiceSlots: VOICE_HOTKEY_SLOTS.map((s) => ({ id: s, label: HOTKEY_LABELS[s], words: voiceSlotWords(hotkeys()[s]), value: hotkeys()[s] || 'off' })),
     } : null,
     // The Shortcuts page's type-to-ask pick: the pairs talk isn't using, or off.
     writeKeys: HOTKEYS_OK ? { value: keys().write ? sortMods(keys().write).join('+') : 'off',
@@ -2456,6 +2500,10 @@ function panelState() {
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
     voiceMode: voiceModeOf(config), liveModel: liveModelOf(config), liveModels: LIVE_MODELS, replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
+    // Always-on voice: the echo-gate mode, the helper's audio caps/VAD badge, ambient gating and the five slots.
+    echoGateMode: ['auto', 'on', 'off'].includes(config.echoGateMode) ? config.echoGateMode : 'auto',
+    ambientGating: !!config.ambientGating,
+    audioCaps: { ...voiceCaps }, vad: { ...vadInfo }, voiceHotkeys: hotkeys(),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
     geminiModel: config.geminiModel, geminiModels: GEMINI_CHOICES,
@@ -2541,6 +2589,67 @@ const PRIVACY = { microphone: 'Privacy_Microphone', speech: 'Privacy_SpeechRecog
 // The mics the voice helper last listed (asked whenever the panel opens), and the pick sent to it ('' is automatic).
 let mics = { list: [], auto: '' };
 const micPick = () => send({ type: 'voice_mic', id: config.mic ?? '' });
+
+// ---- always-on voice events from the shell/voice helper ----
+function onAudioCaps(m) {
+  voiceCaps = {
+    aec: m.aec == null ? null : !!m.aec,
+    loopback: m.loopback == null ? null : !!m.loopback,
+    vad: m.vad == null ? null : !!m.vad,
+  };
+  logLine('audio_caps', voiceCaps);
+  if (config.echoGateMode === 'on' && voiceCaps.aec) sendDuplex();
+  panel(); // the AEC/VAD badge on the Listening page follows the helper
+}
+function onVad(m) {
+  const was = vadInfo.speech;
+  vadInfo = { speech: !!m.speech, prob: Number.isFinite(Number(m.prob)) ? Number(m.prob) : 0 };
+  liveCall.vadEvent(vadInfo.speech, vadInfo.prob);
+  if (was !== vadInfo.speech) panel(); // a badge change, not every frame
+}
+// One place for the talk key, the panel and the voice helper's live_toggle slot to open/hang up a call.
+function toggleLiveCall() {
+  if (voiceModeOf(config) !== 'live') return;
+  if (!liveCall.open) { interruptQuietly('live'); speech.stop(); }
+  liveCall.toggle().catch((e) => console.error('live', e));
+}
+function onHotkey(m) {
+  const from = String(m.slot ?? ''), slot = HOTKEY_SLOT_OF[from];
+  if (!slot) return;
+  const pressed = m.pressed !== false;
+  logLine('hotkey', { slot, pressed });
+  ui({ kind: 'hotkey', slot, pressed });
+  // Ptt is a hold the voice helper drives: on press we only move her voice out of the way and warm TTS; on
+  // release nothing here starts or stops listening (that would fight the helper) — only the overlay updates.
+  if (!pressed) return;
+  if (slot === 'ptt') { interruptQuietly('ptt'); speech.stop(); if (VOICE_ON()) speech.prewarm(); }
+  else if (slot === 'liveToggle') toggleLiveCall();
+  else if (slot === 'quickMute') {
+    const muted = liveCall.setMuted(!liveCall.isMuted());
+    if (!muted) ui({ kind: 'live', muted: false });
+    say(muted ? 'Muted.' : 'Mic back on.', 'calm');
+    panel();
+  } else if (slot === 'emergencyAbort') emergencyAbort();
+}
+// Emergency Abort: everything that can make noise or keep working is cancelled synchronously, before any await.
+// Budget: under 150 ms from the key press to the last cancel here (the network cut follows as fast as it can).
+function emergencyAbort() {
+  const at = Date.now();
+  const wasBusy = busy;
+  if (wasBusy) logLine('stopped', { by: 'abort' });
+  quiet = true;
+  controller?.abort(); // the model's turn, and every tool call on its signal
+  speech.stop(); // cancels the TTS request
+  ui({ kind: 'speech', stop: true, fadeMs: 45 }); // the 45 ms ramp in voice-out.js (no click)
+  liveCall.hangUp('abort');
+  ui({ kind: 'abort' }); // clear overlays in this same tick
+  ui({ kind: 'live', state: 'closed', muted: false });
+  ink.stop(wasBusy);
+  agents.stopAll?.(); hands?.stopAll?.();
+  endIntro();
+  panel(); menu();
+  logLine('abort', { ms: Date.now() - at });
+}
 function onVoice(m) {
   if (m.type === 'voice_state') { voiceBusy = m.state === 'listening' || m.state === 'processing'; stir(); }
   if (m.type === 'voice_state' && m.state === 'listening') { interruptQuietly('listening'); speech.stop(); warmUp(); if (VOICE_ON()) speech.prewarm(); } // talking over it stops it
@@ -2548,14 +2657,17 @@ function onVoice(m) {
   else if (m.type === 'voice' && m.text?.trim()) {
     // Key release to the words arriving (mic tail and the recogniser finishing), to see what that step costs.
     if (typeof m.ms === 'number') logLine('voice_final', { ms: m.ms, via: String(m.via ?? ''), chars: m.text.trim().length });
-    onSpoken(m.text.trim(), m.area);
+    // A wake-word take is already addressed to me: the ambient gate must never throw it away.
+    const wakeWordUsed = !!(m.wake || m.via === 'wake' || m.via === 'wakeword');
+    onSpoken(m.text.trim(), m.area, { wakeWordUsed });
   }
   else if (m.type === 'voice_audio_take' && typeof m.pcm === 'string') {
     (async () => {
       const [key] = await voiceKey('gemini').catch(() => [null]);
       if (!key) return say('Bengali voice recognition in Classic mode needs a Gemini API key. Add one on the Model or Speaking page.', 'concerned');
       const text = await transcribeWithGemini({ pcmBase64: m.pcm, rate: m.rate || 16_000, key, lang: speechLangId() });
-      if (text) onSpoken(text, m.area);
+      const wakeWordUsed = !!(m.wake || m.via === 'wake' || m.via === 'wakeword');
+      if (text) onSpoken(text, m.area, { wakeWordUsed });
       else say("I heard you but couldn't make out the words. Try again a little closer to the mic?", 'concerned');
     })().catch((e) => {
       const p = problem('hearing', e);
@@ -2563,7 +2675,7 @@ function onVoice(m) {
     });
   }
   else if (m.type === 'voice_state' && m.state === 'idle' && snap?.waitingVoice) snap.waitingVoice = false;
-  else if (m.type === 'voice_ready') { micPick(); liveCall.hangUp('helper'); voiceConfig(); } // a restarted helper has no call mic and none of the settings (the live mode among them)
+  else if (m.type === 'voice_ready') { micPick(); liveCall.hangUp('helper'); voiceConfig(); sendHotkeys(); sendDuplex(); } // a restarted helper has no call mic and none of the settings (the live mode among them)
   else if (m.type === 'voice_mics') { mics = cleanMics(m); panel(); }
   else if (m.type === 'voice_lang') { langInfo = { id: String(m.id ?? ''), engine: String(m.engine ?? ''), online: !!m.online }; logLine('speech_lang', langInfo); panel(); }
   else if (m.type === 'voice_error') {
@@ -2743,6 +2855,25 @@ async function onMenu(id, via) {
   else if (id.startsWith('size:') && SIZES.some(([s]) => s === id.slice(5))) { config.size = id.slice(5); saveConfig(); ui({ kind: 'size', size: config.size }); menu(); }
   else if (id.startsWith('look:')) setLook(id.slice(5));
   else if (/^voicemode_(classic|live)$/.test(id)) switchVoiceMode(id.slice(10));
+  // Always-on voice: the echo gate, ambient speech gating and the five global slots (Speaking / Shortcuts pages).
+  else if (/^echogate_(auto|on|off)$/.test(id)) {
+    config.echoGateMode = id.slice(9); saveConfig(); sendDuplex(); menu();
+  }
+  else if (id === 'ambientgating') {
+    config.ambientGating = !config.ambientGating; refreshAmbientGate(); saveConfig(); menu();
+    say(config.ambientGating ? 'Ambient gating on: I’ll only answer when the words sound meant for me.' : 'Ambient gating off: I’ll treat what I hear as a request.', 'calm');
+  }
+  else if ((id.startsWith('hotkey:') || id.startsWith('vhotkey:')) && HOTKEYS_OK) {
+    const [, slot, ...rest] = id.split(':');
+    if (!VOICE_HOTKEY_SLOTS.includes(slot)) return;
+    const accel = rest.join(':') || 'off';
+    config.hotkeys = { ...config.hotkeys, [slot]: accel };
+    const valid = hotkeys();
+    if (accel !== 'off' && valid[slot] !== accel) panelNote('That key is already used here, so I kept the default.', true);
+    // Persist an unbound slot as 'off' so a restart doesn't bring its default back.
+    config.hotkeys = Object.fromEntries(VOICE_HOTKEY_SLOTS.map((s) => [s, valid[s] || 'off']));
+    saveConfig(); sendHotkeys(); menu();
+  }
   else if (id.startsWith('livemodel:')) {
     if (setLiveModel(config, id.slice(10))) { liveCall.hangUp('switch'); saveConfig(); menu(); }
   }
@@ -2937,18 +3068,64 @@ async function onHighlight(area) {
   } finally { snapping = false; fs.unlink(file).catch(() => {}); }
 }
 // Words said while the talk or highlight keys were held, maybe with an area circled with the highlight keys.
-async function onSpoken(text, area) {
-  if (!area?.file) return enqueue(text, { interrupt: true, image: takeSnap(), byVoice: true });
+// A wake-word take (wakeWordUsed) is always a request; an area the user circled is always worth inspecting.
+async function onSpoken(text, area, { wakeWordUsed = false } = {}) {
+  let app = '';
+  if (config.ambientGating) {
+    try { app = String((await frontData?.())?.app ?? ''); } catch { /* no helper, no app name */ }
+    const d = await ambientGate.shouldRespond({ transcript: text, source: area?.file ? 'highlight' : 'voice', wakeWordUsed, inCall: liveCall.open, app });
+    logLine('ambient_speech', { respond: d?.respond !== false, confidence: d?.confidence ?? null, reason: d?.reason ?? '' });
+    if (d?.respond === false) return; // overheard TV/another person: never becomes a request
+  }
+  let useArea = area;
+  if (useArea?.file && config.ambientGating) {
+    const v = await ambientGate.shouldInspectVision({ reason: 'voice_with_area', changed: true, app, hasActiveTask: busy, userInitiated: true });
+    if (v?.inspect === false) useArea = null;
+  }
+  if (!useArea?.file) return enqueue(text, { interrupt: true, image: takeSnap(), byVoice: true });
   try {
-    await fitImage(area.file);
-    const image = await imageBlock(area.file, 'image/png');
+    await fitImage(useArea.file);
+    const image = await imageBlock(useArea.file, 'image/png');
     takeSnap(); // the drawing replaces an older ⌃⌥A snap
-    enqueue(text, { interrupt: true, image, note: describeMarks(area.strokes, area.rect), byVoice: true });
+    enqueue(text, { interrupt: true, image, note: describeMarks(useArea.strokes, useArea.rect), byVoice: true });
   } catch {
-    fs.unlink(area.file).catch(() => {});
+    fs.unlink(useArea.file).catch(() => {});
     enqueue(text, { interrupt: true, image: takeSnap(), byVoice: true });
   }
 }
+// Idle/periodic vision in a Live call: capture and send a screen frame only when the ambient gate says it could
+// help. A frame the user circled is user-initiated (onSpoken's shouldInspectVision) and is never gated here.
+let lastIdleFrame = null, idleVisionInFlight = false;
+async function onIdleFrame(m = {}) {
+  if (!config.ambientGating || !liveCall.open || busy || intro || onboarding || idleVisionInFlight || !HANDS_OK) return;
+  const app = String(m.app ?? ''), title = String(m.title ?? '');
+  const changed = m.changed === true || !lastIdleFrame || lastIdleFrame.app !== app || lastIdleFrame.title !== title;
+  lastIdleFrame = { app, title, at: Date.now() };
+  const d = await ambientGate.shouldInspectVision({ reason: String(m.reason ?? 'idle_frame'), changed, app, hasActiveTask: busy, userInitiated: false });
+  if (d?.inspect === false) { logLine('idle_vision', { skipped: true, reason: d?.reason ?? '' }); return; }
+  if (!liveCall.open || !config.ambientGating) return; // user hung up while the decision ran: never reopen a closed call
+  idleVisionInFlight = true;
+  const file = path.join(os.tmpdir(), `sidekick-idle-${Date.now()}.png`);
+  try {
+    const res = await hands('capture', file);
+    if (!res?.ok || !liveCall.open) return;
+    await fitImage(file);
+    if (!liveCall.open) return;
+    // Never use liveCall.look here: look() toggles a closed call back open. pushImage sends only into an open call.
+    liveCall.pushImage(await fs.readFile(file), 'image/png');
+    logLine('idle_vision', { changed, reason: d?.reason ?? '' });
+  } catch (e) { logLine('idle_vision', { error: String(e.message ?? e).slice(0, 120) }); }
+  finally { idleVisionInFlight = false; fs.unlink(file).catch(() => {}); }
+}
+// Every half minute while a call is open: let the gate decide whether this idle frame is worth a look.
+setInterval(() => {
+  if (!config.ambientGating || !liveCall.open || idleVisionInFlight) return;
+  (async () => {
+    let app = '', title = '';
+    try { const f = await frontData?.(); app = String(f?.app ?? ''); title = String(f?.title ?? ''); } catch { /* no helper */ }
+    await onIdleFrame({ reason: 'idle_frame', changed: false, app, title });
+  })().catch(() => {});
+}, 30_000).unref?.();
 // A pending snap goes with the next spoken question, if it comes within two minutes.
 function takeSnap() {
   if (!snap || Date.now() - snap.at > 120_000) { snap = null; return null; }
@@ -3031,6 +3208,9 @@ function obState() {
     apikey: keyCards(AUTH_PROVIDERS, (id) => keyOn.get(id)),
     connected: current && signedIn.get(config.provider) ? { provider: PROVIDER_LABELS[config.provider] ?? config.provider, model: current.name } : null,
     keys: keys(),
+    // Always-on voice: the setup guide shows the same echo gate, ambient gating and five slots as the panel.
+    echoGateMode: ['auto', 'on', 'off'].includes(config.echoGateMode) ? config.echoGateMode : 'auto',
+    ambientGating: !!config.ambientGating, hotkeys: hotkeys(),
     actions: config.allowActions,
     decisionLayer: config.decisionLayer !== false,
     login: login.supported ? login.on : null,
@@ -3127,6 +3307,14 @@ async function onGuide(m) {
   else if (m.type === 'ob_brain') obBrain(m);
   else if (m.type === 'ob_lite') { config.lite = !!m.on; saveConfig(); agentStale = true; menu(); obState(); }
   else if (m.type === 'ob_autolisten') { config.autoListen = !!m.on; saveConfig(); menu(); obState(); }
+  else if (m.type === 'ob_echogate' && ['auto', 'on', 'off'].includes(m.mode)) { config.echoGateMode = m.mode; saveConfig(); sendDuplex(); obState(); }
+  else if (m.type === 'ob_ambientgating') { config.ambientGating = !!m.on; refreshAmbientGate(); saveConfig(); obState(); }
+  else if (m.type === 'ob_hotkey' && VOICE_HOTKEY_SLOTS.includes(m.slot)) {
+    config.hotkeys = { ...config.hotkeys, [m.slot]: String(m.accel ?? 'off').slice(0, 60) };
+    const valid = hotkeys();
+    config.hotkeys = Object.fromEntries(VOICE_HOTKEY_SLOTS.map((s) => [s, valid[s] || 'off']));
+    saveConfig(); sendHotkeys(); obState();
+  }
   else if (m.type === 'ob_wake' && WAKE_OK) { config.wakeWord = !!m.on; saveConfig(); agentStale = true; voiceConfig(); menu(); obState(); }
   else if (m.type === 'ob_voice_model') getVoiceModel();
   else if (m.type === 'ob_look') setLook(m.look);
@@ -3178,18 +3366,25 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (config.onboarded) ui({ kind: 'greet' });
     agents.sync();
   } else if (m.type?.startsWith('ob_') || m.type?.startsWith('chat_') || m.type === 'set_keys' || m.type === 'set_actions' || m.type === 'set_decisionlayer' || m.type === 'set_pointandspeak' || m.type === 'set_postclickverify' || m.type === 'set_cdpport' || m.type === 'set_login' || m.type === 'keybind_error') onGuide(m).catch((e) => console.error('guide', e));
+  else if (m.type === 'audio_caps') onAudioCaps(m);
+  else if (m.type === 'vad') onVad(m);
+  else if (m.type === 'hotkey') onHotkey(m);
+  else if (m.type === 'abort') emergencyAbort();
   else if (m.type?.startsWith('voice')) onVoice(m);
   else if (m.type === 'snap') areaSnap();
   else if (m.type === 'highlight') { if (voiceModeOf(config) !== 'live') onHighlight(m.area); else if (typeof m.area?.file === 'string') fs.unlink(m.area.file).catch(() => {}); }
   // Live mode: a tap of the talk chord opens or hangs up the call, the call's mic frames, and the Mac going to sleep.
   // "Hey Jarvis" in Live: opens a call like a tap when none is open; during one it's ignored (never a hang-up).
   else if (m.type === 'live_wake') { if (voiceModeOf(config) === 'live' && liveCall.wakeOk()) { interruptQuietly('live'); speech.stop(); liveCall.toggle().catch((e) => console.error('live', e)); } }
-  else if (m.type === 'live_toggle') { if (voiceModeOf(config) === 'live') { if (!liveCall.open) { interruptQuietly('live'); speech.stop(); } liveCall.toggle().catch((e) => console.error('live', e)); } }
+  else if (m.type === 'live_toggle') { if (voiceModeOf(config) === 'live') toggleLiveCall(); }
   // The overlay's Esc in a call. No call to hang up (the sidecar respawned mid-call): still say closed, so Esc is let go.
   // Holding the highlight keys in Live: the call opens straight away, so she listens while the circle is drawn.
   else if (m.type === 'live_open') { if (voiceModeOf(config) === 'live') openForHighlight(liveCall, { quiet: () => { interruptQuietly('live'); speech.stop(); } }).catch((e) => console.error('live', e)); }
   // That hold was a shortcut after all (⌃⌘Q, a ⌃⌘-click): the call it opened is hung up.
   else if (m.type === 'live_cancel') cancelHighlightOpen(liveCall);
+  // An idle/periodic frame (no area the user circled): the ambient gate decides whether to look at all.
+  else if (m.type === 'idle_frame') onIdleFrame(m).catch((e) => console.error('idle frame', e));
+  else if (m.type === 'live_look' && m.idle === true && !m.area?.file) onIdleFrame(m).catch((e) => console.error('idle look', e));
   // A circle drawn with the highlight keys in a call: the circled area goes in as a look (the call stays as it is, or opens).
   else if (m.type === 'live_look') { if (voiceModeOf(config) === 'live') lookAtArea(liveCall, m.area, { prepare: fitImage, read: (f) => fs.readFile(f), remove: (f) => { fs.unlink(f).catch(() => {}); }, quiet: () => { interruptQuietly('live'); speech.stop(); } }).catch((e) => say(problem('screen', e).text, 'concerned')); else if (typeof m.area?.file === 'string') fs.unlink(m.area.file).catch(() => {}); }
   else if (m.type === 'live_hangup') { if (!liveCall.hangUp(m.via === 'esc' ? 'esc' : 'tap')) ui({ kind: 'live', state: 'closed' }); }
@@ -3361,6 +3556,8 @@ resumed.then(() => menu());
 menu();
 overlays();
 sendKeys();
+sendHotkeys(); // the five voice slots the helper watches, validated for this platform
+sendDuplex(); // the echo-gate decision the helper needs before the first call
 send({ type: 'login_item' });
 if (MAC) send({ type: 'notch_screen' });
 logLine('start', { version: VERSION, platform: process.platform, ...(LINUX ? { session: SESSION } : {}), model: config.model });

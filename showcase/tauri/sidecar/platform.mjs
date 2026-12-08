@@ -53,6 +53,36 @@ export const highlightChords = (platform) => (platform === 'darwin'
 /** Two modifier pairs are the same keys, whichever order they're written in. */
 export const samePair = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === 2 && b.length === 2 && a.every((m) => b.includes(m)) && b.every((m) => a.includes(m));
 
+// Always-on voice's five slots. Unlike the modifier pairs above these are single accelerators the voice helper
+// watches, so they must never collide with each other or with the existing shortcuts (sidekick passes those in
+// `reserved`). F1–F12, or at least one of Control/Alt/Shift/Command/Win/Super plus a key, like the panel recorder.
+export const VOICE_HOTKEY_SLOTS = ['ptt', 'liveToggle', 'quickMute', 'highlight', 'emergencyAbort'];
+export const voiceHotkeyDefaults = (platform) => {
+  const mod = platform === 'win32' ? 'Control+Shift+' : 'Control+Alt+';
+  return { ptt: `${mod}KeyV`, liveToggle: `${mod}KeyB`, quickMute: `${mod}KeyM`, highlight: `${mod}KeyH`, emergencyAbort: `${mod}KeyX` };
+};
+const HOTKEY_ACCEL = /^(?:F([1-9]|1[0-2])|(?:Control|Alt|Shift|Command|Win|Super)\+(?:(?:Control|Alt|Shift|Command|Win|Super)\+)*[A-Za-z0-9]{1,16})$/;
+/** Validated bindings for all five slots: a missing, malformed, reserved or duplicate saved value falls back to the
+ *  platform default (or '' when that is taken too). 'off' saves a slot as '' with no binding. */
+export function voiceHotkeys(platform, saved = {}, reserved = []) {
+  const defaults = voiceHotkeyDefaults(platform);
+  const used = new Set((Array.isArray(reserved) ? reserved : []).filter((x) => typeof x === 'string'));
+  const valid = (v) => typeof v === 'string' && v.length <= 60 && HOTKEY_ACCEL.test(v);
+  const explicit = VOICE_HOTKEY_SLOTS.filter((s) => valid(saved?.[s]));
+  // An explicit save wins over another slot's default; a default that collides steps aside rather than double-bind.
+  const order = [...explicit, ...VOICE_HOTKEY_SLOTS.filter((s) => !explicit.includes(s))];
+  const out = {};
+  for (const slot of order) {
+    const v = saved?.[slot];
+    if (v === 'off') { out[slot] = ''; continue; }
+    const want = valid(v) ? v : defaults[slot];
+    const pick = !used.has(want) ? want : want !== defaults[slot] && !used.has(defaults[slot]) ? defaults[slot] : '';
+    out[slot] = pick;
+    if (pick) used.add(pick);
+  }
+  return Object.fromEntries(VOICE_HOTKEY_SLOTS.map((s) => [s, out[s]]));
+}
+
 /** The type-to-ask pair in use: the saved one when it's on offer and isn't the talk pair, else the first on offer that
  *  isn't. So a config from before this shortcut, or a talk pair already set to its default, still gets one.
  *  Saved as 'off': the tap is off, so null (it can clash with another app's shortcut, like Wispr Flow's). */

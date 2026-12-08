@@ -287,8 +287,39 @@ fn live_line(msg: &Value) -> Option<Value> {
         Some("highlight") => Some(json!({ "type": "highlight", "area": msg.get("area") })),
         // The Mac is going to sleep: the sidecar hangs up an open Live call.
         Some("sleep") => Some(json!({ "type": "system_sleep" })),
+        // Full-duplex DSP capabilities, VAD transitions and the key-swallowing hotkey slots go straight to the
+        // sidecar, which owns the echo gate, the VAD badge and emergency abort.
+        Some("audio_caps") => Some(json!({
+            "type": "audio_caps", "aec": msg.get("aec"), "loopback": msg.get("loopback"), "vad": msg.get("vad")
+        })),
+        Some("vad") => Some(json!({ "type": "vad", "speech": msg.get("speech"), "prob": msg.get("prob") })),
+        Some("hotkey") => Some(json!({ "type": "hotkey", "slot": msg.get("slot"), "pressed": msg.get("pressed") })),
+        Some("abort") => Some(json!({ "type": "abort" })),
         _ => None,
     }
+}
+
+pub(crate) fn sidecar_audio_take(msg: &Value) -> Value {
+    json!({
+        "type": "voice_audio_take",
+        "pcm": msg.get("pcm"),
+        "rate": msg.get("rate"),
+        "area": msg.get("area"),
+        "wake": msg.get("wake"),
+        "via": msg.get("via"),
+    })
+}
+
+/// The sidecar's `voice_cmd` envelope becomes the plain command the voice helper reads from stdin.
+/// Everything else (`cmd`, `slots`, `aec`, `vad`, ...) is passed through unchanged.
+pub(crate) fn voice_cmd(msg: &Value) -> Value {
+    let mut m = msg.clone();
+    if m.get("type").and_then(Value::as_str) == Some("voice_cmd") {
+        if let Some(obj) = m.as_object_mut() {
+            obj.remove("type");
+        }
+    }
+    m
 }
 
 /// The sidecar's keybinds: the highlight pair for the voice helper (macOS), or none when it is off or missing.
@@ -343,7 +374,7 @@ fn handle_voice(app: &AppHandle, msg: Value) {
             to_sidecar(app, &json!({ "type": "voice", "text": msg.get("text"), "area": msg.get("area"), "ms": msg.get("ms"), "via": msg.get("via") }));
         }
         Some("audio_take") => {
-            to_sidecar(app, &json!({ "type": "voice_audio_take", "pcm": msg.get("pcm"), "rate": msg.get("rate"), "area": msg.get("area") }));
+            to_sidecar(app, &sidecar_audio_take(&msg));
         }
         Some("error") => {
             let mut m = msg.clone();
@@ -426,6 +457,85 @@ mod tests {
     #[test]
     fn other_helper_lines_take_the_usual_path() {
         assert_eq!(live_line(&json!({ "type": "final", "text": "hi" })), None);
+    }
+
+    #[test]
+    fn audio_capabilities_go_to_the_sidecar() {
+        assert_eq!(
+            live_line(&json!({ "type": "audio_caps", "aec": true, "loopback": false, "vad": true })),
+            Some(json!({ "type": "audio_caps", "aec": true, "loopback": false, "vad": true }))
+        );
+    }
+
+    #[test]
+    fn vad_transitions_go_to_the_sidecar() {
+        assert_eq!(
+            live_line(&json!({ "type": "vad", "speech": true, "prob": 0.92 })),
+            Some(json!({ "type": "vad", "speech": true, "prob": 0.92 }))
+        );
+    }
+
+    #[test]
+    fn hotkey_slots_and_emergency_abort_go_to_the_sidecar() {
+        assert_eq!(
+            live_line(&json!({ "type": "hotkey", "slot": "live_toggle", "pressed": true })),
+            Some(json!({ "type": "hotkey", "slot": "live_toggle", "pressed": true }))
+        );
+        assert_eq!(live_line(&json!({ "type": "abort" })), Some(json!({ "type": "abort" })));
+    }
+
+    #[test]
+    fn audio_take_forwards_wake_and_via_markers() {
+        let wake_msg = json!({
+            "type": "audio_take",
+            "pcm": "AQACAA==",
+            "rate": 16000,
+            "area": null,
+            "wake": true,
+            "via": "wake"
+        });
+        assert_eq!(
+            sidecar_audio_take(&wake_msg),
+            json!({
+                "type": "voice_audio_take",
+                "pcm": "AQACAA==",
+                "rate": 16000,
+                "area": null,
+                "wake": true,
+                "via": "wake"
+            })
+        );
+        let plain_msg = json!({
+            "type": "audio_take",
+            "pcm": "AQACAA==",
+            "rate": 16000,
+            "area": null
+        });
+        assert_eq!(
+            sidecar_audio_take(&plain_msg),
+            json!({
+                "type": "voice_audio_take",
+                "pcm": "AQACAA==",
+                "rate": 16000,
+                "area": null,
+                "wake": null,
+                "via": null
+            })
+        );
+    }
+
+    #[test]
+    fn voice_cmd_envelopes_are_forwarded_as_plain_helper_commands() {
+        assert_eq!(
+            voice_cmd(&json!({ "type": "voice_cmd", "cmd": "hotkeys", "slots": { "ptt": "ctrl+space", "abort": "alt+escape" } })),
+            json!({ "cmd": "hotkeys", "slots": { "ptt": "ctrl+space", "abort": "alt+escape" } })
+        );
+        assert_eq!(
+            voice_cmd(&json!({ "type": "voice_cmd", "cmd": "duplex", "aec": true, "vad": false })),
+            json!({ "cmd": "duplex", "aec": true, "vad": false })
+        );
+        // A plain command is already in the right shape.
+        assert_eq!(voice_cmd(&json!({ "cmd": "cancel" })), json!({ "cmd": "cancel" }));
     }
 
     #[test]

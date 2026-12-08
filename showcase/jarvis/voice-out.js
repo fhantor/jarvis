@@ -9,7 +9,11 @@
   // pauses (a tool running) don't count; it eases back after a reply with none late. Elsewhere it stays LEAD.
   const ADAPT = !!window.JARVIS_LINUX, MAX_LEAD = 1, JITTER = 0.5;
   let lead = LEAD, late = false;
-  let ac = null, out = null, meter = null, buf = null, id = null, endAt = 0, live = [], lv = 0;
+  let ac = null, meter = null, buf = null, id = null, endAt = 0, live = [], lv = 0;
+  // Each reply gets its own GainNode: the old reply's 40–60 ms fade-out and the new reply's 30 ms fade-in run
+  // on separate nodes, so a replacement can never cancel the tail that is fading away (which would click).
+  let group = null; // { id, gain, sources }, the reply being scheduled now
+  const retire = (g) => { try { g.gain.disconnect(); } catch { /* already gone */ } };
   // How fast the voice talks (characters a second), learned from each whole reply: its audio length against how much
   // text it said. Drawings pace their marks to it (ink.js).
   let rate = 15, secs = 0;
@@ -26,9 +30,8 @@
       // Fish sends 44.1 kHz; a context at the same rate avoids resampling every chunk (older WebKit can't set it).
       // Gemini's 24 kHz chunks say their own rate and are resampled as they play.
       try { ac = new AudioContext({ sampleRate: 44100, latencyHint: 'interactive' }); } catch { ac = new AudioContext({ latencyHint: 'interactive' }); }
-      out = ac.createGain();
       meter = ac.createAnalyser(); meter.fftSize = 512; buf = new Float32Array(meter.fftSize);
-      out.connect(meter); meter.connect(ac.destination);
+      meter.connect(ac.destination);
     }
     if (ac.state !== 'running') ac.resume().catch(() => {});
     return ac;
@@ -42,35 +45,56 @@
     return b;
   };
 
-  const stop = () => {
+  // A barge-in must not click: fade only this reply's gain to zero over 40–60 ms, then stop its sources.
+  // A stop message can name fadeMs (livecall's 45 ms cut-in); anything else uses 50 ms. A replacement calls
+  // this too, and a brand-new group / gain is made for the next reply, so neither fade touches the other.
+  const stop = (fadeMs = 50) => {
     if (id) isOver(id);
-    id = null; endAt = 0;
-    if (!ac || !live.length) return;
-    const t = ac.currentTime, old = live; live = [];
-    out.gain.cancelScheduledValues(t); out.gain.setValueAtTime(out.gain.value, t); out.gain.linearRampToValueAtTime(0, t + 0.04);
-    for (const s of old) { try { s.stop(t + 0.05); } catch { /* not started */ } }
+    const old = group;
+    group = null; id = null; endAt = 0;
+    if (!ac || !old) return;
+    live = live.filter((s) => s.group !== old);
+    if (!old.sources.length) { retire(old); return; }
+    const t = ac.currentTime, given = Number(fadeMs);
+    const fade = (Number.isFinite(given) && given > 0 ? Math.min(60, Math.max(40, given)) : 50) / 1000;
+    const gain = old.gain.gain;
+    gain.cancelScheduledValues(t); gain.setValueAtTime(gain.value, t); gain.linearRampToValueAtTime(0, t + fade);
+    // Stop just after the ramp: cutting a source while its sample is still non-zero is what makes the pop.
+    for (const s of old.sources) { try { s.stop(t + fade + 0.005); } catch { /* not started */ } }
   };
 
   const play = (m) => {
     const a = ctx();
-    if (m.id !== id) { stop(); id = m.id; secs = 0; sched = []; if (!late) lead = Math.max(LEAD, lead * 0.75); late = false; }
+    if (m.id !== id) {
+      stop(); // the old group keeps fading on its own gain
+      id = m.id; secs = 0; sched = []; if (!late) lead = Math.max(LEAD, lead * 0.75); late = false;
+      const gain = a.createGain(); gain.gain.value = 0; gain.connect(meter);
+      group = { id: m.id, gain, sources: [] };
+    }
     const b = pcm(m.pcm, m.rate || 44100), s = a.createBufferSource();
-    s.buffer = b; s.connect(out);
+    s.buffer = b; s.connect(group.gain);
     const now = a.currentTime;
-    // A new reply fades in over 30 ms (a replaced reply's tail never plays at full level).
-    if (!live.length) { out.gain.cancelScheduledValues(now); out.gain.setValueAtTime(0, now); out.gain.linearRampToValueAtTime(1, now + 0.03); }
+    // The reply's first chunk fades in over 30 ms on its own gain; the previous one's fade-out is untouched.
+    if (!group.sources.length) {
+      const gain = group.gain.gain;
+      gain.cancelScheduledValues(now); gain.setValueAtTime(0, now); gain.linearRampToValueAtTime(1, now + 0.03);
+    }
     const gap = endAt ? now - endAt : 0; // > 0: what was queued has already played out
     let cushion = LEAD;
     if (ADAPT && gap > 0 && gap < JITTER) { late = true; lead = Math.min(MAX_LEAD, lead * 2); cushion = lead; }
     const at = Math.max(endAt, now + cushion);
     s.start(at); endAt = at + b.duration; secs += b.duration; sched.push([at, b.duration]);
-    live.push(s);
-    s.onended = () => { live = live.filter((x) => x !== s); };
+    s.group = group; group.sources.push(s); live.push(s);
+    s.onended = () => {
+      live = live.filter((x) => x !== s);
+      const g = s.group;
+      if (g) { g.sources = g.sources.filter((x) => x !== s); if (!g.sources.length) retire(g); }
+    };
   };
 
   R.voiceOut = {
     handle(m) {
-      if (m.stop) return stop();
+      if (m.stop) return stop(m.fadeMs);
       if ('feel' in m) {
         if (!feels.has(m.id)) { feels.set(m.id, []); if (feels.size > 8) feels.delete(feels.keys().next().value); }
         feels.get(m.id).push([m.at ?? 0, m.feel]);

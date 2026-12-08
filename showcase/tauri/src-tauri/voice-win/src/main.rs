@@ -18,12 +18,17 @@
 // jarvis-voice --model <dir> --test-audio <wav> --wake   dev: the same with the wake word on, so "Hey Jarvis" starts
 //                                                         a take (tests/wake_e2e.rs runs it on a spoken recording)
 
+mod aec;
 mod audio;
+mod hotkeys;
 mod ink;
 mod keys;
+mod vad;
 mod wake;
 
 use audio::{MicError, Sink, Source};
+use hotkeys::platform::Engine as HotkeyEngine;
+use hotkeys::{HotkeyEvent, HotkeysConfig, Slot};
 use parakeet_rs::{ExecutionConfig, ParakeetTDT, Transcriber};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -82,6 +87,50 @@ pub enum Ev {
     AudioFailed(MicError),
     Text { take: u64, text: String, last: bool, wake: bool },
     EngineFailed(String),
+    /// The app reports what full-duplex processing is actually active (never a crash on headless machines).
+    AudioCaps { aec: bool, loopback: bool, vad: bool },
+    /// A VAD state transition from the mic stream.
+    Vad { speech: bool, prob: f64 },
+    /// A registered global hotkey fired; `slot` is the slot name the sidecar expects.
+    Hotkey { slot: Slot, pressed: bool },
+    /// Explicit global abort (also emitted as a hotkey line by `hotkey_events`).
+    Abort,
+}
+
+/// The final transcript line. A wake-word take carries the marker the sidecar uses to tell its ambient gate
+/// the answer was requested by the phrase, not by random speech in the room.
+fn final_message(text: String, area: Option<Value>, via_wake: bool) -> Value {
+    let mut msg = json!({ "type": "final", "text": text });
+    if via_wake {
+        msg["wake"] = json!(true);
+        msg["via"] = json!("wake");
+    }
+    if let Some(a) = area {
+        msg["area"] = a;
+    }
+    msg
+}
+
+fn audio_take_message(pcm_b64: String, area: Option<Value>, via_wake: bool) -> Value {
+    let mut msg = json!({ "type": "audio_take", "pcm": pcm_b64, "rate": RATE });
+    if via_wake {
+        msg["wake"] = json!(true);
+        msg["via"] = json!("wake");
+    }
+    if let Some(a) = area {
+        msg["area"] = a;
+    }
+    msg
+}
+
+/// JSON lines emitted for a hotkey. Abort gets its own event in the same breath, before anything else can
+/// happen, so the sidecar can cancel an in-flight answer immediately.
+fn hotkey_events(slot: &str, pressed: bool) -> Vec<Value> {
+    let mut out = vec![json!({ "type": "hotkey", "slot": slot, "pressed": pressed })];
+    if pressed && slot == Slot::Abort.as_str() {
+        out.push(json!({ "type": "abort" }));
+    }
+    out
 }
 
 // ---------- transcription (its own thread: loading and reading never stall the hotkey loop) ----------
@@ -284,6 +333,13 @@ struct Voice {
     highlight_released_at: Option<f64>,
     highlight_opened_live: bool,
     prev_highlight: bool,
+    // Full-duplex: AEC (with WASAPI loopback when available) and VAD on the mic stream.
+    aec_on: bool,
+    vad_on: bool,
+    vad_speech: bool,
+    voice_dir: Option<PathBuf>,
+    // The Windows key-swallowing hotkey engine; None in unit tests (no keyboard hook needed).
+    hotkeys: Option<HotkeyEngine>,
     tx: Sender<Ev>,
     t0: Instant,
 }
@@ -343,6 +399,11 @@ impl Voice {
             highlight_released_at: None,
             highlight_opened_live: false,
             prev_highlight: false,
+            aec_on: false,
+            vad_on: false,
+            vad_speech: false,
+            voice_dir: None,
+            hotkeys: None,
             tx,
             t0: Instant::now(),
         }
@@ -634,7 +695,8 @@ impl Voice {
     fn open_audio(&mut self) -> Result<(), MicError> {
         self.buf.lock().unwrap().clear();
         self.floor = NoiseFloor::default();
-        let sink = Sink::new(self.buf.clone(), self.tx.clone());
+        let mut sink = Sink::new(self.buf.clone(), self.tx.clone());
+        sink.set_duplex(self.aec_on, self.vad_on, self.voice_dir.as_deref());
         let started = match &self.test_audio {
             Some(p) => audio::play_file(p, sink).map_err(|e| MicError::new("failed", e)),
             None => audio::open_mic(sink),
@@ -696,11 +758,7 @@ impl Voice {
         if self.cloud_stt {
             if self.spoke && audio.len() >= RATE as usize / 5 {
                 let pcm = f32_to_pcm16_le(&audio);
-                let mut msg = json!({ "type": "audio_take", "pcm": base64_encode(&pcm), "rate": RATE });
-                if let Some(a) = self.ink.take() {
-                    msg["area"] = a;
-                }
-                emit(msg);
+                emit(audio_take_message(base64_encode(&pcm), self.ink.take(), self.woke));
                 self.report_empty = false;
             }
             return self.finalize();
@@ -768,18 +826,18 @@ impl Voice {
         self.final_until = None;
         self.take += 1;
         self.phase = Phase::Idle;
+        // A take started by "Hey Jarvis" must tell the sidecar so it can pass wakeWordUsed to its ambient gate.
+        let via_wake = self.woke;
         self.woke = false;
         self.wake_cooldown_until = self.now() + WAKE_COOLDOWN;
         let text = self.best.trim().to_string();
         let area = self.ink.take();
         if !text.is_empty() {
             // What was circled on screen while talking rides along with the words.
-            let mut msg = json!({ "type": "final", "text": text });
-            if let Some(a) = area {
-                msg["area"] = a;
+            if area.is_some() {
                 log("sent what was said, with the circled area");
             }
-            emit(msg);
+            emit(final_message(text.clone(), area, via_wake));
         } else if let Some(f) = area.as_ref().and_then(|a| a["file"].as_str()) {
             // Circled something but said nothing: drop it quietly (no "I didn't hear you").
             let _ = std::fs::remove_file(f);
@@ -842,6 +900,23 @@ impl Voice {
         }
     }
 
+    /// A real push-to-talk slot: holding it opens the mic, letting go submits the take. Only the key events are
+    /// sent to the sidecar (it owns the Live call); the take itself stays here, as with the modifier chord.
+    fn ptt(&mut self, pressed: bool) {
+        if self.live_mode {
+            return; // Live calls are toggled by the sidecar from the hotkey line
+        }
+        if pressed {
+            if matches!(self.phase, Phase::Idle | Phase::Wake) {
+                self.toggle();
+            }
+        } else if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
+            let now = self.now();
+            self.end("ptt released", now);
+            self.finish();
+        }
+    }
+
     fn set_live_mode(&mut self, on: bool) {
         if on == self.live_mode {
             return;
@@ -879,7 +954,8 @@ impl Voice {
             return;
         }
         self.live_buf.lock().unwrap().clear();
-        let sink = Sink::new(self.live_buf.clone(), self.tx.clone());
+        let mut sink = Sink::new(self.live_buf.clone(), self.tx.clone());
+        sink.set_duplex(self.aec_on, self.vad_on, self.voice_dir.as_deref());
         let started = match &self.test_audio {
             Some(p) => audio::play_file(p, sink).map_err(|e| MicError::new("failed", e)),
             None => audio::open_mic(sink),
@@ -895,6 +971,29 @@ impl Voice {
                 let reason = if e.reason == "blocked" { "permission" } else { e.reason };
                 emit(json!({ "type": "error", "code": "live_mic", "reason": reason, "message": e.detail }));
             }
+        }
+    }
+
+    /// Enable/disable full-duplex DSP. WASAPI loopback is best-effort: if it can't be opened the AEC runs on
+    /// silence (or the app's own playback reference) and every capability is reported honestly.
+    fn set_duplex(&mut self, aec: bool, vad: bool) {
+        // The sidecar answers every caps line with a duplex command: only report a real change to avoid a loop.
+        let changed = self.aec_on != aec || self.vad_on != vad;
+        self.aec_on = aec;
+        self.vad_on = vad;
+        if aec && !audio::loopback_active() {
+            audio::start_loopback();
+        }
+        if !aec {
+            audio::stop_loopback();
+            audio::far_end().clear();
+        }
+        if self.live_capture {
+            self.set_live_capture(false);
+            self.set_live_capture(true);
+        }
+        if changed {
+            let _ = self.tx.send(Ev::AudioCaps { aec, loopback: audio::loopback_active(), vad });
         }
     }
 
@@ -1121,6 +1220,21 @@ impl Voice {
                     self.cloud_stt = msg.get("on").and_then(Value::as_bool) == Some(true);
                     log(&format!("cloud stt {}", if self.cloud_stt { "on" } else { "off" }));
                 }
+                // Multi-slot, key-swallowing global hotkeys: reconfigure the Windows hook in place.
+                Some("hotkeys") => {
+                    let cfg = HotkeysConfig::from_json(&msg);
+                    if let Some(engine) = self.hotkeys.as_mut() {
+                        engine.reconfigure(cfg);
+                        log("global hotkeys reconfigured");
+                    }
+                }
+                // Full duplex: AEC with loopback reference and VAD on the mic stream.
+                Some("duplex") => {
+                    let aec = msg.get("aec").and_then(Value::as_bool).unwrap_or(self.aec_on);
+                    let vad = msg.get("vad").and_then(Value::as_bool).unwrap_or(self.vad_on);
+                    log(&format!("duplex: aec {}, vad {}", if aec { "on" } else { "off" }, if vad { "on" } else { "off" }));
+                    self.set_duplex(aec, vad);
+                }
                 // Muting the speakers while listening is macOS-only for now.
                 _ => {}
             },
@@ -1147,6 +1261,35 @@ impl Voice {
             Ev::EngineFailed(e) => {
                 self.engine = None;
                 self.engine_error = Some(e);
+            }
+            Ev::AudioCaps { aec, loopback, vad } => {
+                emit(json!({ "type": "audio_caps", "aec": aec, "loopback": loopback, "vad": vad }));
+            }
+            Ev::Vad { speech, prob } => {
+                self.vad_speech = speech;
+                emit(json!({ "type": "vad", "speech": speech, "prob": (prob * 1000.0).round() / 1000.0 }));
+            }
+            Ev::Hotkey { slot, pressed } => {
+                for msg in hotkey_events(slot.as_str(), pressed) {
+                    emit(msg);
+                }
+                match slot {
+                    // The sidecar owns the Live call: an extra toggle here would open/close it twice.
+                    Slot::LiveToggle => {}
+                    Slot::Ptt => self.ptt(pressed),
+                    // Abort cancels any take immediately; the sidecar gets the abort line above.
+                    Slot::Abort => {
+                        if pressed {
+                            self.external_cancel();
+                        }
+                    }
+                    // Mute and highlight are handled by the sidecar from the hotkey line.
+                    Slot::Mute | Slot::Highlight => {}
+                }
+            }
+            Ev::Abort => {
+                emit(json!({ "type": "abort" }));
+                self.external_cancel();
             }
         }
         false
@@ -1199,6 +1342,17 @@ fn main() {
         }
     };
     let mut voice = Voice::new(engine, arg(&args, "--test-audio").map(PathBuf::from), tx.clone());
+    voice.voice_dir = model.clone();
+    // The hook thread is not allowed to write JSON itself; a tiny bridge feeds its events into the same loop as
+    // commands and audio, so an abort is handled on the next wake-up (16 ms) rather than after a whole tick.
+    let (hk_tx, hk_rx) = mpsc::channel::<HotkeyEvent>();
+    let hk_bridge = tx.clone();
+    thread::spawn(move || {
+        for ev in hk_rx {
+            let _ = hk_bridge.send(Ev::Hotkey { slot: ev.slot, pressed: ev.pressed });
+        }
+    });
+    voice.hotkeys = Some(HotkeyEngine::start(HotkeysConfig::default(), hk_tx));
     if args.iter().any(|a| a == "--wake") {
         voice.set_wake(true);
     }
@@ -1220,6 +1374,7 @@ fn main() {
     });
 
     emit(json!({ "type": "ready", "engine": "parakeet", "model": voice.engine.is_some() }));
+    let _ = tx.send(Ev::AudioCaps { aec: false, loopback: audio::loopback_active(), vad: false });
     loop {
         let quit = match rx.recv_timeout(Duration::from_millis(16)) {
             Ok(ev) => {
@@ -1348,6 +1503,91 @@ mod tests {
     fn the_mic_list_names_each_mic_once() {
         let names = ["USB Mic", "Built-in", "USB Mic", "", "Headset"].map(String::from);
         assert_eq!(audio::unique(names), ["USB Mic", "Built-in", "Headset"]);
+    }
+
+    #[test]
+    fn a_hotkey_line_and_an_immediate_abort_go_out_together() {
+        assert_eq!(hotkey_events("abort", true), vec![
+            json!({ "type": "hotkey", "slot": "abort", "pressed": true }),
+            json!({ "type": "abort" }),
+        ]);
+        assert_eq!(hotkey_events("abort", false), vec![json!({ "type": "hotkey", "slot": "abort", "pressed": false })]);
+        assert_eq!(hotkey_events("ptt", true), vec![json!({ "type": "hotkey", "slot": "ptt", "pressed": true })]);
+    }
+
+    #[test]
+    fn duplex_command_enables_dsp_and_reports_capabilities() {
+        let (tx, rx) = mpsc::channel();
+        let mut v = Voice::new(None, None, tx);
+        v.handle(Ev::Cmd(json!({ "cmd": "duplex", "aec": true, "vad": true })));
+        assert!(v.aec_on && v.vad_on, "the command turns both on");
+        match rx.try_recv().expect("a capability report") {
+            Ev::AudioCaps { aec, loopback: _, vad } => assert!(aec && vad),
+            _ => panic!("unexpected event"),
+        }
+        v.handle(Ev::Cmd(json!({ "cmd": "duplex", "aec": false, "vad": false })));
+        assert!(!v.aec_on && !v.vad_on);
+    }
+
+    #[test]
+    fn live_toggle_hotkey_does_not_toggle_the_take_twice() {
+        let (mut v, _jobs, wav) = voice();
+        v.handle(Ev::Hotkey { slot: Slot::LiveToggle, pressed: true });
+        assert_eq!(v.phase, Phase::Idle, "only the sidecar toggles the Live call");
+        assert!(!v.live_mode, "the helper must not emit a second live_toggle");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn ptt_press_holds_and_release_submits_the_take() {
+        let (mut v, jobs, wav) = voice();
+        v.handle(Ev::Hotkey { slot: Slot::Ptt, pressed: true });
+        assert_eq!(v.phase, Phase::HandsFree, "press opens the mic");
+        assert!(v.source.is_some());
+        v.on_level(0.5);
+        v.handle(Ev::Hotkey { slot: Slot::Ptt, pressed: false });
+        assert_eq!(v.phase, Phase::Finishing, "release submits what was said");
+        v.tail_until = Some(0.0);
+        v.tick();
+        let job = jobs.try_recv().expect("a closing read");
+        assert!(job.last);
+        v.on_text(job.take, "hello".into(), true);
+        assert_eq!(v.phase, Phase::Idle);
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn cloud_stt_wake_take_includes_wake_marker() {
+        let wake = audio_take_message("AA==".into(), None, true);
+        assert_eq!(wake["type"], "audio_take");
+        assert_eq!(wake["wake"], true);
+        assert_eq!(wake["via"], "wake");
+        let normal = audio_take_message("AA==".into(), None, false);
+        assert!(normal.get("wake").is_none());
+    }
+
+    #[test]
+    fn wake_word_final_is_marked_for_the_ambient_gate() {
+        let wake = final_message("what time is it".into(), None, true);
+        assert_eq!(wake["wake"], true);
+        assert_eq!(wake["via"], "wake");
+        let normal = final_message("hello".into(), None, false);
+        assert!(normal.get("wake").is_none(), "ordinary takes carry no wake marker");
+        assert_eq!(final_message("hi".into(), Some(json!({ "file": "x.png" })), false)["area"]["file"], "x.png");
+    }
+
+    #[test]
+    fn vad_and_abort_events_drive_the_session() {
+        let (mut v, _jobs, wav) = voice();
+        v.handle(Ev::Vad { speech: true, prob: 0.9 });
+        assert!(v.vad_speech);
+        v.handle(Ev::Vad { speech: false, prob: 0.1 });
+        assert!(!v.vad_speech);
+        v.toggle();
+        assert_eq!(v.phase, Phase::HandsFree);
+        v.handle(Ev::Hotkey { slot: Slot::Abort, pressed: true });
+        assert_eq!(v.phase, Phase::Idle, "a global abort drops the take");
+        let _ = std::fs::remove_file(wav);
     }
 
     #[test]
