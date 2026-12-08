@@ -7,7 +7,8 @@
 //   {type:'toolEnd', id, name, ok, output}  it finished (ok false: it failed, was refused or was cancelled); output: its
 //                                      answer's text or error (none when cancelled)
 // A cancelled call (they cut in) is aborted and gets no answer. A picture in a tool's result (a screenshot) goes into
-// the call as an image, its text as the answer. news() holds a background agent's report until the call is quiet.
+// the call as an image, its text as the answer. context() adds silent context (no reply); news() holds a background
+// agent's report until the call is quiet and sends it as a realtime turn so she says it.
 import { resolveToolSchema } from '@kenkaiiii/gg-ai';
 import { unknownToolMessage } from '@kenkaiiii/gg-agent';
 import { createLive, val } from './live.mjs';
@@ -79,7 +80,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
     if (liveState) parts.push(`<live-state>\n${liveState}\n</live-state>`);
     const mem = [memory, internal].filter(Boolean).join('\n');
     if (mem) parts.push(`[Rolling memory]\n${mem}`);
-    live.pushNote(parts.join('\n'));
+    live.pushContext(parts.join('\n')); // silent: context only, never a new answer (that duplicated the last one)
     void e; // reconnected payload is intentionally not discussed with the user
   }
   const quiet = () => live.state === 'listening' && live.ready !== false && !running.size;
@@ -160,7 +161,9 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
     },
     /** True when nothing is going on in the call: she isn't talking or thinking and no tool is running. */
     quiet,
-    /** A background agent's news (newsDesk's enqueue text): into the call now if quiet, else at the next quiet moment. */
+    /** Silent context (memory, routing notes): added without starting a reply. */
+    context(text) { live.pushContext(text); },
+    /** A background agent's news (newsDesk's enqueue text): spoken into the call now if quiet, else at the next quiet moment. */
     news(text) { held.push(String(text)); flush(); },
     pushAudio: (pcm) => live.pushAudio(pcm),
     pushImage: (data, mimeType) => live.pushImage(data, mimeType),

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createLiveBrain } from '../livebrain.mjs';
-import { cancelHighlightOpen, createLiveCall, liveErrorText, lookAtArea, openForHighlight } from '../livecall.mjs';
+import { CALL_STATES, cancelHighlightOpen, createLiveCall, liveErrorText, lookAtArea, openForHighlight } from '../livecall.mjs';
 import { holdAfterLaunch } from '../agents.mjs';
 
 const fakeTransport = () => {
@@ -357,6 +357,48 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   call.hangUp('tap');
 }
 
+{ // A tap while the call is in Soft Sleep wakes it in place, never hangs it up; the next tap then hangs up.
+  const { t, call } = setup();
+  await call.toggle();
+  await until(() => t.calls.length === 1);
+  assert.equal(call.enterSoftSleep(), true);
+  assert.equal(call.callState, CALL_STATES.SOFT_SLEEP);
+  assert.equal(call.wake(), true, 'the chord wakes a sleeping call');
+  assert.equal(call.callState, CALL_STATES.ACTIVE);
+  assert.equal(call.open, true, 'waking never hangs up');
+  assert.equal(t.calls[0].closed, false);
+  call.hangUp('tap');
+}
+
+{ // Silent notes use brain.context; agent news keeps the spoken news() path.
+  const seen = [];
+  const brain = { start: async () => {}, stop() {}, quiet: () => true,
+    context: (text) => seen.push(['context', text]), news: (text) => seen.push(['news', text]) };
+  const call = createLiveCall({ makeBrain: async () => brain, ui: () => {}, send: () => {}, ask: async () => null, toClassic: () => {} });
+  assert.equal(call.note('route note'), false, 'no call yet');
+  assert.equal(call.news('agent news'), false, 'no call yet');
+  await call.toggle();
+  assert.equal(call.note('route note'), true);
+  assert.equal(call.news('agent news'), true);
+  assert.deepEqual(seen, [['context', 'route note'], ['news', 'agent news']]);
+  call.hangUp('tap');
+}
+
+{ // Through the real brain and a fake Live session: a route note is silent client content (turnComplete:false),
+  // while an agent update is a realtime text turn she says. A note never adds a realtime turn of its own.
+  const { t, call } = setup();
+  await call.toggle();
+  await until(() => t.calls.length === 1);
+  const s = t.calls[0];
+  assert.equal(call.note('route note'), true);
+  assert.deepEqual(s.sent.filter((m) => m.content),
+    [{ content: { turns: [{ role: 'user', parts: [{ text: 'route note' }] }], turnComplete: false } }]);
+  assert.equal(s.sent.filter((m) => m.realtime?.text).length, 0, 'no spoken turn for a route note');
+  assert.equal(call.news('agent update'), true);
+  assert.deepEqual(s.sent.filter((m) => m.realtime?.text).map((m) => m.realtime.text), ['agent update']);
+  call.hangUp('tap');
+}
+
 { // sidekick.mjs: in Live the crop goes through liveCall.look and skips the Classic listen/ask; Escape returns before it.
   const src = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
   const fn = src.slice(src.indexOf('async function areaSnap()'), src.indexOf('let snapping = false'));
@@ -381,6 +423,15 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.match(src, /\.on\('close', \(\) => \{[^]{0,200}liveCall\.hangUp\('quit'\)/);
   assert.match(src, /type: 'voice_config',[^\n]*live: voiceModeOf\(config\) === 'live'/);
   assert.match(src, /m\.type === 'live_toggle'\) \{ if \(voiceModeOf\(config\) === 'live'\)/, 'a tap only calls in Live mode');
+  // Memory and route notes are silent context; agent updates and completions still speak.
+  assert.match(src, /liveCall\.note\?\.\(\(`\[Silent memory context/);
+  assert.match(src, /notifyLive: \(note\) => liveCall\.note\(note\)/);
+  assert.match(src, /liveCall\.news\(`Agent update/);
+  assert.match(src, /enqueue: \(text, ids\) => \{ if \(liveCall\.news\(text\)\)/);
+  // A tap while Soft Sleep wakes the call; only active/acting/standby toggles (and standby opens).
+  const toggle = src.slice(src.indexOf('function toggleLiveCall()'), src.indexOf('function toggleLiveCall()') + 400);
+  assert.match(toggle, /callState === CALL_STATES\.SOFT_SLEEP[^\n]*liveCall\.wake\?\.\(\); return;/);
+  assert.match(toggle, /liveCall\.toggle\(\)/);
   // "Hey Jarvis" in Live (wake word on): the helper reports live_wake, which opens a call like a tap when none is
   // open (and her last words have played out: wakeOk), and is ignored during one (never a hang-up).
   assert.match(src, /m\.type === 'live_wake'\) \{ if \(voiceModeOf\(config\) === 'live' && liveCall\.wakeOk\(\)\) \{ interruptQuietly\('live'\); speech\.stop\(\); liveCall\.toggle\(\)/, 'the wake word opens a Live call, never hangs one up');

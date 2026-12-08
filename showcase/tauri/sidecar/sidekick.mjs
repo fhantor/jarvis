@@ -38,7 +38,7 @@ import { CHECK_MS, DEFAULT_DISTRACTIONS, check as focusCheck, parseDistractions,
 import { saveCardImage } from './cardimage.mjs';
 import { cleanWakeName, wakeName } from './wakename.mjs';
 import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, LIVE_MODELS, liveModelOf, liveVoiceOf, setLiveModel, setLiveVoice, setVoiceMode, voiceModeOf } from './voicemode.mjs';
-import { cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
+import { CALL_STATES, cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
 import { createAmbientGate } from './ambient.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
@@ -1796,7 +1796,7 @@ const liveCall = createLiveCall({
   onUserTurn: async (text) => {
     await prepareTurnMemory(text || lastFrontApp, session); // fresh ranked facts, handoff and episode for this turn
     if (lastRerankMeta.changed && rankedFacts?.length) {
-      liveCall.news?.((`[Silent memory context — use only if relevant, do not acknowledge]\n${rankedFacts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}`));
+      liveCall.note?.((`[Silent memory context — use only if relevant, do not acknowledge]\n${rankedFacts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}`));
     }
     if (typeof touchFacts === 'function') touchFacts((rankedFacts ?? []).map((f) => f.id)); // these facts are this turn's
     await preClassifyRoute(text, { inCall: true, app: lastFrontApp });
@@ -1819,7 +1819,7 @@ const liveCall = createLiveCall({
         },
         setEffort: (lvl) => liveCall.setEffort?.(lvl),
         setActing: (on) => liveCall.setActing?.(on || agents.running() > 0),
-        notifyLive: (note) => liveCall.news(note),
+        notifyLive: (note) => liveCall.note(note),
       });
     }
     menu();
@@ -2897,6 +2897,7 @@ function onVad(m) {
 // One place for the talk key, the panel and the voice helper's live_toggle slot to open/hang up a call.
 function toggleLiveCall() {
   if (voiceModeOf(config) !== 'live') return;
+  if (liveCall.callState === CALL_STATES.SOFT_SLEEP) { liveCall.wake?.(); return; } // a tap wakes, never hangs up
   if (!liveCall.open) { interruptQuietly('live'); speech.stop(); }
   liveCall.toggle().catch((e) => console.error('live', e));
 }

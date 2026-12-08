@@ -118,6 +118,36 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   ]);
 }
 
+{ // Silent context goes out with sendClientContent(turnComplete:false); a note still starts a spoken turn.
+  const { t, out, live } = setup();
+  await live.start();
+  const s = t.calls[0];
+  live.pushContext('Memory: likes tea.');
+  live.pushNote('Agent "docs" finished.');
+  assert.deepEqual(s.sent, [
+    { content: { turns: [{ role: 'user', parts: [{ text: 'Memory: likes tea.' }] }], turnComplete: false } },
+    { realtime: { text: 'Agent "docs" finished.' } },
+  ]);
+  assert.ok(!out.some((e) => e.type === 'turn'), 'silent context starts no model turn');
+  live.stop();
+}
+
+{ // Context pushed during a reconnect gap waits and goes out silently on the new session; notes stay spoken.
+  const { t, live } = setup({ live: { reconnectDelayMs: 0, retryNoHandle: true } });
+  await live.start();
+  t.calls[0].drop(1006, '');
+  live.pushContext('context during the gap');
+  live.pushNote('news during the gap');
+  assert.deepEqual(t.calls[0].sent, [], 'nothing goes into the dead socket');
+  await tick(); await tick();
+  assert.equal(t.calls.length, 2);
+  assert.deepEqual(t.calls[1].sent, [
+    { content: { turns: [{ role: 'user', parts: [{ text: 'context during the gap' }] }], turnComplete: false } },
+    { realtime: { text: 'news during the gap' } },
+  ]);
+  live.stop();
+}
+
 { // Nothing is sent before start or after stop; stop hangs up and says so.
   const { t, out, live } = setup();
   live.pushAudio('AQID');

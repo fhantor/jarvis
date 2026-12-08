@@ -276,4 +276,31 @@ for (const { skipAllow, answer, runs, asks } of [
   assert.ok(notes.some((n) => /report from the background agent/.test(n)), 'held news flushes on reconnected');
   brain.stop();
 }
+
+{ // Restore and memory context are silent: sendClientContent with turnComplete:false, never realtime text that
+  // would make her answer the same question again. Only agent news uses realtime text (she says it).
+  const t = fakeTransport(), out = [];
+  const brain = createLiveBrain({ emit: (e) => out.push(e), tools: [], system: () => '', key: 'k', model: 'm',
+    connect: t.connect, reconnectDelayMs: 25, retryNoHandle: true,
+    restoreContext: () => ({ liveState: 'the cart is open', rollingMemory: 'user: hello' }) });
+  await brain.start();
+  t.calls[0].server({ sessionResumptionUpdate: { resumable: true, newHandle: 'h-silent' } });
+  t.calls[0].params.callbacks.onclose({ code: 1006, reason: '' });
+  await until(() => t.calls.length === 2);
+  await new Promise((r) => setTimeout(r, 10)); // restore() waits for restoreContext
+  const contents = () => t.calls[1].sent.filter((m) => m.content);
+  assert.equal(contents().length, 1, 'restore is one silent context message');
+  assert.equal(contents()[0].content.turnComplete, false, 'it never starts a reply');
+  assert.match(contents()[0].content.turns[0].parts[0].text, /Silent reconnect context restoration/);
+  assert.equal(t.calls[1].sent.filter((m) => m.realtime?.text).length, 0, 'no realtime note for restore');
+  brain.context('extra silent context');
+  assert.equal(contents().length, 2);
+  assert.match(contents()[1].content.turns[0].parts[0].text, /extra silent context/);
+  assert.equal(t.calls[1].sent.filter((m) => m.realtime?.text).length, 0, 'silent context never starts a turn');
+  brain.news('Agent "docs" finished.');
+  await until(() => t.calls[1].sent.some((m) => m.realtime?.text));
+  assert.deepEqual(t.calls[1].sent.filter((m) => m.realtime?.text).map((m) => m.realtime.text), ['Agent "docs" finished.'],
+    'agent news keeps the spoken channel');
+  brain.stop();
+}
 console.log('livebrain: ok');

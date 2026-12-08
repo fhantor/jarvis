@@ -134,13 +134,13 @@ const asExpr = (src) => `(${src.replace(/^const \w+ = /, '').replace(/;\s*$/, ''
   // A real Live turn: fresh memory is awaited before routing, and changed ranked facts reach the call silently.
   const source = fnSrc('onUserTurn: async (text) => {', '\n  },');
   const makeTurn = ({ changed, facts }) => {
-    const calls = { prepare: [], news: [], classify: [], menu: 0, touch: [] };
+    const calls = { prepare: [], note: [], news: [], classify: [], menu: 0, touch: [] };
     const scope = {
       prepareTurnMemory: async (...a) => { calls.prepare.push(a); },
       lastFrontApp: 'Safari', session: { id: 'new-session' },
       lastRerankMeta: { changed }, rankedFacts: facts,
       touchFacts: (ids) => calls.touch.push(ids),
-      liveCall: { news: (n) => { calls.news.push(n); return true; } },
+      liveCall: { note: (n) => { calls.note.push(n); return true; }, news: (n) => { calls.news.push(n); return true; } },
       preClassifyRoute: async (...a) => { calls.classify.push(a); },
       smartRoute: null, routeMod: {}, config: {}, turnWords: '', turnImage: null,
       menu: () => { calls.menu++; },
@@ -153,9 +153,10 @@ const asExpr = (src) => `(${src.replace(/^const \w+ = /, '').replace(/;\s*$/, ''
   assert.equal(turn.calls.prepare.length, 1, 'the turn awaits a fresh memory snapshot');
   assert.equal(turn.calls.prepare[0][0], 'what do you know about me?');
   assert.equal(turn.calls.prepare[0][1].id, 'new-session', 'the lookup is session-scoped');
-  assert.equal(turn.calls.news.length, 1, 'changed facts are pushed to the call');
-  assert.match(turn.calls.news[0], /Silent memory context — use only if relevant, do not acknowledge/);
-  assert.match(turn.calls.news[0], /- f1: prefers tea\n- f2: works late/);
+  assert.equal(turn.calls.note.length, 1, 'changed facts are pushed to the call silently');
+  assert.match(turn.calls.note[0], /Silent memory context — use only if relevant, do not acknowledge/);
+  assert.match(turn.calls.note[0], /- f1: prefers tea\n- f2: works late/);
+  assert.equal(turn.calls.news.length, 0, 'memory is silent context, never spoken news');
   assert.deepEqual([...turn.calls.touch[0]], ['f1', 'f2'], 'the turn touches exactly the facts it just used');
   assert.equal(turn.calls.classify[0][0], 'what do you know about me?');
   assert.equal(turn.calls.classify[0][1].inCall, true);
@@ -163,10 +164,10 @@ const asExpr = (src) => `(${src.replace(/^const \w+ = /, '').replace(/;\s*$/, ''
   assert.equal(turn.calls.menu, 1);
   const stable = makeTurn({ changed: false, facts: [{ id: 'f1', text: 'prefers tea' }] });
   await stable.fn('thanks');
-  assert.equal(stable.calls.news.length, 0, 'an unchanged memory never spams the call');
+  assert.equal(stable.calls.note.length, 0, 'an unchanged memory never spams the call');
   const empty = makeTurn({ changed: true, facts: [] });
   await empty.fn('hello');
-  assert.equal(empty.calls.news.length, 0, 'an empty selection sends no note');
+  assert.equal(empty.calls.note.length, 0, 'an empty selection sends no note');
 }
 {
   const sigOf = (t) => createHash('sha256').update(t).digest('hex').slice(0, 8);

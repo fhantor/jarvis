@@ -86,4 +86,37 @@ assert.ok(bubbles.filter((b) => b.kind === 'listen').every((b) => b.closed), 'ha
   assert.deepEqual(sent().at(-1), { type: 'menu', id: 'stop', via: 'esc' });
   assert.ok(!sent().slice(-1).some((m) => m.type === 'live_hangup'));
 }
+
+// The bubble comes back on every listening, not just the first connect: her reply takes it, the next listening
+// brings it back while the call is still open.
+host({ kind: 'live', state: 'listening', hint: 'Live · Listening…' });
+const reopened = bubbles.at(-1);
+assert.equal(reopened.opts.placeholder, 'Live · Listening…');
+host({ kind: 'live', turn: true });
+assert.equal(reopened.closed, true, 'her reply takes the listening bubble');
+host({ kind: 'live', state: 'thinking' });
+host({ kind: 'live', state: 'listening', hint: 'Live · Listening… tap to hang up' });
+const afterReply = bubbles.at(-1);
+assert.notEqual(afterReply, reopened, 'a listening after the reply opens a new bubble');
+assert.equal(afterReply.closed, false);
+assert.equal(afterReply.opts.placeholder, 'Live · Listening… tap to hang up');
+
+// Soft Sleep still shows the call is there and how to wake it; Acting shows work is running.
+host({ kind: 'live', callState: 'soft_sleep', state: 'listening' });
+const sleeping = bubbles.at(-1);
+assert.equal(afterReply.closed, true, 'the listening bubble becomes the sleeping one');
+assert.equal(sleeping.opts.placeholder, 'Live · Sleeping — say Jarvis or tap to wake');
+assert.equal(sleeping.closed, false);
+host({ kind: 'live', callState: 'acting', state: 'thinking' });
+const working = bubbles.at(-1);
+assert.equal(sleeping.closed, true);
+assert.equal(working.opts.placeholder, 'Live · Working…');
+assert.equal(working.closed, false);
+host({ kind: 'live', callState: 'active_call', state: 'listening', hint: 'Live · Listening… tap to hang up' });
+const awake = bubbles.at(-1);
+assert.equal(working.closed, true);
+assert.equal(awake.opts.placeholder, 'Live · Listening… tap to hang up');
+assert.equal(awake.closed, false);
+host({ kind: 'live', state: 'closed' });
+assert.equal(awake.closed, true);
 console.log('host live tests: passed');

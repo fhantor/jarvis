@@ -221,6 +221,8 @@ const TAP_LIMIT: f64 = 0.25;
 const RELEASE_DEBOUNCE: f64 = 0.09;
 const PAUSE_ENDS: f64 = 1.5;
 const MAX_SESSION: f64 = 60.0;
+// A tap-started hands-free session stays on until a second tap, but not forever: the mic is open.
+const HANDS_FREE_MAX: f64 = 120.0;
 // Keep the mic open a moment after release so a word said while letting go isn't clipped.
 const TAIL: f64 = 0.3;
 const FINAL_TIMEOUT: f64 = 30.0;
@@ -280,6 +282,11 @@ struct Voice {
     phase: Phase,
     chord: u8,
     chord_at: f64,
+    // A tap-started hands-free session: stays on across utterances until a second tap or a cancel.
+    hands_free: bool,
+    hands_free_at: f64,
+    // When the chord went down during hands-free: released before TAP_LIMIT turns it off, held becomes PTT.
+    hands_free_press_at: Option<f64>,
     listen_at: f64,
     /// How long a hands-free take waits for words before giving up (auto-listen's setting; 8 s otherwise).
     nothing_wait: f64,
@@ -360,6 +367,9 @@ impl Voice {
             phase: Phase::Idle,
             chord: keys::mask(&["control".into(), "option".into()]).expect("default chord"),
             chord_at: 0.0,
+            hands_free: false,
+            hands_free_at: 0.0,
+            hands_free_press_at: None,
             listen_at: 0.0,
             nothing_wait: 8.0,
             heard_at: 0.0,
@@ -555,6 +565,9 @@ impl Voice {
                     }
                 } else if released {
                     self.phase = Phase::HandsFree;
+                    self.hands_free = true;
+                    self.hands_free_at = now;
+                    self.hands_free_press_at = None;
                     self.show_listening("handsfree", now);
                 } else if down && now - self.chord_at >= TAP_LIMIT {
                     self.phase = Phase::Holding;
@@ -572,10 +585,55 @@ impl Voice {
                 }
             }
             Phase::HandsFree => {
-                // Pressing again switches to push-to-talk; letting go then sends.
-                if chord && !prev && !self.blocked {
-                    self.phase = Phase::Holding;
-                    self.released_at = None;
+                if !self.hands_free {
+                    // Listening started from the panel or --talk: a chord press is push-to-talk, as before.
+                    if chord && !prev && !self.blocked {
+                        self.phase = Phase::Holding;
+                        self.released_at = None;
+                        return;
+                    }
+                } else {
+                    // A second press is a tap to stop; held past the tap limit it is push-to-talk for this take.
+                    if chord && !prev && !self.blocked {
+                        self.chord_at = now;
+                        self.hands_free_press_at = Some(now);
+                    }
+                    if let Some(at) = self.hands_free_press_at {
+                        if !chord {
+                            self.hands_free_press_at = None;
+                            if now - at < TAP_LIMIT {
+                                self.end("tapped off", now);
+                                return self.stop_hands_free(now);
+                            }
+                            // Released after a hold without an intermediate tick: finish that held take.
+                            self.phase = Phase::Holding;
+                            self.listen_at = now;
+                            self.released_at = Some(now);
+                            return;
+                        }
+                        if now - at >= TAP_LIMIT {
+                            self.hands_free_press_at = None;
+                            self.phase = Phase::Holding;
+                            self.released_at = None;
+                            self.report_empty = false;
+                            self.show_listening("hold", now);
+                            return;
+                        }
+                        return; // still inside the tap window: don't end the take on a pause yet
+                    }
+                }
+                // A tap session has a total cap; each utterance still ends at MAX_SESSION below.
+                if self.hands_free && now - self.hands_free_at >= HANDS_FREE_MAX {
+                    log("hands-free limit reached");
+                    let heard = self.spoke || !self.best.is_empty();
+                    self.hands_free = false;
+                    self.hands_free_press_at = None;
+                    if heard {
+                        self.end("hands-free limit", now);
+                        self.finish();
+                    } else {
+                        self.stop_hands_free(now);
+                    }
                     return;
                 }
                 let quiet = now - self.heard_at.max(self.voice_at);
@@ -584,7 +642,7 @@ impl Voice {
                     if self.spoke && now - self.voice_at > PAUSE_ENDS {
                         self.end("pause", now);
                         self.finish();
-                    } else if !self.spoke && now - self.listen_at > self.nothing_wait && now - self.voice_at > PAUSE_ENDS {
+                    } else if !self.hands_free && !self.spoke && now - self.listen_at > self.nothing_wait && now - self.voice_at > PAUSE_ENDS {
                         self.end("nothing heard", now);
                         self.cancel();
                     } else if now - self.listen_at > MAX_SESSION {
@@ -597,7 +655,7 @@ impl Voice {
                 } else if !self.best.is_empty() && stale > STALE_ENDS {
                     self.end("no new words", now);
                     self.finish();
-                } else if self.best.is_empty() && !self.reading && now - self.listen_at > self.nothing_wait && now - self.voice_at > PAUSE_ENDS {
+                } else if !self.hands_free && self.best.is_empty() && !self.reading && now - self.listen_at > self.nothing_wait && now - self.voice_at > PAUSE_ENDS {
                     self.end("nothing heard", now);
                     self.cancel();
                 } else if now - self.listen_at > MAX_SESSION {
@@ -887,7 +945,6 @@ impl Voice {
         self.tail_until = None;
         self.final_until = None;
         self.take += 1;
-        self.phase = Phase::Idle;
         // A take started by "Hey Jarvis" must tell the sidecar so it can pass wakeWordUsed to its ambient gate.
         let via_wake = self.woke;
         self.woke = false;
@@ -906,6 +963,13 @@ impl Voice {
             log("nothing said, dropped the circled area");
             self.report_empty = false;
         }
+        if self.hands_free {
+            // A tap session keeps going: this utterance is sent, then the mic reopens for the next one.
+            self.report_empty = false;
+            let now = self.now();
+            return self.rearm_hands_free(now);
+        }
+        self.phase = Phase::Idle;
         emit(json!({ "type": "state", "state": "idle" }));
         // Listened but got no words: say so instead of closing silently.
         if text.is_empty() && self.report_empty {
@@ -914,7 +978,50 @@ impl Voice {
         self.report_empty = false;
     }
 
+    /// A tap session was sent: keep it on and open the mic for the next thing said, without losing its first word.
+    fn rearm_hands_free(&mut self, now: f64) {
+        self.phase = Phase::HandsFree;
+        self.hands_free_press_at = None;
+        self.ptt_held = false;
+        self.released_at = None;
+        self.tail_until = None;
+        self.final_until = None;
+        self.reading = false;
+        self.read_len = 0;
+        self.heard_len = 0;
+        self.best.clear();
+        self.spoke = false;
+        self.report_empty = false;
+        self.show_listening("handsfree", now);
+    }
+
+    /// The second tap (or the total cap) ends a tap session: stop the mic and send nothing.
+    fn stop_hands_free(&mut self, now: f64) {
+        self.hands_free = false;
+        self.hands_free_at = 0.0;
+        self.hands_free_press_at = None;
+        self.ptt_held = false;
+        self.stop_audio();
+        self.buf.lock().unwrap().clear();
+        self.tail_until = None;
+        self.final_until = None;
+        self.take += 1;
+        self.reading = false;
+        self.read_len = 0;
+        self.heard_len = 0;
+        self.best.clear();
+        self.spoke = false;
+        self.report_empty = false;
+        self.phase = Phase::Idle;
+        self.ink.clear(now);
+        log("hands-free off");
+        emit(json!({ "type": "state", "state": "idle" }));
+    }
+
     fn cancel(&mut self) {
+        self.hands_free = false;
+        self.hands_free_at = 0.0;
+        self.hands_free_press_at = None;
         self.ptt_held = false;
         self.stop_audio();
         self.buf.lock().unwrap().clear();
@@ -937,6 +1044,9 @@ impl Voice {
         if self.phase != Phase::Idle {
             return;
         }
+        self.hands_free = false;
+        self.hands_free_at = 0.0;
+        self.hands_free_press_at = None;
         let now = self.now();
         self.arm(now);
         self.nothing_wait = wait.unwrap_or(8.0).clamp(3.0, 15.0);
@@ -1095,7 +1205,11 @@ impl Voice {
 
     /// Jarvis saw its show/hide shortcut: that chord press was a shortcut, not a request to talk.
     fn external_cancel(&mut self) {
-        if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
+        // Esc/abort/panel stop ends a tap session too, even while its last utterance is being finalized.
+        let hands_free = self.hands_free;
+        self.hands_free = false;
+        self.hands_free_press_at = None;
+        if hands_free || matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
             self.cancel();
         }
         if self.highlight_down {
@@ -2086,6 +2200,110 @@ mod tests {
         v.tick_highlight_with(t0 + 0.02, right_alt, [0; 4]);
         assert!(!v.highlight_down, "the chord plus right Alt is a shortcut");
         assert!(v.highlight_blocked);
+        let _ = std::fs::remove_file(wav);
+    }
+
+    /// Tap the chord once and return the moment hands-free came on.
+    fn tap_hands_free(v: &mut Voice, t0: f64) -> f64 {
+        v.tick_keys_with(t0, chord_held(), [0; 4]);
+        assert_eq!(v.phase, Phase::Armed);
+        v.tick_keys_with(t0 + 0.01, no_mods(), [0; 4]);
+        let at = t0 + 0.01 + RELEASE_DEBOUNCE + 0.001;
+        v.tick_keys_with(at, no_mods(), [0; 4]);
+        assert_eq!(v.phase, Phase::HandsFree);
+        assert!(v.hands_free);
+        at
+    }
+
+    #[test]
+    fn a_tap_session_ignores_silence() {
+        let (mut v, _jobs, wav) = voice();
+        let t0 = v.now();
+        let hf = tap_hands_free(&mut v, t0);
+        v.tick_keys_with(hf + 30.0, no_mods(), [0; 4]);
+        assert_eq!(v.phase, Phase::HandsFree, "silence never ends a tap session");
+        assert!(v.hands_free);
+        assert!(v.source.is_some(), "the mic stays open");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn a_pause_sends_one_take_then_hands_free_rearms() {
+        let (mut v, jobs, wav) = voice();
+        let t0 = v.now();
+        let hf = tap_hands_free(&mut v, t0);
+        assert!(v.source.is_some());
+        v.spoke = true;
+        v.on_text(v.take, "hello there".into(), false);
+        let spoken_at = v.now();
+        v.voice_at = spoken_at;
+        v.heard_at = spoken_at;
+        v.tick_keys_with(hf + PAUSE_ENDS + 0.2, no_mods(), [0; 4]);
+        assert_eq!(v.phase, Phase::Finishing, "a pause sends that utterance");
+        // The mic's tail is over: the whole utterance goes for one last read.
+        v.close_take(v.now());
+        let job = jobs.try_recv().expect("one closing read");
+        assert!(job.last);
+        assert!(v.source.is_none(), "the mic is off while the take is read");
+        v.on_text(job.take, "hello there".into(), true);
+        assert_eq!(v.phase, Phase::HandsFree, "the tap session stays on");
+        assert!(v.hands_free);
+        assert!(v.source.is_some(), "the mic reopened for the next utterance");
+        assert!(v.best.is_empty());
+        assert!(jobs.try_recv().is_err(), "one take per utterance");
+        v.tick_keys_with(hf + 20.0, no_mods(), [0; 4]);
+        assert_eq!(v.phase, Phase::HandsFree, "and it keeps listening after the take");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn a_second_tap_turns_hands_free_off() {
+        let (mut v, jobs, wav) = voice();
+        let t0 = v.now();
+        let hf = tap_hands_free(&mut v, t0);
+        v.tick_keys_with(hf + 5.0, chord_held(), [0; 4]);
+        assert_eq!(v.phase, Phase::HandsFree, "the press waits to see tap or hold");
+        v.tick_keys_with(hf + 5.1, no_mods(), [0; 4]);
+        assert_eq!(v.phase, Phase::Idle);
+        assert!(!v.hands_free);
+        assert!(v.source.is_none(), "the mic is off");
+        assert!(jobs.try_recv().is_err(), "no empty take");
+        v.tick_keys_with(hf + 30.0, no_mods(), [0; 4]);
+        assert_eq!(v.phase, Phase::Idle, "and it stays off");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn holding_in_hands_free_is_push_to_talk_then_resumes() {
+        let (mut v, _jobs, wav) = voice();
+        let t0 = v.now();
+        let hf = tap_hands_free(&mut v, t0);
+        v.tick_keys_with(hf + 5.0, chord_held(), [0; 4]);
+        v.tick_keys_with(hf + 5.0 + TAP_LIMIT + 0.01, chord_held(), [0; 4]);
+        assert_eq!(v.phase, Phase::Holding, "a held press becomes push-to-talk");
+        assert!(v.hands_free);
+        v.tick_keys_with(hf + 6.0, no_mods(), [0; 4]);
+        v.tick_keys_with(hf + 6.0 + RELEASE_DEBOUNCE + 0.01, no_mods(), [0; 4]);
+        assert_eq!(v.phase, Phase::Finishing);
+        v.close_take(v.now());
+        assert_eq!(v.phase, Phase::HandsFree, "letting go resumes hands-free");
+        assert!(v.hands_free);
+        assert!(v.source.is_some(), "the mic reopened");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn cancel_ends_hands_free_and_stops_the_mic() {
+        let (mut v, jobs, wav) = voice();
+        let t0 = v.now();
+        let hf = tap_hands_free(&mut v, t0);
+        v.tick_keys_with(hf + 5.0, no_mods(), [0; 4]);
+        assert!(v.source.is_some());
+        v.handle(Ev::Hotkey { slot: Slot::Abort, pressed: true });
+        assert_eq!(v.phase, Phase::Idle);
+        assert!(!v.hands_free);
+        assert!(v.source.is_none(), "abort stops the mic");
+        assert!(jobs.try_recv().is_err(), "nothing is sent");
         let _ = std::fs::remove_file(wav);
     }
 }

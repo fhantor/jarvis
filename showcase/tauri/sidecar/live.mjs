@@ -73,7 +73,8 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
   let turn = 0, audioOut = false, heard = '', said = '';
   let userTurn = true; // the next words heard start a new turn of theirs
   let userTurnDispatched = false; // the current words have already been sent to the caller as a userTurn
-  const pendingNotes = []; // notes from a moment without a socket: held until the silent reconnect opens one
+  const pendingNotes = []; // spoken notes from a moment without a socket: held until the silent reconnect opens one
+  const pendingContexts = []; // silent context from a gap: added to the next session without starting a reply
   const live = { state: 'closed' };
   // Send the user's words as soon as they are known, before her answer or a tool makes the turn end.
   const dispatchUserTurn = () => {
@@ -96,6 +97,7 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     try { session?.close(); } catch {}
     session = null;
     pendingNotes.length = 0;
+    pendingContexts.length = 0;
     userTurnDispatched = false;
   };
   const fail = (reason, message) => {
@@ -226,7 +228,10 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       appliedEffort = reqEffort;
       pendingReconfig = false;
       if (!resuming || fresh) tries = 0; // a clean call or a fresh session starts its retry budget over
-      // Notes held through the drop go into the new session before its reconnected event (silent: no state flash).
+      // Context and notes held through the drop go into the new session before its reconnected event (no state flash).
+      while (pendingContexts.length && session && !stopped) {
+        send('sendClientContent', { turns: [{ role: 'user', parts: [{ text: pendingContexts.shift() }] }], turnComplete: false });
+      }
       while (pendingNotes.length && session && !stopped) {
         send('sendRealtimeInput', { text: pendingNotes.shift() });
       }
@@ -244,7 +249,7 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       if (!stopped) return;
       stopped = false; handle = null; sessionThinking = null; appliedEffort = null; pendingReconfig = false;
       tries = 0; userTurn = true; userTurnDispatched = false;
-      pendingNotes.length = 0;
+      pendingNotes.length = 0; pendingContexts.length = 0;
       await open(false);
     },
     stop() {
@@ -256,6 +261,16 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     pushAudio(pcm) { send('sendRealtimeInput', { audio: { data: b64(pcm), mimeType: `audio/pcm;rate=${LIVE_IN_RATE}` } }); },
     /** One picture (a screenshot or a crop) into the call. */
     pushImage(data, mimeType = 'image/png') { send('sendRealtimeInput', { video: { data: b64(data), mimeType } }); },
+    /**
+     * Silent context for the model: sendClientContent with turnComplete:false adds it to the conversation without
+     * starting a reply, so internal notes never make her answer twice. Held during a gap, like a note.
+     */
+    pushContext(text) {
+      if (stopped) return;
+      const line = String(text);
+      if (session) send('sendClientContent', { turns: [{ role: 'user', parts: [{ text: line }] }], turnComplete: false });
+      else pendingContexts.push(line);
+    },
     /** A line of text for her to take in and answer (e.g. a background agent's news). */
     pushNote(text) {
       if (stopped) return;
@@ -271,7 +286,7 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       if (!session || stopped) return currentEffort;
       const want = thinkingConfigFor(model, currentEffort);
       if (currentEffort !== appliedEffort) {
-        send('sendRealtimeInput', { text: `[Session directive — thinking effort: ${currentEffort ?? 'off'}]` });
+        live.pushContext(`[Session directive — thinking effort: ${currentEffort ?? 'off'}]`);
         appliedEffort = currentEffort;
       }
       // The same thinking mode (high -> max) only needs the directive. A different one cannot reuse the old handle:

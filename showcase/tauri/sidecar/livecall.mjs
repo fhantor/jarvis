@@ -345,6 +345,8 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       if (!brain && !opening) return Promise.resolve(this.toggle()).then(() => { setState(CALL_STATES.ACTIVE); return true; });
       return wake();
     },
+    /** Wake a Soft Sleep call in place (true when it was asleep); never hangs up. */
+    wake() { return wake(); },
     get effort() { return brain?.effort ?? currentEffort; },
     setEffort(level) { currentEffort = level || null; brain?.setEffort?.(currentEffort); return currentEffort; },
     /** Optional VAD metadata from the helper; never required for pcm(data) to keep working. */
@@ -406,7 +408,9 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     },
     /** Busy: a call is open and something is going on in it (she's talking or thinking, or a tool runs). */
     busy: () => !!brain && !brain.quiet(),
-    /** A background agent's news for the open call; false when there's no call to take it. */
+    /** Silent context for the open call (memory, routing): never starts a reply. False when there's no call. */
+    note(text) { if (!brain) return false; brain.context(text); return true; },
+    /** A background agent's news for the open call: spoken, so she tells them; false when there's no call. */
     news(text) { if (!brain) return false; brain.news(text); return true; },
   };
 }

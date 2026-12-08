@@ -486,21 +486,32 @@
   // ---------- Live mode (a Gemini Live call) ----------
   // The call has its own listening bubble, never the voice helper's listening state, so an Allow that's open stays
   // open (in Classic, starting to talk closes it as a no). Her words come through the agent stream, as in Classic.
-  // The bubble opens when the call does and again when they speak; between turns her reply stays up.
+  // The bubble follows the call: every listening brings it back after her reply, and callState says Sleeping (Soft
+  // Sleep) or Working (Acting). Between turns her reply stays up.
   // liveOn: a call is open or being made (Esc hangs it up, so Esc is held meanwhile).
-  let liveHint = 'Live · Listening…', liveFresh = false, liveOn = false; // fresh: the bubble still says Connecting
+  let liveHint = 'Live · Listening…', liveState = null, liveOn = false, liveShown = null; // liveShown: the bubble's text
   function onLive(m) {
     const a = getAgent();
     if (m.state) liveOn = m.state !== 'closed';
-    if (m.turn) { liveFresh = false; if (!notchOn()) { listen?.close(); listen = null; } return; }
-    if (m.state === 'closed') { liveFresh = false; listen?.close(); listen = null; if (notchOn() && !responding) N().close(); return; }
+    if (m.callState) liveState = m.callState;
+    if (m.turn) { if (!notchOn()) { listen?.close(); listen = null; liveShown = null; } return; }
+    if (m.state === 'closed') { liveState = null; listen?.close(); listen = null; liveShown = null; if (notchOn() && !responding) N().close(); return; }
     if (m.hint) liveHint = m.hint;
-    const open = () => { if (!listen && !ask) { endTalk(); listen = a.listen({ placeholder: liveHint }); } };
-    if (m.heard != null) { liveFresh = false; if (notchOn()) N().heard(m.heard); else { open(); listen?.set(m.heard); } return; }
-    if (m.state === 'connecting' || (m.state === 'listening' && liveFresh)) {
-      liveFresh = m.state === 'connecting';
+    const placeholder = () => (liveState === 'soft_sleep' ? 'Live · Sleeping — say Jarvis or tap to wake'
+      : liveState === 'acting' ? 'Live · Working…' : liveHint);
+    // The bubble follows the call, not one fresh connect: a listening event after her turn brings it back. Its text
+    // changes only for a callState (sleeping/working), never on each listening, so a partial transcript is kept.
+    const open = () => {
+      if (ask) return;
+      if (listen && liveShown !== placeholder()) { listen.close(); listen = null; liveShown = null; }
+      if (!listen) { endTalk(); listen = a.listen({ placeholder: placeholder() }); liveShown = placeholder(); }
+    };
+    if (m.heard != null) { if (notchOn()) N().heard(m.heard); else { open(); listen?.set(m.heard); } return; }
+    if (liveState === 'soft_sleep') { if (notchOn()) N().listen(); else open(); return; }
+    if (liveState === 'acting') { if (notchOn()) N().think(); else open(); return; }
+    if (m.state === 'connecting' || m.state === 'listening') {
       if (notchOn()) { N().listen(); return; }
-      listen?.close(); listen = null; open();
+      open();
     } else if (m.state === 'thinking') { if (notchOn()) N().think(); else listen?.processing(); }
   }
 
