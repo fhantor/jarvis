@@ -42,6 +42,11 @@ const NO_WRITE = [
   /(^|\/)\.local\/share\/(systemd|dbus-1|applications|kservices[56]?)(\/|$)/, /\.desktop$/i,
   /(^|\/)\.(xprofile|xinitrc|xsession|xsessionrc|pam_environment|bash_login|bash_logout)$/,
 ];
+const foldWin = (p) => (process.platform === 'win32' ? String(p ?? '').toLowerCase() : String(p ?? ''));
+const ci = (list) => list.map((re) => (re.ignoreCase ? re : new RegExp(re.source, `${re.flags}i`)));
+const SECRET_CI = ci(SECRET);
+const PRIVATE_CI = ci(PRIVATE);
+const NO_WRITE_CI = ci(NO_WRITE);
 const SYSTEM_ROOTS = ['/System', '/usr', '/bin', '/sbin', '/etc', '/private', '/Library', '/Applications', '/var', '/opt', '/cores'];
 
 const norm = (p, home) => {
@@ -49,7 +54,10 @@ const norm = (p, home) => {
   const abs = s === '~' ? h : s.startsWith('~/') ? path.join(h, s.slice(2)) : isAbs(s) ? s : path.join(h, s);
   return path.normalize(abs).replace(/(.)\/$/, '$1');
 };
-const rel = (abs, home) => { const h = slash(home); return abs === h ? '' : abs.startsWith(h + '/') ? abs.slice(h.length + 1) : abs; };
+const rel = (abs, home) => {
+  const h = slash(home), fa = foldWin(abs), fh = foldWin(h);
+  return fa === fh ? '' : fa.startsWith(fh + '/') ? abs.slice(h.length + 1) : abs;
+};
 // Where a path really leads once symlinks are followed (also a dangling link, or a path not made yet): a link in a
 // harmless folder can point into ~/.ssh or a startup file.
 function realOf(abs, depth = 0) {
@@ -107,9 +115,9 @@ export const toolLog = ({ turn, id, name, args }) => ({ turn, id, name, args: re
 export function checkRead(p, home, { recursive = false } = {}) {
   home = slash(home);
   const abs = norm(p, home), all = bothOf(abs), hit = (list) => all.some((a) => list.some((re) => re.test(rel(a, home)) || re.test(a)));
-  if (hit(SECRET)) return { ...verdict(BLOCK, `${p} holds passwords or keys, so I never read it.`), path: abs };
-  if (hit(PRIVATE)) return { ...verdict(BLOCK, `${p} is another app's private data. Reading it sets off macOS privacy prompts.`), path: abs };
-  if (recursive && (abs === home || abs === '/' || /^[a-z]:$/i.test(abs) || abs === path.join(home, 'Library') || abs === path.join(home, 'AppData') || /^(\/Users|\/Volumes|\/home|[a-z]:\/Users)$/i.test(abs))) {
+  if (hit(SECRET_CI)) return { ...verdict(BLOCK, `${p} holds passwords or keys, so I never read it.`), path: abs };
+  if (hit(PRIVATE_CI)) return { ...verdict(BLOCK, `${p} is another app's private data. Reading it sets off macOS privacy prompts.`), path: abs };
+  if (recursive && (foldWin(abs) === foldWin(home) || abs === '/' || /^[a-z]:$/i.test(abs) || foldWin(abs) === foldWin(path.join(home, 'Library')) || foldWin(abs) === foldWin(path.join(home, 'AppData')) || /^(\/Users|\/Volumes|\/home|[a-z]:\/Users)$/i.test(abs))) {
     return { ...verdict(BLOCK, `Searching all of ${p} reaches into other apps' data and sets off macOS privacy prompts. Pick a specific folder, or use Spotlight (mdfind) to find files by name.`), path: abs };
   }
   return { ...verdict(SAFE), path: abs };
@@ -135,15 +143,15 @@ export function checkWrite(p, home, { exists = false, own = null, readOnly = [] 
   home = slash(home);
   const abs = norm(p, home), r = rel(abs, home), all = bothOf(abs);
   if (inReadOnly(abs, home, readOnly)) return { ...verdict(BLOCK, READ_ONLY_REASON), path: abs };
-  if (all.some((a) => [...SECRET, ...NO_WRITE].some((re) => re.test(rel(a, home)) || re.test(a)))) {
+  if (all.some((a) => [...SECRET_CI, ...NO_WRITE_CI].some((re) => re.test(rel(a, home)) || re.test(a)))) {
     return { ...verdict(BLOCK, `${p} is a protected file (keys, settings, startup scripts or an app), so I won't write to it.`), path: abs };
   }
-  const realHome = realOf(home), inside = (a) => [home, realHome].some((h) => a.startsWith(h + '/')) || /^\/(private\/)?tmp\//.test(a);
+  const realHome = realOf(home), inside = (a) => [home, realHome].some((h) => foldWin(a).startsWith(foldWin(h) + '/')) || /^\/(private\/)?tmp\//.test(a);
   if (!all.every(inside)) {
     return { ...verdict(BLOCK, `I only write files inside your home folder, not ${p}.`), path: abs };
   }
   if (exists && own) {
-    const o = norm(own, home), ro = realOf(o), within = (a) => [o, ro].some((d) => a === d || a.startsWith(d + '/'));
+    const o = norm(own, home), ro = realOf(o), within = (a) => [o, ro].some((d) => foldWin(a) === foldWin(d) || foldWin(a).startsWith(foldWin(d) + '/'));
     if (all.every(within)) return { ...verdict(SAFE), path: abs };
   }
   if (exists) return { ...verdict(ASK, `Overwrite ${r || abs}?`), path: abs };
@@ -362,7 +370,7 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
     if (!/[/~.]/.test(a) || a.startsWith('-') && !a.includes('=')) continue;
     const t = a.includes('=') ? a.split('=').slice(1).join('=') : a;
     if (/^[a-z]+:\/\//i.test(t)) continue;
-    const isSecret = (x) => bothOf(norm(x, home)).some((n) => SECRET.some((re) => re.test(rel(n, home)) || re.test(n))) || SECRET.some((re) => re.test(x));
+    const isSecret = (x) => bothOf(norm(x, home)).some((n) => SECRET_CI.some((re) => re.test(rel(n, home)) || re.test(n))) || SECRET_CI.some((re) => re.test(x));
     if (isSecret(t)) return verdict(BLOCK, `${t} holds passwords or keys, so I never touch it.`);
     if (/[*?[]/.test(t)) {
       const hits = globHits(t, home, cwd);
@@ -374,7 +382,7 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   if (name === 'mkdir') {
     for (const a of pathArgs.filter((x) => !x.startsWith('-'))) {
       const w = checkWrite(a, home, { own: opts.own, readOnly: opts.readOnly });
-      if (w.level === BLOCK) return w.path.startsWith(slash(home) + '/') || /^\/(private\/)?tmp\//.test(w.path) ? verdict(BLOCK, w.reason) : verdict(ASK, w.reason);
+      if (w.level === BLOCK) return foldWin(w.path).startsWith(foldWin(slash(home)) + '/') || /^\/(private\/)?tmp\//.test(w.path) ? verdict(BLOCK, w.reason) : verdict(ASK, w.reason);
     }
     return verdict(SAFE);
   }
@@ -733,13 +741,15 @@ export const ACTION_RISK_QUESTIONS = {
  * ever *adds* a confirmation, never clears a rule hit. Result uses the usual SAFE/ASK/BLOCK levels.
  */
 export async function decisionGate({ kind = '', action = {}, untrustedText = '', decision = null, threshold = 0.7, highImpact = false } = {}) {
-  const parts = [untrustedText, action.command, action.path, action.content, action.url, action.typedAddress];
+  const actionParts = [action.command, action.path, action.content, action.url, action.typedAddress];
   // A mark carries the page URL and the element's visible words; both are untrusted page content and must be
   // checked by the rules and the Decision Layer before the click is allowed.
-  if (Array.isArray(action.marks)) for (const m of action.marks) parts.push([m?.url, m?.role, m?.label].filter(Boolean).join(' '));
-  if (Array.isArray(action.steps)) for (const s of action.steps) parts.push([s?.do, s?.text, s?.field, s?.option, s?.key].filter(Boolean).join(' '));
-  const surface = parts.filter(Boolean).join(' ');
-  const rule = detectActionRisk(surface);
+  if (Array.isArray(action.marks)) for (const m of action.marks) actionParts.push([m?.url, m?.role, m?.label].filter(Boolean).join(' '));
+  if (Array.isArray(action.steps)) for (const s of action.steps) actionParts.push([s?.do, s?.text, s?.field, s?.option, s?.key].filter(Boolean).join(' '));
+  const actionSurface = actionParts.filter(Boolean).join(' ');
+  const untrustedSurface = String(untrustedText ?? '').trim();
+  const fullSurface = [actionSurface, untrustedSurface].filter(Boolean).join(' ');
+  const rule = detectActionRisk(fullSurface);
   const base = { confidence: rule.confidence, kinds: rule.kinds, usedFallback: true, fallbackReason: 'offline_rules', answers: {}, kind };
   if (rule.block) return { ...base, level: BLOCK, reason: rule.reason };
   if (rule.risk) return { ...base, level: ASK, reason: rule.reason };
@@ -749,7 +759,11 @@ export async function decisionGate({ kind = '', action = {}, untrustedText = '',
   const askModel = !!decision && typeof decision.decide === 'function';
   if (!askModel) return { ...base, level: SAFE, reason: '' };
   try {
-    const r = await decision.decide({ input: { text: clip(surface, 1200) }, questions: ACTION_RISK_QUESTIONS });
+    const modelText = [
+      actionSurface ? `Action (${kind || 'tool'}): ${clip(actionSurface, 700)}` : '',
+      untrustedSurface ? `Observed context: ${clip(untrustedSurface, 500)}` : '',
+    ].filter(Boolean).join('\n');
+    const r = await decision.decide({ input: { text: modelText }, questions: ACTION_RISK_QUESTIONS });
     const answers = r?.answers ?? {};
     const hits = Object.entries(answers).filter(([, a]) => a?.value && clampRisk(a.confidence) >= t).map(([id]) => id);
     const confidence = Object.values(answers).reduce((m, a) => Math.max(m, clampRisk(a?.confidence)), 0);

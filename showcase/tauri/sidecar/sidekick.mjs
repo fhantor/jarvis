@@ -38,7 +38,7 @@ import { CHECK_MS, DEFAULT_DISTRACTIONS, check as focusCheck, parseDistractions,
 import { saveCardImage } from './cardimage.mjs';
 import { cleanWakeName, wakeName } from './wakename.mjs';
 import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, LIVE_MODELS, liveModelOf, liveVoiceOf, setLiveModel, setLiveVoice, setVoiceMode, voiceModeOf } from './voicemode.mjs';
-import { CALL_STATES, cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
+import { CALL_STATES, CUT_IN, cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
 import { createAmbientGate } from './ambient.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
@@ -872,7 +872,7 @@ const refreshAmbientGate = () => { ambientGate = makeAmbientGate(); };
 const browserBridge = createBrowserBridge({ port: () => config.cdpPort ?? process.env.JARVIS_CDP_PORT ?? 9222, urlGuard: guardFetch });
 const guiMarks = createSom({ bridge: browserBridge });
 let lastCursorContext = '';
-const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn } = createTools({
+const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn, cursorContext } = createTools({
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
   firedReminders: () => firedReminders,
   allowActions: () => config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, ask, openUrl, userName,
@@ -1125,11 +1125,22 @@ const memoryStatsSafe = () => cachedMemoryStats; // panel state is synchronous; 
 /** Async half of memory selection: livePrompt stays synchronous and reads the snapshot this refreshes. */
 async function prepareTurnMemory(context = '', session = null) {
   memoryPrepared = true;
-  await refreshMemoryStats();
+  const ws = currentWorkspace();
   const q = String(context ?? '').slice(0, 2000);
-  let candidates;
-  try { candidates = (await storeMod.searchMemoryCandidates?.(q, { limit: 20, workspace: currentWorkspace() })) ?? pickFacts(q, 40); }
-  catch { candidates = pickFacts(q, 40); }
+  let candidates, snap = null;
+  if (typeof storeMod.readTurnMemorySnapshot === 'function') {
+    try {
+      snap = await storeMod.readTurnMemorySnapshot({ query: q, limit: 20, workspace: ws, sessionId: session?.id ?? null });
+    } catch { snap = null; }
+  }
+  if (snap) {
+    if (snap.stats) cachedMemoryStats = snap.stats;
+    candidates = Array.isArray(snap.candidates) && snap.candidates.length ? snap.candidates : pickFacts(q, 40);
+  } else {
+    await refreshMemoryStats();
+    try { candidates = (await storeMod.searchMemoryCandidates?.(q, { limit: 20, workspace: currentWorkspace() })) ?? pickFacts(q, 40); }
+    catch { candidates = pickFacts(q, 40); }
+  }
   if (!Array.isArray(candidates)) candidates = pickFacts(q, 40);
   const rank = await loadRank();
   if (config.memoryRerank === false || !rank?.rerankMemories) {
@@ -1148,12 +1159,17 @@ async function prepareTurnMemory(context = '', session = null) {
     }
   }
   // Rolling handoff and the workspace's episode are read for the live block; both are best-effort.
-  try {
-    // A fresh session's id has no handoff yet: memdb matches the session first, then falls back to this workspace.
-    const rawHandoff = (await storeMod.latestHandoff?.({ sessionId: session?.id ?? null, workspace: currentWorkspace() })) ?? null;
-    cachedHandoff = handoffVisible(rawHandoff) ? rawHandoff : null;
-  } catch { cachedHandoff = null; }
-  try { cachedEpisode = ((await storeMod.listEpisodes?.({ workspace: currentWorkspace(), limit: 1 })) ?? [])[0] ?? null; } catch { cachedEpisode = null; }
+  if (snap) {
+    cachedHandoff = handoffVisible(snap.handoff) ? snap.handoff : null;
+    cachedEpisode = snap.episode ?? null;
+  } else {
+    try {
+      // A fresh session's id has no handoff yet: memdb matches the session first, then falls back to this workspace.
+      const rawHandoff = (await storeMod.latestHandoff?.({ sessionId: session?.id ?? null, workspace: currentWorkspace() })) ?? null;
+      cachedHandoff = handoffVisible(rawHandoff) ? rawHandoff : null;
+    } catch { cachedHandoff = null; }
+    try { cachedEpisode = ((await storeMod.listEpisodes?.({ workspace: ws, limit: 1 })) ?? [])[0] ?? null; } catch { cachedEpisode = null; }
+  }
   return rankedFacts;
 }
 /** Episodic state + working handoff: written after a memory pass or a fold, never into the second brain's _raw/. */
@@ -1801,7 +1817,7 @@ async function refreshCursorContext() {
   lastCursorContext = ''; // never leak an earlier turn's cursor context while a new read is in flight
   if (!config.pointAndSpeak) return '';
   try {
-    const ctx = await tools.cursorContext?.() ?? '';
+    const ctx = await cursorContext?.() ?? '';
     if (seq === cursorSeq && config.pointAndSpeak) lastCursorContext = ctx;
   } catch {
     if (seq === cursorSeq) lastCursorContext = '';
@@ -1810,7 +1826,7 @@ async function refreshCursorContext() {
 }
 // Always-on voice: what the audio helper reports, and the live echo gate. AEC (the helper's own cancellation)
 // means her own voice can reach Gemini for barge-in, so the local zero-fill gate is off; without AEC it is on.
-let voiceCaps = { aec: null, loopback: null, vad: null };
+let voiceCaps = { aec: null, loopback: null, vad: null, vadOnnx: null };
 let vadInfo = { speech: false, prob: 0 };
 const echoGateActive = () => {
   const mode = ['auto', 'on', 'off'].includes(config.echoGateMode) ? config.echoGateMode : 'auto';
@@ -1841,7 +1857,15 @@ const pushVisionWindowNote = async (reason = '') => {
   lastVisionWindowNote = label;
   liveCall.note?.(`[Active window: ${label}]`);
 };
-const LIVE_CORE_TOOLS = new Set(['take_screenshot', 'read_window', 'read_browser_page', 'focus_app', 'open', 'act_in_app', 'web_search', 'web_fetch', 'read_file', 'list_files', 'search_files', 'write_file', 'remember_commitment', 'show_list', 'draw', 'send_agent']);
+const LIVE_CORE_TOOLS = new Set([
+  'take_screenshot', 'list_windows', 'read_window', 'read_browser_page',
+  'list_marks', 'act_on_mark', 'context_at_cursor',
+  'focus_app', 'open', 'act_in_app',
+  'web_search', 'web_fetch',
+  'read_file', 'list_files', 'search_files', 'write_file', 'run_command',
+  'remember_commitment', 'forget_fact', 'show_list', 'draw', 'use_skill',
+  'send_agent', 'tell_agent', 'answer_agent', 'agent_report',
+]);
 const liveVision = createLiveVision({
   captureFrame: async () => {
     if (!HANDS_OK) return null;
@@ -1903,7 +1927,7 @@ const liveCall = createLiveCall({
   newTurn: () => { const n = startRequest(); refreshCursorContext().catch(() => {}); return n; },
   log: logLine,
   inkStarted: (id, seg) => ink.started(id, seg),
-  cutIn: MAC ? undefined : null,
+  cutIn: () => (MAC || !echoGateActive() ? CUT_IN : null),
   echoGate: () => echoGateActive(),
   // A hung-up call gets the memory pass a Classic conversation gets when it ends (logged as memory, why live_<how>).
   onEnd: (messages, why) => { liveCall.setActing?.(false); return memoryPass({ id: 'live', messages }, `live_${why}`); },
@@ -3039,6 +3063,7 @@ function onAudioCaps(m) {
     aec: m.aec == null ? null : !!m.aec,
     loopback: m.loopback == null ? null : !!m.loopback,
     vad: m.vad == null ? null : !!m.vad,
+    vadOnnx: m.vad_onnx == null ? null : !!m.vad_onnx,
   };
   logLine('audio_caps', voiceCaps);
   if (config.echoGateMode === 'on' && voiceCaps.aec) sendDuplex();
@@ -3574,6 +3599,7 @@ async function onSpoken(text, area, { wakeWordUsed = false } = {}) {
 // help. A frame the user circled is user-initiated (onSpoken's shouldInspectVision) and is never gated here.
 let lastIdleFrame = null, idleVisionInFlight = false;
 async function onIdleFrame(m = {}) {
+  if (config.liveVision !== false && liveVision.active) return;
   if (!config.ambientGating || !liveCall.open || busy || intro || onboarding || idleVisionInFlight || !HANDS_OK) return;
   const app = String(m.app ?? ''), title = String(m.title ?? '');
   const changed = m.changed === true || !lastIdleFrame || lastIdleFrame.app !== app || lastIdleFrame.title !== title;

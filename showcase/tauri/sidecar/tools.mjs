@@ -313,6 +313,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       return c;
     };
   }
+  const activeHands = new Set();
   async function hands(...args) {
     if (!HANDS) throw new Error('This needs the Jarvis app.');
     // Acting in an app may take the real cursor: meanwhile clicks go through the overlay, even where the Sidekick or
@@ -327,8 +328,17 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       if (ev.ev === 'borrow') ui({ kind: 'hands', borrow: true });
       else if (ev.ev === 'step' && Array.isArray(ev.bounds) && ev.bounds.length === 4 && ev.bounds.every(Number.isFinite)) ui({ kind: 'hands', step: { bounds: ev.bounds } });
     } : undefined;
-    let r;
-    try { r = await runHands(args, { timeout: 120_000, onLine }); } finally { if (acting) ui({ kind: 'hands', on: false }); }
+    let r, spawned = null;
+    try {
+      r = await runHands(args, {
+        timeout: 120_000,
+        onLine,
+        onSpawn: (c) => { spawned = c; activeHands.add(c); },
+      });
+    } finally {
+      if (spawned) activeHands.delete(spawned);
+      if (acting) ui({ kind: 'hands', on: false });
+    }
     let res;
     try { res = JSON.parse(r.stdout.trim().split('\n').pop() || '{}'); } catch { throw new Error(`hands helper failed: ${r.stderr.trim().slice(0, 200) || 'no output'}`); }
     if (res.ok === false && !res.cancelled) {
@@ -342,6 +352,12 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     }
     return res;
   }
+  hands.stopAll = () => {
+    for (const c of [...activeHands]) {
+      activeHands.delete(c);
+      try { c.kill(); } catch {}
+    }
+  };
   async function readWindow(target = 'front') {
     const t = String(target || 'front');
     const read = () => Promise.all([hands('ui', t === 'front' ? 'front' : `app:${t}`), hands('windows').catch(() => null)]);

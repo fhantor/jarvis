@@ -508,5 +508,47 @@ await cp('CP-10 Live gets the look and the mic; switching to Classic hangs up an
 });
 
 mgr.stopAll();
+
+await cp('CP-12 mid-speech streaming caption never fires watchdog; cancelled hanging tool restores quiet()', async () => {
+  const { z } = await import('zod');
+  const stalls = [];
+  const hangTool = {
+    name: 'slow_hang',
+    description: 'Never finishes on its own',
+    parameters: z.object({}),
+    execute: () => new Promise(() => {}),
+  };
+  const b = createLiveBrain({
+    emit: (e) => { if (e.type === 'stall') stalls.push(e); },
+    connect,
+    key: 'k',
+    tools: [hangTool],
+    system: () => 'You are Jarvis.',
+    watchdogMs: 50,
+  });
+  await b.start();
+  const sock = sessions.at(-1);
+  // Long user speech with streaming partial captions must NOT fire watchdog.
+  for (let i = 0; i < 4; i++) {
+    sock.server({ serverContent: { inputTranscription: { text: `part ${i} `, finished: false } } });
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.equal(stalls.length, 0, 'streaming partial captions never fire watchdog');
+  // Finished user speech with silence triggers watchdog once.
+  sock.server({ serverContent: { inputTranscription: { text: 'done', finished: true } } });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(stalls.length, 1, 'userTurn silence fires watchdog');
+
+  // Cancelled hanging tool clears running map so quiet() immediately returns true.
+  sock.server({ toolCall: { functionCalls: [{ id: 'hang-1', name: 'slow_hang', args: {} }] } });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(b.quiet(), false, 'not quiet while tool runs');
+  sock.server({ toolCallCancellation: { ids: ['hang-1'] } });
+  sock.server({ serverContent: { turnComplete: true } });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(b.quiet(), true, 'cancelled hanging tool immediately clears running so quiet() is true');
+  b.stop();
+});
+
 console.log('e2e live tests passed');
 process.exit(0);

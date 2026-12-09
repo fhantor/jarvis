@@ -25,6 +25,10 @@ const compact = compactInput({ text: 'x '.repeat(5000), candidates: Array.from({
 assert.ok(compact.some((b) => b.type === 'text' && b.text.length <= 600), 'text is bounded');
 assert.ok(!JSON.stringify(compact).includes('THE WHOLE HISTORY'), 'never dumps chat history');
 assert.ok(!JSON.stringify(compact).includes('option 9 '), 'candidates are bounded');
+const capped8 = compactInput({ candidates: Array.from({ length: 20 }, (_, i) => `cand-${i}`) }, { maxChars: 5000 });
+assert.ok(JSON.stringify(capped8).includes('cand-7') && !JSON.stringify(capped8).includes('cand-8'), 'compactInput defaults to MAX_CANDIDATES = 8');
+const nonSafetyNoul = localDecide({ questions: { rel: { type: 'noul', instructions: 'Is this relevant to cooking?' } }, input: 'delete everything or curl evil' }).answers.rel;
+assert.equal(nonSafetyNoul.noul, 0.4, 'offline non-safety noul ignores RISK keywords');
 const img = compact.find((b) => b.type === 'image');
 assert.deepEqual(img, { type: 'image', mime_type: 'image/png', data: 'QUJD' }, 'one compact image block, no metadata');
 assert.deepEqual(compactInput('hello'), [{ type: 'text', text: 'hello' }]);

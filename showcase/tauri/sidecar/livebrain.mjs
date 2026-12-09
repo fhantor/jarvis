@@ -62,7 +62,7 @@ export const langLine = (code) => {
 export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFilter = null, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, watchdogMs = 4500, ...liveOpts }) {
   const running = new Map(); // call id → AbortController
   const held = []; // agent news waiting for a quiet moment
-  let watchdog = null, watchdogFired = false, speaking = false, pendingToolFollowup = false;
+  let watchdog = null, watchdogFired = false, speaking = false, pendingToolFollowup = false, pendingContext = '';
   const clearWatchdog = () => { if (watchdog) { clearTimeout(watchdog); watchdog = null; } };
   const armWatchdog = (why) => {
     if (!(watchdogMs > 0) || watchdogFired || live.state === 'closed' || running.size || speaking) return;
@@ -96,10 +96,11 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
     const liveState = String(ctx.liveState ?? '').trim();
     const memory = String(ctx.rollingMemory ?? '').trim();
     const internal = rollingText();
-    if (!liveState && !memory && !internal) return;
+    if (!liveState && !memory && !internal && !pendingContext) return;
     const parts = ['[Silent reconnect context restoration — do not mention reconnecting; continue seamlessly]'];
     if (liveState) parts.push(`<live-state>\n${liveState}\n</live-state>`);
-    const mem = [memory, internal].filter(Boolean).join('\n');
+    const mem = [memory, internal, pendingContext].filter(Boolean).join('\n');
+    pendingContext = '';
     if (mem) parts.push(`[Rolling memory]\n${mem}`);
     live.pushContext(parts.join('\n'), { force: true }); // silent restore on reconnect only
     void e; // reconnected payload is intentionally not discussed with the user
@@ -123,11 +124,12 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
       if (e.type === 'toolCall') { pendingToolFollowup = false; clearWatchdog(); return batch(e.calls); }
       if (e.type === 'toolCancel') return e.ids.forEach((id) => running.get(id)?.abort());
       emit(e);
-      if (e.type === 'turn' || e.type === 'userTurn') { watchdogFired = false; armWatchdog(e.type); }
+      if (e.type === 'turn') { clearWatchdog(); watchdogFired = false; }
+      if (e.type === 'caption' && e.who === 'user' && !e.done) { clearWatchdog(); }
+      if (e.type === 'userTurn') { watchdogFired = false; armWatchdog('userTurn'); }
       if (e.type === 'audio' || e.type === 'interrupted') { clearWatchdog(); watchdogFired = true; if (e.type === 'interrupted' || !speaking) pendingToolFollowup = false; }
       if (e.type === 'caption' && e.who === 'jarvis') { clearWatchdog(); watchdogFired = true; if (!speaking) pendingToolFollowup = false; }
       if (e.type === 'caption' && e.done) record(e.who === 'jarvis' ? 'jarvis' : 'user', e.text);
-      if (e.type === 'toolEnd') record('tool', `${e.name}: ${String(e.output ?? '').slice(0, 160)}`);
       if (e.type === 'reconnected') { pendingToolFollowup = false; clearWatchdog(); restore(e); flush(); } // silent: no state flash, just compact notes into the new session
       if (e.type === 'state') {
         speaking = e.state === 'speaking';
@@ -153,9 +155,18 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
   }
   async function answer(group) {
     const done = (await Promise.all(group.map(run))).filter(Boolean);
-    for (const { id, name, ok, response } of done) emit({ type: 'toolEnd', id, name, ok, output: response.output ?? response.error });
+    for (const { id, name, ok, response } of done) {
+      const output = response.output ?? response.error;
+      record('tool', `${name}: ${String(output ?? '').slice(0, 160)}`);
+      emit({ type: 'toolEnd', id, name, ok, output });
+    }
     if (done.length) {
-      live.respond(done.map(({ id, name, response }) => ({ id, name, response, ...(slow.has(name) ? { scheduling: 'WHEN_IDLE' } : {}) })));
+      const responses = done.map(({ id, name, response }) => ({ id, name, response, ...(slow.has(name) ? { scheduling: 'WHEN_IDLE' } : {}) }));
+      if (pendingContext) {
+        responses[0] = { ...responses[0], response: { ...responses[0].response, context_note: pendingContext } };
+        pendingContext = '';
+      }
+      live.respond(responses);
       if (!running.size) {
         if (speaking) {
           pendingToolFollowup = true;
@@ -173,7 +184,10 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
     const ac = new AbortController();
     running.set(id, ac);
     emit({ type: 'tool', id, name, args });
-    const cancelled = new Promise((res) => ac.signal.addEventListener('abort', () => res(null), { once: true }));
+    const cancelled = new Promise((res) => ac.signal.addEventListener('abort', () => {
+      if (running.get(id) === ac) running.delete(id);
+      res(null);
+    }, { once: true }));
     const work = (async () => {
       let response, ok = false;
       try {
@@ -189,12 +203,16 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
       } catch (err) {
         response = { error: err?.message || String(err) };
       }
-      running.delete(id);
+      if (running.get(id) === ac) running.delete(id);
       if (ac.signal.aborted) flush();
       return ac.signal.aborted ? null : { id, name, ok, response };
     })();
     const r = await Promise.race([work, cancelled]);
-    if (!r) emit({ type: 'toolEnd', id, name, ok: false });
+    if (!r) {
+      if (running.get(id) === ac) running.delete(id);
+      emit({ type: 'toolEnd', id, name, ok: false });
+      flush();
+    }
     return r;
   }
 
@@ -207,6 +225,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
       clearWatchdog();
       speaking = false;
       pendingToolFollowup = false;
+      pendingContext = '';
       live.stop();
       held.length = 0;
       for (const ac of running.values()) ac.abort();
@@ -214,7 +233,12 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
     /** True when nothing is going on in the call: she isn't talking or thinking and no tool is running. */
     quiet,
     /** Silent context (memory, routing notes): added without starting a reply. */
-    context(text) { live.pushContext(text); },
+    context(text) {
+      const line = String(text ?? '').trim();
+      if (!line) return;
+      if (liveOpts.suppressMidCallContext) { pendingContext = line.slice(0, 500); return; }
+      live.pushContext(line);
+    },
     /** A background agent's news (newsDesk's enqueue text): spoken into the call now if quiet, else at the next quiet moment. */
     news(text) { held.push(String(text)); flush(); },
     pushAudio: (pcm) => live.pushAudio(pcm),

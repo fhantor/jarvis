@@ -66,6 +66,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   // echoGate: true = cancel her echo locally by zero-filling while she speaks; false = AEC handles it, so the real
   // mic frames go in (full duplex, barge-in works). A function is evaluated per frame (a live AEC/QoS decision).
   const echoGateOn = () => (typeof echoGate === 'function' ? !!echoGate() : !!echoGate);
+  const cutInCfg = () => (typeof cutIn === 'function' ? cutIn() : cutIn);
   let micMuted = false; // Quick Mute: keep the call up but stop sending mic frames
   let currentEffort = null;
   let vadInfo = { speech: null, prob: 0 }; // optional VAD metadata from the helper (vadEvent / vad gate)
@@ -387,7 +388,13 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     enterSoftSleep: () => enterSoftSleep(),
     /** Wake a sleeping call (or open one when none is open) without toggling/hanging it up. */
     wakeCall() {
-      if (!brain && !opening) return Promise.resolve(this.toggle()).then(() => { setState(CALL_STATES.ACTIVE); return true; });
+      if (!brain && !opening) {
+        return Promise.resolve(this.toggle()).then(() => {
+          if (!brain) return false;
+          setState(CALL_STATES.ACTIVE);
+          return true;
+        });
+      }
       return wake();
     },
     /** Wake a Soft Sleep call in place (true when it was asleep); never hangs up. */
@@ -417,11 +424,12 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       const { rms, ms } = frameLevel(data);
       stats.ms += ms; stats.sq += rms * rms * ms; stats.peak = Math.max(stats.peak, rms);
       if (rms > 0.02 && vadInfo.speech !== false) noteActivity(); // a voiced frame wakes Soft Sleep
-      if (!cutIn || !speechId || !vadAllows()) { loudMs = 0; return; }
-      loudMs = rms >= cutIn.rms ? loudMs + ms : 0;
-      if (loudMs < cutIn.holdMs) return;
+      const ci = cutInCfg();
+      if (!ci || !speechId || !vadAllows()) { loudMs = 0; return; }
+      loudMs = rms >= ci.rms ? loudMs + ms : 0;
+      if (loudMs < ci.holdMs) return;
       // He's talking over her: fade her out smoothly now; Gemini's `interrupted` follows and ends the turn.
-      loudMs = 0; cutId = speechId; speechId = null;
+      loudMs = 0; cutId = speechId; speechId = null; playEnd = 0;
       ui({ kind: 'speech', stop: true, fadeMs: 45 });
     },
     /** Pushes a picture into an open or connecting call, queueing until listening if still connecting (never opens a closed call). */

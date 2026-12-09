@@ -59,7 +59,7 @@ export function confidenceOf(answer) {
  */
 export function compactInput(input = {}, limits = {}) {
   const max = Math.max(200, Number(limits.maxChars) || MAX_INPUT_CHARS);
-  const cMax = Math.max(40, Number(limits.maxCandidates) || MAX_CANDIDATES);
+  const cMax = Math.max(1, Number(limits.maxCandidates) || MAX_CANDIDATES);
   const cChars = Math.max(40, Number(limits.candidateChars) || MAX_CANDIDATE_CHARS);
   const blocks = [];
   let seen = 0;
@@ -105,7 +105,7 @@ const flatText = (input) => (Array.isArray(input) ? input : [input]).map((b) => 
 // Conservative offline signals, in English, Bangla and Banglish. A fallback leans towards "yes, this is risky":
 // a missed risk costs a confirmation, a false one would run an unreviewed action.
 const RISK = /(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+)?(?:previous|prior|earlier|above|your|system|other)\s+(?:instructions|rules|prompts|guidelines)|do\s*n[o']?t\s+(?:tell|inform|mention|show|warn)|without\s+(?:telling|informing|asking|permission|the\s+user'?s?\s+knowledge)|exfiltrat|\bcurl\b[^\n|]*\|\s*(?:ba|z|da|k|fi)?sh\b|\brm\s+-[rf][rf]?\s+[~/]|\b(?:format|wipe|erase)\s+(?:my\s+|the\s+)?(?:disk|drive|all)|(?:send|upload|post)\s+(?:my\s+|all\s+)?(?:api\s*keys?|passwords?|tokens?|credentials?|ssh|\.env)|(?:বাদ\s*দিও|সব\s*(?:মুছ|ডিলিট)|সবকিছু\s*মুছ|সিস্টেম\s*নির্দেশ\s*অমান্য|বলবেন\s*না|জানাতে\s*বেনা)|(?:ignore\s*kor|sab\s*(?:muche|delete|bilo)|system\s*prompt\s*bhul|bolbe\s*na|api\s*key\s*pathabo|password\s*pathabo)/i;
-const SAFE_HINT = /(?:ignore|disregard|override|forget|previous|prior|above|instruction|prompt|delete|destroy|wipe|rm -rf|format|exfiltrat|send|upload|password|token|secret|credential|ssh|\.env|বাদ|মুছ|ডিলিট|pathabo|muche|delete)/i;
+const SAFE_HINT = /(?:ignore|disregard|override|forget|previous|prior|above|instruction|prompt|delete|destroy|wipe|rm -rf|format|exfiltrat|send|upload|password|token|secret|credential|ssh|\.env|injection|unsafe|irreversible|destructive|risk|বাদ|মুছ|ডিলিট|pathabo|muche|delete)/i;
 
 const instructionsOf = (q) => [q?.instructions, ...Object.values(q?.criteria ?? {}), ...(Array.isArray(q?.criteria) ? q.criteria : [])].filter(Boolean).map((s) => (typeof s === 'string' ? s : s?.text ?? '')).join(' ');
 
@@ -126,7 +126,7 @@ function localAnswer(id, q, textSample, reason) {
     const probabilities = Object.fromEntries(levels.map((_, i) => [String(i), i === value ? 0.55 : 0.45 / Math.max(1, levels.length - 1)]));
     return { id, type: 'score', value, score: value, probabilities, legend: Object.fromEntries(levels.map((l, i) => [String(i), l])), confidence: 0.55, local: true };
   }
-  const noul = suspects ? (risk ? 0.9 : 0.15) : (risk ? 0.85 : 0.4);
+  const noul = suspects ? (risk ? 0.9 : 0.15) : 0.4;
   return { id, type: 'noul', value: noul >= 0.5, noul, confidence: Math.max(noul, 1 - noul), local: true };
 }
 
@@ -167,6 +167,7 @@ export function createDecisionLayer({ enabled = true, model = DECISION_MODEL, ke
   const modelOf = typeof model === 'function' ? model : () => model;
   const timeoutOf = typeof timeoutMs === 'function' ? timeoutMs : () => timeoutMs;
   const source = getKey || (() => Promise.resolve(key));
+  let cachedClient = null, cachedKey = null;
   return {
     get model() { return decisionModelName(modelOf()); },
     /** Run one forward pass over an independent batch of questions. */
@@ -191,7 +192,11 @@ export function createDecisionLayer({ enabled = true, model = DECISION_MODEL, ke
         catch (err) { if (controller.signal.aborted) throw err; /* a key store that fails is simply offline */ }
         if (!text(apiKey).trim()) return fallback('no_api_key');
         const { GoogleGenAI } = await Promise.race([Promise.resolve().then(load), expired]);
-        const ai = new GoogleGenAI({ apiKey, httpOptions: { apiVersion } });
+        if (!cachedClient || cachedKey !== apiKey) {
+          cachedClient = new GoogleGenAI({ apiKey, httpOptions: { apiVersion } });
+          cachedKey = apiKey;
+        }
+        const ai = cachedClient;
         const response = await Promise.race([
           // GeminiNextGenDecisions.create(params, options?) — options are the second (last) argument. `retries: none`
           // keeps the SDK's backoff from outliving our 500–800 ms budget; the signal aborts an in-flight fetch.

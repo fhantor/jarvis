@@ -14,6 +14,8 @@ const RULE_FILES = ['AGENTS.md', 'CLAUDE.md'];
 
 /** A typed folder path → { ok, dir } or { ok: false, why }. It has to be a folder that exists, inside the home folder
  *  (where it really leads, after links) and not the home folder itself. '' means off. */
+const normCmp = (p) => (process.platform === 'win32' ? String(p ?? '').toLowerCase() : String(p ?? ''));
+
 export function checkSecondBrain(raw, home) {
   let d = String(raw ?? '').trim().replace(/^["']|["']$/g, '');
   if (!d) return { ok: false, why: 'empty' };
@@ -23,8 +25,8 @@ export function checkSecondBrain(raw, home) {
   let real, h;
   try { if (!statSync(d).isDirectory()) return { ok: false, why: "That's a file, not a folder." }; real = realpathSync(d); } catch { return { ok: false, why: "I can't find that folder on this computer." }; }
   try { h = realpathSync(home); } catch { h = path.resolve(home); }
-  if (real === h) return { ok: false, why: 'Pick the second brain folder itself, not your whole home folder.' };
-  if (!real.startsWith(h + path.sep)) return { ok: false, why: 'The second brain folder has to be inside your home folder.' };
+  if (normCmp(real) === normCmp(h)) return { ok: false, why: 'Pick the second brain folder itself, not your whole home folder.' };
+  if (!normCmp(real).startsWith(normCmp(h + path.sep))) return { ok: false, why: 'The second brain folder has to be inside your home folder.' };
   return { ok: true, dir: d };
 }
 
@@ -82,7 +84,7 @@ function realOf(p) {
   }
 }
 const homeOf = (home) => { try { return realpathSync(home); } catch { return path.resolve(home); } };
-const inside = (p, dir) => p.startsWith(dir + path.sep);
+const inside = (p, dir) => normCmp(p).startsWith(normCmp(dir + path.sep));
 
 /** One location's typed path → { ok, dir } or { ok: false, why }. Any location: a full path inside the home folder
  *  (where it really leads), not the home folder itself and not a file. It needn't exist yet. '' means unset. */
@@ -92,7 +94,7 @@ export function checkLocation(raw, home) {
   if (d == null) return { ok: false, why: 'Give the full path of the folder, like ~/Documents/Notes.' };
   try { if (!statSync(d).isDirectory()) return { ok: false, why: "That's a file, not a folder." }; } catch {}
   const real = realOf(d), h = homeOf(home);
-  if (real === h) return { ok: false, why: 'Pick a folder in it, not your whole home folder.' };
+  if (normCmp(real) === normCmp(h)) return { ok: false, why: 'Pick a folder in it, not your whole home folder.' };
   if (!inside(real, h)) return { ok: false, why: 'It has to be inside your home folder.' };
   return { ok: true, dir: d };
 }

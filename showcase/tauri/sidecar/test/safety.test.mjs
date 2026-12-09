@@ -1,6 +1,6 @@
 // The safety rules: what runs on its own, what needs a yes, what never runs. Run: npm test
 import assert from 'node:assert/strict';
-import { ASK, BLOCK, SAFE, checkBrowserAction, checkDrawAction, checkFocusApp, checkLink, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, detectActionRisk, isPrivateAddress, isYes, redactArgs, splitCommand } from '../safety.mjs';
+import { ASK, BLOCK, SAFE, checkBrowserAction, checkDrawAction, checkFocusApp, checkLink, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, decisionGate, detectActionRisk, isPrivateAddress, isYes, redactArgs, splitCommand } from '../safety.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
@@ -647,4 +647,31 @@ console.log('safety loophole tests: passed');
     target: 'brave', tab_action: undefined, scroll_to_load: true, query: '[6 chars]',
   });
   console.log('browser & focus safety tests: passed');
+}
+
+// Step 1 hardening: Windows uppercase path/secret protection & decisionGate actionSurface priority.
+{
+  if (process.platform === 'win32') {
+    const winHome = 'C:\\Users\\Fahim';
+    assert.equal(checkRead('C:\\Users\\Fahim\\.SSH\\ID_RSA', winHome).level, BLOCK);
+    assert.equal(checkRead('C:\\Users\\Fahim\\.ENV', winHome).level, BLOCK);
+    assert.equal(checkWrite('C:\\Users\\Fahim\\.ENV', winHome).level, BLOCK);
+    assert.equal(checkWrite('c:\\users\\fahim\\notes.txt', winHome).level, SAFE);
+  }
+  const seen = [];
+  const res = await decisionGate({
+    kind: 'command',
+    action: { command: 'npm test --special-flag' },
+    untrustedText: 'x '.repeat(850),
+    decision: {
+      async decide({ input }) {
+        seen.push(input.text);
+        return { usedFallback: false, answers: { destructive: { value: false, confidence: 0.1 } } };
+      },
+    },
+  });
+  assert.equal(res.level, SAFE);
+  assert.equal(seen.length, 1);
+  assert.ok(seen[0].includes('npm test --special-flag'), '1500+ chars of untrustedText must not push out action.command');
+  console.log('step1 safety hardening tests: passed');
 }

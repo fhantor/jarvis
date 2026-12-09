@@ -120,7 +120,7 @@ export function createGatewayFetch(fetchImpl = fetch, cache = gatewayRejections)
       request = { ...init, body: JSON.stringify(parsed) };
     }
     const response = await fetchImpl(url, request);
-    if (response?.status !== 400 || !parsed) return response;
+    if ((response?.status !== 400 && response?.status !== 422) || !parsed) return response;
     const present = paramsIn(parsed);
     if (!present.length) return response;
     let detail = '';

@@ -322,6 +322,23 @@ console.log('CDP target/URL safety tests: passed');
   assert.equal(cRes.ok, true);
   assert.equal(cRes.id, 'p2');
   assert.ok(closedUrls.some((u) => u.endsWith('/json/close/p2')), 'closeTab hits /json/close/<id>');
+  const cMiss = await bc.closeTab('non-existent-tab-xyz');
+  assert.equal(cMiss.ok, false, 'non-matching query does not close list[0]');
+  assert.equal(closedUrls.length, 1);
+
+  let boxModelCalls = 0;
+  class NoNodeWS extends FakeWS {
+    send(json) {
+      const m = JSON.parse(json);
+      if (m.method === 'DOM.querySelector') return queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: m.id, result: { nodeId: 0 } }) }));
+      if (m.method === 'DOM.getBoxModel') { boxModelCalls++; }
+      super.send(json);
+    }
+  }
+  const bn = createBrowserBridge({ port: 9222, fetchImpl: mockFetch(twoTabs), WebSocketImpl: NoNodeWS });
+  assert.equal(await bn.click(999), null, 'boxFor(999) returns null when node is missing');
+  assert.equal(boxModelCalls, 0, 'boxFor(999) does not call DOM.getBoxModel');
+  bn.close();
   bc.close();
 }
 console.log('CDP timeout/close tests: passed');

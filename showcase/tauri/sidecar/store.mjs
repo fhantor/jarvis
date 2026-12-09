@@ -757,6 +757,42 @@ export async function searchMemoryCandidates(query, opts = {}) {
   return Array.isArray(rows) && rows.length ? rows : pickFacts(query, limit);
 }
 
+/** Batched per-turn memory read: candidates, handoff, latest episode, and stats in a single SQLite cycle. */
+export async function readTurnMemorySnapshot({ query = '', limit = 20, workspace = null, sessionId = null } = {}) {
+  const disk = freshJsonFacts(), lim = Number(limit) || 20, q = String(query ?? '');
+  const emptyStats = { sqlite: false, dbPath: null, activeFacts: 0, supersededFacts: 0, episodes: 0, handoffs: 0, migratedBackup: null };
+  if (memoryReadOnly) {
+    return { stats: emptyStats, candidates: pickFacts(q, lim), handoff: null, episode: null };
+  }
+  const snap = await withMemDb((db) => {
+    let candidates;
+    if (disk.trusted) {
+      if (db.activeFactsDigest() !== factsDigest(disk.facts)) {
+        reconciledOnce = true;
+        db.reconcileFacts(disk.facts);
+      }
+      candidates = db.searchHybrid(q, { limit: lim, workspace });
+      if ((!candidates || !candidates.length) && disk.facts.length) {
+        db.reconcileFacts(disk.facts);
+        candidates = db.searchHybrid(q, { limit: lim, workspace });
+      }
+    } else {
+      const out = db.searchHybrid(q, { limit: lim, workspace });
+      candidates = Array.isArray(out) && out.length ? out : preSqliteFacts(q, { limit: lim, workspace });
+    }
+    const handoff = db.latestHandoff({ sessionId, workspace }) ?? null;
+    const episode = (db.listEpisodes({ workspace, limit: 1 }) ?? [])[0] ?? null;
+    const stats = db.stats() ?? emptyStats;
+    return {
+      stats,
+      candidates: Array.isArray(candidates) && candidates.length ? candidates : pickFacts(q, lim),
+      handoff,
+      episode,
+    };
+  });
+  return snap ?? { stats: emptyStats, candidates: pickFacts(q, lim), handoff: null, episode: null };
+}
+
 export async function upsertEpisode(ep) {
   loadMemory();
   if (memoryReadOnly) return null; // a newer memory.json makes every SQLite write off limits

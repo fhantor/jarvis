@@ -466,3 +466,24 @@ console.log('batched touchFacts tests: passed');
   await S.closeMemDb();
 }
 console.log('mid-run memory version tests: passed');
+
+// ---------- readTurnMemorySnapshot returns batched results and reuses stored embeddings ----------
+{
+  const baseDir = mk('snapshot-batch');
+  const S = await importStore('phase4-snapshot', baseDir);
+  const jsonPath = file(S.DIR, 'memory.json');
+  fs.mkdirSync(S.DIR, { recursive: true });
+  fs.writeFileSync(jsonPath, JSON.stringify({ version: 1, commitments: [], facts: [] }));
+  await S.addFact('Fahim prefers Bengali Live replies');
+  await S.flushWrites();
+  await S.upsertEpisode({ workspace: 'ws-snap', project: 'jarvis', summary: 'testing snapshot' });
+  await S.saveHandoff({ sessionId: 'sess-snap', workspace: 'ws-snap', summary: 'handoff summary', openThreads: ['t1'] });
+
+  const snap = await S.readTurnMemorySnapshot({ query: 'Bengali replies', limit: 10, workspace: 'ws-snap', sessionId: 'sess-snap' });
+  assert.equal(snap.stats.activeFacts, 1);
+  assert.ok(snap.candidates.some((c) => /Bengali/.test(c.text)));
+  assert.equal(snap.handoff?.summary, 'handoff summary');
+  assert.equal(snap.episode?.summary, 'testing snapshot');
+  await S.closeMemDb();
+}
+console.log('batched readTurnMemorySnapshot tests: passed');

@@ -70,6 +70,10 @@ export function applySchema(db) {
       state_json TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS handoffs (id TEXT PRIMARY KEY, session_id TEXT, summary TEXT, open_threads_json TEXT,
       workspace TEXT, created_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_facts_active ON facts(active);
+    CREATE INDEX IF NOT EXISTS idx_episodes_ws ON episodes(workspace, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_handoffs_sess ON handoffs(session_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_handoffs_ws ON handoffs(workspace, created_at DESC);
   `);
 }
 
@@ -162,6 +166,7 @@ export function createMemDb({ dir = dataPaths().dir, jsonPath = path.join(dir, '
       try {
         await fs.mkdir(dir, { recursive: true, mode: 0o700 });
         db = new mod.DatabaseSync(dbPath);
+        db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;');
         applySchema(db);
         const done = db.prepare("SELECT value FROM meta WHERE key = 'migrated'").get();
         if (!done) {
@@ -311,9 +316,14 @@ export function createMemDb({ dir = dataPaths().dir, jsonPath = path.join(dir, '
         } catch { /* an empty or unusual query just falls back to vector + recency */ }
       }
       const vec = embedText(q);
-      const rows = d.prepare('SELECT * FROM facts').all().filter((r) => includeSuperseded || r.active);
+      const rows = (includeSuperseded
+        ? d.prepare('SELECT * FROM facts')
+        : d.prepare('SELECT * FROM facts WHERE active = 1')).all();
       const scored = rows.map((r) => {
-        const f = factRow(r), fs = fts.get(r.id) ?? 0, vs = Math.max(0, cosineSimilarity(vec, embedText(r.text)));
+        const f = factRow(r), fs = fts.get(r.id) ?? 0;
+        const cached = r.embedding ? jsonOf(r.embedding, null) : null;
+        const factVec = Array.isArray(cached) && cached.length === vec.length ? cached : embedText(r.text);
+        const vs = Math.max(0, cosineSimilarity(vec, factVec));
         const recency = Math.max(0, 1 - (now() - (r.used_at ?? r.updated_at ?? r.created_at)) / (90 * 864e5));
         const boost = (project && r.project === project ? 0.15 : 0) + (workspace && r.project === workspace ? 0.1 : 0);
         f.ftsScore = fs; f.vecScore = vs;

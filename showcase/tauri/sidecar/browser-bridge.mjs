@@ -38,17 +38,36 @@ const EXTRACT = `(() => {
     return r.width > 1 && r.height > 1 && s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) > 0; };
   const label = (e) => (e.getAttribute('aria-label') || e.getAttribute('title') || e.getAttribute('placeholder') || e.value || e.innerText || e.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
   const role = (e) => e.getAttribute('role') || ({ A: 'link', BUTTON: 'button', INPUT: e.type === 'checkbox' ? 'checkbox' : 'textbox', SELECT: 'combobox', TEXTAREA: 'textbox', SUMMARY: 'button' }[e.tagName] || e.tagName.toLowerCase());
-  const selector = (e) => {
-    if (e.id && /^[A-Za-z][\\w-]*$/.test(e.id)) return '#' + e.id;
+  const unique = (s) => { try { return document.querySelectorAll(s).length === 1; } catch { return false; } };
+  const esc = (v) => String(v).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+  const selector = (e, idx) => {
+    if (e.id && /^[A-Za-z][\\w-]*$/.test(e.id) && unique('#' + e.id)) return '#' + e.id;
+    const tid = e.getAttribute('data-testid');
+    if (tid && unique('[data-testid="' + esc(tid) + '"]')) return '[data-testid="' + esc(tid) + '"]';
+    const nm = e.getAttribute('name');
+    if (nm && unique(e.tagName.toLowerCase() + '[name="' + esc(nm) + '"]')) return e.tagName.toLowerCase() + '[name="' + esc(nm) + '"]';
+    const al = e.getAttribute('aria-label');
+    if (al && unique('[aria-label="' + esc(al) + '"]')) return '[aria-label="' + esc(al) + '"]';
     const parts = []; let n = e;
-    while (n && n.nodeType === 1 && parts.length < 5) {
+    while (n && n.nodeType === 1 && parts.length < 12) {
       let p = n.tagName.toLowerCase();
-      if (n.id && /^[A-Za-z][\\w-]*$/.test(n.id)) { parts.unshift('#' + n.id); break; }
+      if (n.id && /^[A-Za-z][\\w-]*$/.test(n.id) && unique('#' + n.id)) {
+        parts.unshift('#' + n.id);
+        const cand = parts.join(' > ');
+        if (unique(cand)) return cand;
+        break;
+      }
       const same = n.parentElement ? [...n.parentElement.children].filter((x) => x.tagName === n.tagName) : [];
       if (same.length > 1) p += ':nth-of-type(' + (same.indexOf(n) + 1) + ')';
-      parts.unshift(p); n = n.parentElement;
+      parts.unshift(p);
+      const cand = parts.join(' > ');
+      if (unique(cand)) return cand;
+      n = n.parentElement;
     }
-    return parts.join(' > ');
+    const full = parts.join(' > ');
+    if (full && unique(full)) return full;
+    e.setAttribute('data-jarvis-cdp', String(idx));
+    return '[data-jarvis-cdp="' + idx + '"]';
   };
   const els = [...document.querySelectorAll(${JSON.stringify(INTERACTIVE)})].filter(visible).slice(0, 200);
   const sx = window.screenX || 0, sy = window.screenY || 0;
@@ -67,7 +86,7 @@ const EXTRACT = `(() => {
     elements: els.map((e, i) => {
       const r = e.getBoundingClientRect();
       return { id: i + 1, tag: e.tagName.toLowerCase(), role: role(e), label: label(e),
-        bounds: [r.left, r.top, r.width, r.height], selector: selector(e),
+        bounds: [r.left, r.top, r.width, r.height], selector: selector(e, i + 1),
         disabled: !!e.disabled || e.getAttribute('aria-disabled') === 'true' };
     }),
   };
@@ -164,11 +183,18 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     } catch { if (ws === socket) drop(); return null; }
   }
 
+  const sameOriginPath = (a, b) => {
+    try {
+      const ua = new URL(String(a)), ub = new URL(String(b));
+      return ua.origin === ub.origin && ua.pathname === ub.pathname;
+    } catch { return String(a ?? '') === String(b ?? ''); }
+  };
+
   /** Before any action, make sure the connected page is still an allowed target and the socket is live. */
   async function safe() {
     if (disposed || !socket || !connectedTarget) return false;
     const list = await targets();
-    if (!list?.some((t) => t.id === connectedTarget.id && t.ws === connectedTarget.ws && t.url === connectedTarget.url)) {
+    if (!list?.some((t) => t.id === connectedTarget.id && t.ws === connectedTarget.ws && sameOriginPath(t.url, connectedTarget.url))) {
       drop();
       return false;
     }
@@ -201,14 +227,14 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     return r?.result?.value ?? null;
   }
 
-  const pickTarget = (list, target = null) => {
+  const pickTarget = (list, target = null, { fallbackFirst = true } = {}) => {
     if (!Array.isArray(list) || !list.length) return null;
     if (target && typeof target === 'object') return target;
     if (target == null || target === '' || target === 'browser' || target === 'front') return list[0];
     const needle = String(target).toLowerCase();
     return list.find((t) => t.id === String(target))
       ?? list.find((t) => String(t.url ?? '').toLowerCase().includes(needle) || String(t.title ?? '').toLowerCase().includes(needle))
-      ?? list[0];
+      ?? (fallbackFirst ? list[0] : null);
   };
 
   async function interactive(target = null) {
@@ -249,7 +275,8 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     const sel = typeof idOrSelector === 'number'
       ? (selectorsById.get(idOrSelector) ?? `[data-jarvis-cdp="${idOrSelector}"]`) : idOrSelector;
     let node = await nodeFor(sel);
-    if (!node && typeof idOrSelector !== 'number') return null;
+    if (!node && typeof idOrSelector === 'number') node = await nodeFor(`[data-jarvis-cdp="${idOrSelector}"]`);
+    if (!node) return null;
     const model = await send('DOM.getBoxModel', { nodeId: node });
     const q = model?.model?.content ?? model?.model?.border;
     if (!Array.isArray(q) || q.length < 8) return null;
@@ -271,26 +298,29 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     return { ok: true, x, y, bounds: box };
   }
 
-  async function focus(idOrSelector) {
-    if (!(await ensure()) || !(await safe())) return null;
-    const sel = typeof idOrSelector === 'number'
-      ? (selectorsById.get(idOrSelector) ?? `[data-jarvis-cdp="${idOrSelector}"]`) : idOrSelector;
+  const selOf = (idOrSelector) => typeof idOrSelector === 'number'
+    ? (selectorsById.get(idOrSelector) ?? `[data-jarvis-cdp="${idOrSelector}"]`) : idOrSelector;
+
+  async function focusRaw(idOrSelector) {
+    const sel = selOf(idOrSelector);
     const r = await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) return false; e.focus(); return true; })()`);
     return r === true ? { ok: true } : null;
   }
 
+  async function focus(idOrSelector) {
+    if (!(await ensure()) || !(await safe())) return null;
+    return focusRaw(idOrSelector);
+  }
+
   async function type(idOrSelector, text) {
-    if (!(await ensure()) || !(await safe()) || !(await focus(idOrSelector))) return null;
+    if (!(await ensure()) || !(await safe()) || !(await focusRaw(idOrSelector))) return null;
     const r = await send('Input.insertText', { text: String(text ?? '') });
     return r ? { ok: true, chars: String(text ?? '').length } : null;
   }
 
-  const selOf = (idOrSelector) => typeof idOrSelector === 'number'
-    ? (selectorsById.get(idOrSelector) ?? `[data-jarvis-cdp="${idOrSelector}"]`) : idOrSelector;
-
   /** Replace a field's existing value (select-all first) and fire the events a user typing would fire. */
   async function fill(idOrSelector, text) {
-    if (!(await ensure()) || !(await safe()) || !(await focus(idOrSelector))) return null;
+    if (!(await ensure()) || !(await safe()) || !(await focusRaw(idOrSelector))) return null;
     const sel = JSON.stringify(selOf(idOrSelector));
     const ready = await evaluate(`(() => { const e=document.querySelector(${sel}); if(!e) return false; e.focus();
       if (e.select) e.select(); else if (e.setSelectionRange) e.setSelectionRange(0, String(e.value ?? '').length);
@@ -443,7 +473,7 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
   async function switchTab(idOrQuery) {
     const list = await targets();
     if (!list?.length) return null;
-    const tab = pickTarget(list, idOrQuery);
+    const tab = pickTarget(list, idOrQuery, { fallbackFirst: false });
     if (!tab) return null;
     const conn = await connect(tab);
     if (!conn) return null;
@@ -456,7 +486,7 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     if (!idOrMatch) return { ok: false };
     const list = await targets();
     if (!list?.length) return { ok: false };
-    const tab = pickTarget(list, idOrMatch);
+    const tab = pickTarget(list, idOrMatch, { fallbackFirst: false });
     if (!tab) return { ok: false };
     const res = await get(`${cdpBase(portOf())}/json/close/${encodeURIComponent(tab.id)}`, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res?.ok) return { ok: false };

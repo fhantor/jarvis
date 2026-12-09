@@ -124,4 +124,24 @@ function setup({ echoGate = false, cutIn, vad = null } = {}) {
   assert.match(src, /kind: 'speech', stop: true, fadeMs: 45/);
   assert.match(src, /setMuted\(on\)/);
 }
+{ // Dynamic cutIn function toggles barge-in cleanly; wakeCall() keeps state standby if toggle() fails to open brain.
+  let allowCut = false;
+  const { call, uis, open, speech } = setup({ echoGate: () => false, cutIn: () => (allowCut ? { rms: 0.04, holdMs: 150 } : null) });
+  await open(); speech();
+  for (let i = 0; i < 10; i++) call.pcm(frame(0.5));
+  assert.equal(uis.some((m) => m.kind === 'speech' && m.stop), false, 'dynamic cutIn returning null disables barge-in');
+  allowCut = true;
+  speech();
+  for (let i = 0; i < 10; i++) call.pcm(frame(0.5));
+  assert.ok(uis.some((m) => m.kind === 'speech' && m.stop && m.fadeMs === 45), 'dynamic cutIn returning CUT_IN enables barge-in');
+  call.hangUp('tap');
+
+  const failingCall = createLiveCall({
+    makeBrain: async () => { throw new Error('network down'); },
+    ui: () => {}, send: () => {}, ask: async () => null, toClassic: () => {},
+  });
+  const ok = await failingCall.wakeCall();
+  assert.equal(ok, false);
+  assert.equal(failingCall.callState, 'standby', 'failed open in wakeCall keeps callState at standby');
+}
 console.log('duplex barge-in tests: passed');
