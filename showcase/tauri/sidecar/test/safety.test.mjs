@@ -1,6 +1,6 @@
 // The safety rules: what runs on its own, what needs a yes, what never runs. Run: npm test
 import assert from 'node:assert/strict';
-import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, detectActionRisk, isPrivateAddress, isYes, splitCommand } from '../safety.mjs';
+import { ASK, BLOCK, SAFE, checkBrowserAction, checkDrawAction, checkFocusApp, checkLink, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, detectActionRisk, isPrivateAddress, isYes, redactArgs, splitCommand } from '../safety.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
@@ -397,19 +397,20 @@ console.log('safety loophole tests: passed');
 // web_fetch checks where a name really points before each request and redirect hop.
 {
   const { checkFetch } = await import('../safety.mjs');
-  const dnsTable = { 'example.com': ['93.184.215.14'], 'sneaky.example': ['127.0.0.1'], 'mixed.example': ['93.184.215.14', '10.0.0.7'], 'v6.example': ['::1'] };
+  const dnsTable = { 'example.com': ['93.184.215.14'], 'sneaky.example': ['127.0.0.1'], 'mixed.example': ['93.184.215.14', '10.0.0.7'], 'v6.example': ['::1'], 'api.search.tinyfish.ai': ['104.21.10.2'] };
   const lookup = async (host) => {
     if (!(host in dnsTable)) throw Object.assign(new Error('not found'), { code: 'ENOTFOUND' });
     return dnsTable[host].map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
   };
   const want = [
-    ['https://example.com/page', SAFE], ['https://sneaky.example/', BLOCK], ['https://mixed.example/', BLOCK], ['https://v6.example/', BLOCK],
+    ['https://example.com/page', SAFE], ['https://api.search.tinyfish.ai?query=test', SAFE], ['https://sneaky.example/', BLOCK], ['https://mixed.example/', BLOCK], ['https://v6.example/', BLOCK],
     ['https://nowhere.example/', SAFE], ['http://localhost/', BLOCK], ['file:///etc/passwd', BLOCK], ['not a url', BLOCK],
   ];
   for (const [url, level] of want) {
     const got = await checkFetch(url, { lookup });
     assert.equal(got.level, level, `checkFetch ${url} → ${got.level} (${got.reason})`);
   }
+  assert.equal((await checkFetch('https://api.search.tinyfish.ai?query=test', { lookup: async () => [{ address: '127.0.0.1', family: 4 }] })).level, BLOCK);
   assert.match((await checkFetch('https://sneaky.example/', { lookup })).reason, /your own computer or network/);
   let looked = false;
   await checkFetch('http://127.0.0.1/', { lookup: async () => { looked = true; return []; } });
@@ -622,4 +623,28 @@ console.log('safety loophole tests: passed');
   }
   for (const s of ['ls -la', 'echo hi', 'open the notes app', 'আজকের আবহাওয়া কেমন?']) assert.equal(detectActionRisk(s).risk, false, `benign: ${s}`);
   console.log('decision action rule tests: passed');
+}
+
+// Browser page & focus_app safety rules + redaction.
+{
+  const b1 = await checkBrowserAction({ action: 'read_page', url: 'https://example.com/feed', lookup: async () => [{ address: '93.184.215.14', family: 4 }] });
+  assert.equal(b1.level, SAFE);
+  assert.equal((await checkBrowserAction({ action: 'read_page', url: 'http://127.0.0.1:9222/json' })).level, BLOCK);
+  assert.equal((await checkBrowserAction({ action: 'switch_tab', url: 'chrome://settings' })).level, BLOCK);
+  assert.equal((await checkBrowserAction({ action: 'close_tab', target: 'browser' })).level, SAFE);
+  assert.equal((await checkBrowserAction({ action: 'eval_js', target: 'chrome://settings' })).level, BLOCK);
+  assert.equal((await checkBrowserAction({ action: 'read', target: '../secret' })).level, BLOCK);
+
+  assert.equal(checkFocusApp('Brave').level, SAFE);
+  assert.equal(checkFocusApp('app:Visual Studio Code').level, SAFE);
+  assert.equal(checkFocusApp('window:123').level, SAFE);
+  assert.equal(checkFocusApp('../cmd.exe').level, BLOCK);
+  assert.equal(checkFocusApp('brave && calc').level, BLOCK);
+  assert.equal(checkFocusApp('powershell').level, SAFE);
+  assert.equal(checkFocusApp('diskpart').level, BLOCK);
+
+  assert.deepEqual(redactArgs('read_browser_page', { target: 'brave', scroll_to_load: true, query: 'secret' }), {
+    target: 'brave', tab_action: undefined, scroll_to_load: true, query: '[6 chars]',
+  });
+  console.log('browser & focus safety tests: passed');
 }

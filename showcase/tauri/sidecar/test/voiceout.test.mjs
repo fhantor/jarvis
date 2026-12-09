@@ -9,20 +9,30 @@ const src = fs.readFileSync(new URL('../../../jarvis/voice-out.js', import.meta.
 const chunk = Buffer.alloc(4410 * 2).toString('base64'); // 0.1 s at 44.1 kHz
 // A player with its own clock; starts: when each chunk was scheduled to play.
 function player(linux) {
-  const clock = { t: 0 }, starts = [], ramps = [], stops = [], gains = [];
+  const clock = { t: 0 }, starts = [], ramps = [], stops = [], gains = [], sources = [], contexts = [];
   class AudioContext {
-    constructor() { this.state = 'running'; this.destination = {}; }
+    constructor() { this.state = 'running'; this.destination = {}; contexts.push(this); }
     get currentTime() { return clock.t; }
-    resume() {}
+    resume() { return Promise.resolve(); }
     createGain() {
       const id = gains.length + 1;
-      const gain = { value: 1, cancelScheduledValues: noop, setValueAtTime: (v) => { gain.value = v; }, linearRampToValueAtTime: (v, at) => ramps.push({ v, at, gain: id }) };
-      gains.push(gain);
-      return { gain, connect: noop, disconnect: noop };
+      const gainObj = {
+        disconnected: false,
+        gain: { value: 1, cancelScheduledValues: noop, setValueAtTime: (v) => { gainObj.gain.value = v; }, linearRampToValueAtTime: (v, at) => ramps.push({ v, at, gain: id }) },
+        connect: noop,
+        disconnect: () => { gainObj.disconnected = true; },
+      };
+      gains.push(gainObj.gain);
+      gains[id - 1].node = gainObj;
+      return gainObj;
     }
     createAnalyser() { return { connect: noop, getFloatTimeDomainData: noop }; }
     createBuffer(_c, n, rate) { return { duration: n / rate, getChannelData: () => new Float32Array(n) }; }
-    createBufferSource() { return { connect: noop, stop(at) { stops.push(at); }, start(at) { starts.push({ at, d: this.buffer.duration }); } }; }
+    createBufferSource() {
+      const s = { connect: noop, stop(at) { stops.push(at); }, start(at) { starts.push({ at, d: this.buffer.duration }); } };
+      sources.push(s);
+      return s;
+    }
   }
   const window = { Jarvis: {}, ...(linux ? { JARVIS_LINUX: 'x11' } : {}) };
   vm.runInNewContext(src, { window, AudioContext, Float32Array, Math, Set, atob: (s) => Buffer.from(s, 'base64').toString('latin1') });
@@ -30,7 +40,7 @@ function player(linux) {
   const at = (t, id) => { clock.t = t; out.handle({ id, rate: 44100, pcm: chunk }); return starts.at(-1).at - t; };
   // Silence between chunks, from the nth one on.
   const gaps = (from) => { let g = 0; for (let i = from + 1; i < starts.length; i++) g += Math.max(0, starts[i].at - (starts[i - 1].at + starts[i - 1].d)); return g; };
-  return { out, at, gaps, starts, ramps, stops, clock, gains };
+  return { out, at, gaps, starts, ramps, stops, clock, gains, sources, contexts };
 }
 const bursty = (p, id, t0) => { for (let i = 0; i < 40; i++) p.at(t0 + i * 0.1 + (i % 2 ? 0.25 : 0), id); };
 
@@ -94,5 +104,34 @@ const bursty = (p, id, t0) => { for (let i = 0; i < 40; i++) p.at(t0 + i * 0.1 +
   assert.ok(b.some((r) => r.v === 1 && Math.abs(r.at - 1.03) < 1e-9), `b fades in on its own gain: ${JSON.stringify(b)}`);
   assert.ok(p.stops.some((at) => Math.abs(at - 1.055) < 1e-9), "a's sources stop after its ramp");
   assert.ok(!p.out.finished('b'), 'the new reply is still playing');
+}
+{ // Active reply gain must stay connected when queued sources drain mid-turn (e.g. >120ms chunk gap); only retired groups disconnect.
+  const p = player(false);
+  p.at(0, 'live-1');
+  const firstGain = p.gains[0].node;
+  const firstSource = p.sources[0];
+  assert.equal(firstGain.disconnected, false);
+  // Queue drains completely before chunk 2 arrives:
+  p.clock.t = 0.5;
+  firstSource.onended?.();
+  assert.equal(firstGain.disconnected, false, 'active group gain must NOT be disconnected when sources drain mid-turn');
+  // Chunk 2 of the same reply arrives after the gap and still schedules onto the live gain:
+  p.at(0.6, 'live-1');
+  assert.equal(p.gains.length, 1, 'same reply reuses its connected gain node');
+  const secondSource = p.sources[1];
+  assert.equal(secondSource.group.gain, firstGain);
+  // After stop(), once remaining sources end, the retired gain IS disconnected cleanly:
+  p.clock.t = 0.8;
+  p.out.handle({ stop: true });
+  secondSource.onended?.();
+  assert.equal(firstGain.disconnected, true, 'retired gain disconnects once stopped and drained');
+}
+{ // Closed AudioContext is recreated cleanly on the next audio chunk.
+  const p = player(false);
+  p.at(0, 'live-1');
+  assert.equal(p.contexts.length, 1);
+  p.contexts[0].state = 'closed';
+  p.at(1, 'live-2');
+  assert.equal(p.contexts.length, 2, 'closed AudioContext is replaced with a fresh one');
 }
 console.log('voiceout tests: passed');

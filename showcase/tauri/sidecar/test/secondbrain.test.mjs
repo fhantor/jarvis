@@ -103,7 +103,7 @@ assert.ok(B.secondBrainBlock(brain, { max: 400 }).includes('_raw/: raw evidence'
 
 // The chat's system prompt takes it last, from the folder that's set, and the file tools start there.
 const side = fs.readFileSync(fileURLToPath(new URL('../sidekick.mjs', import.meta.url)), 'utf8');
-assert.match(side, /const system = \(\) => \(config\.lite \? litePrompt\(\) : stablePrompt\(\)\) \+ secondBrainBlock\(brain\(\)\);/);
+assert.match(side, /const system = \((?:opts = \{\})?\) => \(config\.lite \? litePrompt\(\) : stablePrompt\((?:opts)?\)\) \+ secondBrainBlock\(brain\(\)\);/);
 assert.match(side, /workdir: WORKDIR, fileDir: brainDir,/, 'the chat passes the folder to its file tools');
 assert.match(side, /secondBrain: null,/, 'off by default');
 

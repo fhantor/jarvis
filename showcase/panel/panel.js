@@ -355,7 +355,19 @@
   function home() {
     const u = state.update;
     const mac = state.os === 'mac';
+    const live = (state.voiceMode ?? 'classic') === 'live';
+    const callState = CALL_STATE_LABEL[state.callState] ? state.callState : 'standby';
+    const bridgeOk = !!state.decision?.browser;
     return [
+      live ? group('Live companion', null, null,
+        el('div', { className: 'setting call-state home-live-row' },
+          el('span', {}, state.liveModel ?? 'gemini-4-live',
+            el('small', { className: 'wrap', textContent: bridgeOk ? 'Browser bridge: Connected' : 'Browser bridge: CDP 9222 off (screen fallback ready)' })),
+          el('span', { className: `pill state-${callState}`, role: 'status', 'data-k': 'home-call-state', textContent: CALL_STATE_LABEL[callState] })),
+        el('div', { className: 'actions' },
+          btn(state.liveOpen ? 'End Live Call' : 'Start Live Call', () => act('live_toggle'), { kind: state.liveOpen ? 'ghost' : 'primary', k: 'live-toggle' }),
+          state.liveOpen ? btn(state.liveMuted ? 'Unmute Mic' : 'Mute Mic', () => act('live_mute'), { k: 'live-mute' }) : null),
+        toggle('Live screen watch', 'Stream subtle screen changes automatically while a Live call is active.', state.liveVision !== false, () => act('livevision'), 'livevision-home')) : null,
       el('div', { className: 'group' },
         el('h2', { className: 'sr-only', textContent: 'Actions' }),
         el('div', { className: 'actions' },
@@ -828,6 +840,7 @@
     const tts = TTS_NAMES[state.tts] ? state.tts : 'fish', T = TTS_NAMES[tts], local = tts === 'voicestudio', hasKey = local || !!state[`${tts}Key`];
     // Gemini can speak with the key the AI already has (the Model page), until the voice gets one of its own.
     const shared = tts === 'gemini' && hasKey && !!state.geminiShared;
+    const live = (state.voiceMode ?? 'classic') === 'live';
     const liveModels = state.liveModels ?? [{ id: 'gemini-4-live', name: 'Gemini 4 Live' }, { id: 'gemini-3.8-live', name: 'Gemini 3.8 Live' }];
     const liveModel = state.liveModel ?? 'gemini-3.8-live';
     const isPresetLive = liveModels.some((m) => m.id === liveModel);
@@ -864,7 +877,20 @@
               el('option', { value: '__custom__', textContent: isPresetLive ? 'Custom…' : `Custom (${liveModel})`, selected: showCustomLive }))),
           showCustomLive ? customLiveRow() : null,
         ) : null),
-      group('Spoken replies', 'Hear me as well as read me.', null,
+      live ? group('Live voice & key', 'The Gemini voice used during Live calls.', null,
+        state.geminiVoices?.length ? el('div', { className: 'reveal', 'data-anim': 'live-voice' },
+          el('p', { className: 'sub', textContent: `Voice for ${state.name}` }),
+          el('span', { className: 'px field select' },
+            el('select', { 'aria-label': 'Live voice', 'data-k': 'livevoice', on: { change: (e) => act(`livevoice:${e.target.value}`) } },
+              state.geminiVoices.map((g) => el('option', { value: g.id, textContent: `${g.id} · ${g.style}`, selected: g.id === (state.liveVoice ?? state.geminiVoice) })))),
+        ) : null,
+        el('div', { className: 'setting' },
+          el('span', {}, 'Gemini key', el('small', { textContent: state.geminiKey && state.geminiShared ? 'Shared with the Model page' : state.geminiKey ? `Saved in ${where()}` : 'Needed for Gemini Live' })),
+          el('span', { className: 'row-btns' },
+            link(ui.key === 'gemini' ? 'Cancel' : state.geminiShared ? 'Use another' : state.geminiKey ? 'Change' : 'Add', () => toggleKey('gemini'), { k: 'addkey:gemini', aria: state.geminiKey ? 'Change the Gemini key' : 'Add a Gemini key' }),
+            state.geminiKey && !state.geminiShared && ui.key !== 'gemini' ? armed('Remove', 'Confirm', 'geminikey-remove', 'geminikey_remove', 'Remove the Gemini key') : null)),
+        keyForm('gemini', 'Gemini', (key) => send({ type: 'panel_geminikey', key })))
+        : group('Spoken replies', 'Hear me as well as read me.', null,
         picks('Replies', [['text', 'Text only'], ['voice', 'Voice and text']], state.replies, (x) => {
           if (x === 'voice' && !hasKey) { ui.key = tts; render(`key-${tts}`); note(`Add a ${T} key to hear me talk.`); return; }
           act(`replies:${x}`);
@@ -974,6 +1000,20 @@
     const v = state.voice;
     if (!v) return [group('Listening', 'Voice input isn’t available on this computer.', null)];
     const needs = (hint) => (v.on ? hint : 'Needs Voice control on');
+    const live = (state.voiceMode ?? 'classic') === 'live';
+    if (live) {
+      return [
+        group('Voice & screen', 'Hands-free Live mic and real-time screen awareness.', null,
+          micPicker(v),
+          v.mac ? toggle('Mute Mac while talking', 'Other sounds go quiet while you talk', v.mute, () => act('mutetalk'), 'mutetalk') : null,
+          speakPicker(v),
+          toggle('Live screen watch', 'Stream subtle screen changes automatically while a Live call is active.', state.liveVision !== false, () => act('livevision'), 'livevision'),
+          v.wake ? toggle('Wake word', needs(`Say “Hey ${v.wakeName || 'Jarvis'}” to talk. Mic stays on.`), v.wakeWord, () => act('wakeword'), 'wakeword') : null,
+          v.wake ? el('div', { className: 'setting' }, el('span', {}, 'Wake word name', el('small', { textContent: `Hey ${v.wakeName || 'Jarvis'}` })),
+            link('Change', () => act('wakename'), { k: 'wakename', aria: 'Change the wake word name' })) : null),
+        duplexGroup(),
+      ];
+    }
     const tabs = [['talking', 'Talking'], ['handsfree', 'Hands-free']], t = pageTab('listening', tabs);
     const head = el('div', { className: 'mhead' }, tabRow('Listening', 'listen-panel', tabs, t, (id) => { ui.tabs.listening = id; }));
     return [head, tabPanel('listen-panel', t, t === 'talking'
@@ -1107,9 +1147,20 @@
     return [
       group('General', 'What I may do, and when I start.', null,
         toggle('Sound effects', null, state.sound, () => act('sound'), 'sound'),
-        state.notch != null ? group('Where I appear', 'Beside your cursor, or from the top of the screen.', null,
-          picks('Where I appear', [['off', 'Beside the cursor'], ['drop', 'Capsule'], ...(state.notchReal ? [['spread', 'Notch']] : [])], state.notch, (x) => act(`notch_${x}`), 'notch',
-            { off: 'Everything beside your cursor, as usual.', spread: 'Everything in the notch, widening sideways.', drop: state.notchReal ? 'Everything in a capsule that drops from the notch.' : 'Everything in a capsule at the top of the screen.' })) : null,
+        (state.presenceMode != null || state.notch != null) ? group('Where I appear', 'Bottom-right dock across apps, beside your cursor, or from the top of the screen.', null,
+          picks('Where I appear', [
+            ['dock', 'Bottom-right dock'],
+            ['cursor', 'Beside the cursor'],
+            ...(state.notch != null ? [['drop', 'Capsule']] : []),
+            ...(state.notchReal ? [['spread', 'Notch']] : []),
+          ], state.presenceMode ?? (state.notch && state.notch !== 'off' ? state.notch : 'dock'),
+          (x) => act(x === 'dock' || x === 'cursor' ? `presence_${x}` : `notch_${x}`), 'notch',
+          {
+            dock: 'Stay visible in a compact dock above the bottom-right corner across all apps.',
+            cursor: 'Follow beside your cursor and tuck away when idle.',
+            spread: 'Everything in the notch, widening sideways.',
+            drop: state.notchReal ? 'Everything in a capsule that drops from the notch.' : 'Everything in a capsule at the top of the screen.',
+          })) : null,
         state.gameMode != null ? toggle('Game mode', 'In a fullscreen game, I move to a panel at the edge of the screen.', state.gameMode, () => act('gamemode'), 'gamemode') : null,
         toggle('Allow file edits and commands', 'Change files and run commands', state.actions, () => act('actions'), 'actions'),
         state.actions ? toggle('Skip Allow prompts', 'Go ahead without asking first. Blocked steps stay blocked.', state.skipAllow, () => act('skipallow'), 'skipallow') : null,
@@ -1123,17 +1174,31 @@
         toggle('Smart routing', 'Pick the route and the best thinking effort for each request.', state.smartRouting !== false, () => act('smartrouting'), 'smartrouting'),
         state.routing?.route ? el('div', { className: 'setting' }, el('span', {}, 'Last route', el('small', { textContent: `${state.routing.route}${state.routing.effort ? ` · ${state.routing.effort} effort` : ''}${state.routing.usedDecision ? ' · decided' : ''}` }))) : null,
         toggle('Decision layer', 'Use gemini-decision-1 for fast yes/no checks; falls back to local safety rules.', state.decision.on, () => act('decisionlayer'), 'decisionlayer'),
-        state.decision.on ? [
-          el('div', { className: 'setting' }, el('span', {}, 'Model', el('small', { textContent: state.decision.model }))),
-          picks('Action safety', [['relaxed', 'Relaxed'], ['balanced', 'Balanced'], ['strict', 'Strict']], state.decision.safety, (x) => act(`decision_safety_${x}`), 'decision_safety'),
-          picks('Click confidence', [['relaxed', 'Quick'], ['balanced', 'Balanced'], ['strict', 'Careful']], state.decision.click, (x) => act(`decision_click_${x}`), 'decision_click', `${Math.round((state.decision.clickValue ?? 0.75) * 100)}% needed before a click is taken without asking`),
-          picks('Ambient speech', [['relaxed', 'Eager'], ['balanced', 'Balanced'], ['strict', 'Careful']], state.decision.ambient, (x) => act(`decision_ambient_${x}`), 'decision_ambient'),
-          toggle('Point & Speak', 'Add the words and control under your pointer to the request.', state.decision.pointAndSpeak, () => act('pointandspeak'), 'pointandspeak'),
-          toggle('Post-click check', 'If a click changed nothing on screen, ask the quick model whether it landed.', state.decision.postClickVerify, () => act('postclickverify'), 'postclickverify'),
-          picks('Browser bridge port', [['9222', '9222 (default)'], ['9223', '9223'], ['9333', '9333']], String(state.decision.cdpPort ?? 9222), (x) => act(`cdpport:${x}`), 'cdpport', 'Local Chrome/Edge debugging port used to read page controls'),
-        ] : null,
-        toggle('Decision memory re-ranking', 'Pick the most relevant facts before each turn, with a stable prompt-cache signature.', state.hybridMemory?.rerank !== false, () => act('memoryrerank'), 'memoryrerank'),
-        toggle('Background consolidation', 'Supersede old facts quietly instead of stacking new ones.', state.hybridMemory?.consolidation !== false, () => act('memoryconsolidation'), 'memoryconsolidation')) : null,
+        el('details', { className: 'adv-group' },
+          el('summary', { textContent: 'Advanced tuning' }),
+          state.decision.on ? [
+            el('div', { className: 'setting' }, el('span', {}, 'Model', el('small', { textContent: state.decision.model }))),
+            picks('Action safety', [['relaxed', 'Relaxed'], ['balanced', 'Balanced'], ['strict', 'Strict']], state.decision.safety, (x) => act(`decision_safety_${x}`), 'decision_safety'),
+            picks('Click confidence', [['relaxed', 'Quick'], ['balanced', 'Balanced'], ['strict', 'Careful']], state.decision.click, (x) => act(`decision_click_${x}`), 'decision_click', `${Math.round((state.decision.clickValue ?? 0.75) * 100)}% needed before a click is taken without asking`),
+            picks('Ambient speech', [['relaxed', 'Eager'], ['balanced', 'Balanced'], ['strict', 'Careful']], state.decision.ambient, (x) => act(`decision_ambient_${x}`), 'decision_ambient'),
+            toggle('Point & Speak', 'Add the words and control under your pointer to the request.', state.decision.pointAndSpeak, () => act('pointandspeak'), 'pointandspeak'),
+            toggle('Post-click check', 'If a click changed nothing on screen, ask the quick model whether it landed.', state.decision.postClickVerify, () => act('postclickverify'), 'postclickverify'),
+            picks('Browser bridge port', [['9222', '9222 (default)'], ['9223', '9223'], ['9333', '9333']], String(state.decision.cdpPort ?? 9222), (x) => act(`cdpport:${x}`), 'cdpport', 'Local Chrome/Edge debugging port used to read page controls'),
+          ] : null,
+          toggle('Decision memory re-ranking', 'Pick the most relevant facts before each turn, with a stable prompt-cache signature.', state.hybridMemory?.rerank !== false, () => act('memoryrerank'), 'memoryrerank'),
+          toggle('Background consolidation', 'Supersede old facts quietly instead of stacking new ones.', state.hybridMemory?.consolidation !== false, () => act('memoryconsolidation'), 'memoryconsolidation'))) : null,
+      state.webSearch ? group('Web search', 'How web_search finds results.', null,
+        picks('Search engine', [['auto', 'Auto'], ['tinyfish', 'TinyFish'], ['builtin', 'Built-in']], state.webSearch.provider ?? 'auto', (x) => act(`searchprovider:${x}`), 'searchprovider', {
+          auto: 'Uses TinyFish Search API when a key is set, with built-in fallback.',
+          tinyfish: 'Uses TinyFish Search API first, falling back to built-in search if needed.',
+          builtin: 'Uses keyless DuckDuckGo, Brave, Bing and Google search.',
+        }),
+        el('div', { className: 'setting' },
+          el('span', {}, 'TinyFish key', el('small', { textContent: state.webSearch.tinyfishSource === 'own' ? `Saved in ${where()}` : state.webSearch.tinyfishSource === 'env' ? 'Using TINYFISH_API_KEY from environment' : 'Optional · tinyfish.ai' })),
+          el('span', { className: 'row-btns' },
+            link(ui.key === 'tinyfish' ? 'Cancel' : state.webSearch.tinyfishSource === 'own' ? 'Change' : state.webSearch.tinyfishSource === 'env' ? 'Override' : 'Add', () => toggleKey('tinyfish'), { k: 'addkey:tinyfish', aria: state.webSearch.tinyfishKey ? 'Change the TinyFish API key' : 'Add a TinyFish API key' }),
+            state.webSearch.tinyfishSource === 'own' && ui.key !== 'tinyfish' ? armed('Remove', 'Confirm', 'tinyfishkey-remove', 'tinyfishkey_remove', 'Remove the TinyFish key') : null)),
+        keyForm('tinyfish', 'TinyFish', (key) => send({ type: 'panel_tinyfishkey', key }))) : null,
       // Help (it was on the About page): the setup guide, the logs and a diagnostics file to send.
       group('Help', null, null,
         el('div', { className: 'links' },
@@ -1559,6 +1624,11 @@
       voiceHotkeys: { ptt: 'Control+Alt+KeyV', liveToggle: 'Control+Alt+KeyB', quickMute: 'Control+Alt+KeyM', highlight: 'Control+Alt+KeyH', emergencyAbort: 'Control+Alt+KeyX' },
       // Phase 3: ?call=active_call|soft_sleep|acting shows the pill, ?routing=off / ?window=off toggle the switches.
       callState: ['standby', 'active_call', 'soft_sleep', 'acting'].includes(q.get('call')) ? q.get('call') : 'standby',
+      liveOpen: q.has('call') && q.get('call') !== 'standby',
+      liveMuted: false,
+      liveVision: q.get('livevision') !== 'off',
+      liveVoice: 'Charon',
+      presenceMode: q.get('presence') ?? (q.has('notch') || q.has('capsule') ? 'drop' : 'dock'),
       smartRouting: q.get('routing') !== 'off', windowWatch: q.get('window') !== 'off',
       routing: { on: q.get('routing') !== 'off', route: q.get('route') ?? null, effort: q.get('effort') ?? null, usedDecision: q.has('decided') },
       // Phase 4: ?hybrid=off shows the file-memory badge; ?rerank=18:6 mocks a re-rank; ?handoff=… sets the card.
@@ -1614,6 +1684,11 @@
       if (id === 'ambientgating') { s.ambientGating = !s.ambientGating; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'smartrouting') { s.smartRouting = !s.smartRouting; s.routing.on = s.smartRouting; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'windowwatch') { s.windowWatch = !s.windowWatch; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id === 'livevision') { s.liveVision = !s.liveVision; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id === 'live_toggle') { s.liveOpen = !s.liveOpen; s.callState = s.liveOpen ? 'active_call' : 'standby'; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id === 'live_mute') { s.liveMuted = !s.liveMuted; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id.startsWith('livevoice:')) { s.liveVoice = id.slice(10); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id === 'presence_dock' || id === 'presence_cursor') { s.presenceMode = id.slice(9); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'memoryrerank' || id === 'memoryconsolidation') {
         const key = id === 'memoryrerank' ? 'rerank' : 'consolidation';
         s.hybridMemory[key] = !s.hybridMemory[key];

@@ -39,6 +39,8 @@ const ONBOARDING_LABEL: &str = "onboarding";
 const PANEL_LABEL: &str = "panel";
 /// When the panel last hid because it lost focus: a click on the icon that caused it mustn't reopen it.
 static PANEL_BLURRED: Mutex<Option<Instant>> = Mutex::new(None);
+/// When the panel was just shown: ignore rapid spurious focus-loss bounces right after opening.
+static PANEL_OPENED: Mutex<Option<Instant>> = Mutex::new(None);
 /// Counts opens, so a close that's still playing its animation can tell it was opened again and stay up.
 static PANEL_GEN: AtomicUsize = AtomicUsize::new(0);
 /// The close animation is playing (the window is still on screen, but on its way out).
@@ -778,6 +780,11 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
                     let app2 = app.clone();
                     w.on_window_event(move |e| {
                         if let tauri::WindowEvent::Focused(false) = e {
+                            if let Some(opened) = *PANEL_OPENED.lock().unwrap() {
+                                if opened.elapsed() < Duration::from_millis(280) {
+                                    return;
+                                }
+                            }
                             *PANEL_BLURRED.lock().unwrap() = Some(Instant::now());
                             hide_panel(&app2, "blur");
                         }
@@ -795,6 +802,7 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
     PANEL_FROM_BOTTOM.store(place_panel(app, &w, rect), Ordering::SeqCst);
     PANEL_GEN.fetch_add(1, Ordering::SeqCst);
     PANEL_CLOSING.store(false, Ordering::SeqCst);
+    *PANEL_OPENED.lock().unwrap() = Some(Instant::now());
     let _ = w.eval(panel_open_js());
     let _ = w.show();
     let _ = w.set_focus();

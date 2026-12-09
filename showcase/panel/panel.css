@@ -388,3 +388,12 @@ html, body { height: 100%; background: transparent; }
 
 /* Arabic and Hebrew in a list (dir=auto on the text): the Arabic font first, for its own word spacing. */
 .item .text:dir(rtl) { font-family: "Jarvis Arabic RTL", var(--mono); }
+
+/* Live Home summary row + collapsible Decision tuning */
+.home-live-row { margin-bottom: 8px; }
+.adv-group { margin-top: 8px; border-top: 1px dashed var(--line); padding-top: 8px; }
+.adv-group > summary { cursor: pointer; font: 700 var(--t-small)/1.5 var(--mono); color: var(--ink-2); letter-spacing: 0.04em; list-style: none; user-select: none; }
+.adv-group > summary::-webkit-details-marker { display: none; }
+.adv-group > summary::before { content: '+ '; color: var(--accent); }
+.adv-group[open] > summary::before { content: '- '; }
+.adv-group[open] > summary { margin-bottom: 8px; color: var(--ink); }

@@ -188,8 +188,8 @@ impl NoiseSuppressor {
         }
         let rms = (high.iter().map(|s| s * s).sum::<f32>() / high.len() as f32).sqrt();
         // The noise floor falls quickly (a room getting quiet) and rises slowly (speech must not lift it).
-        let rate = if rms < self.floor { 0.1 } else { 0.02 };
-        self.floor += rate * (rms - self.floor);
+        let rate = if rms < self.floor { 0.1 } else { 0.002 };
+        self.floor = (self.floor + rate * (rms - self.floor)).min(0.025);
         // An absolute bar keeps a brand-new stream (floor still near zero) from opening on room noise.
         let threshold = (self.floor * 1.6).max(0.008);
         let wanted = ((rms - threshold) / threshold).clamp(0.0, 1.0);
@@ -220,7 +220,7 @@ pub struct Agc {
 
 impl Default for Agc {
     fn default() -> Self {
-        Self { target: 0.22, gain: 1.0, min_gain: 0.25, max_gain: 8.0, attack: 0.6, release: 0.08 }
+        Self { target: 0.20, gain: 1.0, min_gain: 0.25, max_gain: 3.0, attack: 0.6, release: 0.08 }
     }
 }
 
@@ -230,7 +230,7 @@ impl Agc {
             return Vec::new();
         }
         let rms = (input.iter().map(|s| s * s).sum::<f32>() / input.len() as f32).sqrt();
-        if rms > 1e-5 {
+        if rms > 0.015 {
             let wanted = (self.target / rms).clamp(self.min_gain, self.max_gain);
             let k = if wanted < self.gain { self.attack } else { self.release };
             self.gain += k * (wanted - self.gain);
@@ -415,5 +415,25 @@ mod tests {
         assert!(p.has_aec());
         let speech: Vec<f32> = (0..1600).map(|i| 0.3 * (i as f32 * 0.08).sin()).collect();
         assert!(!p.process(&speech, &[]).is_empty());
+    }
+
+    #[test]
+    fn agc_ignores_quiet_noise_and_noise_suppressor_keeps_soft_speech_after_loud() {
+        let quiet: Vec<f32> = (0..1600).map(|i| 0.002 * (i as f32 * 0.08).sin()).collect();
+        let mut agc = Agc::default();
+        let out_quiet = agc.process(&quiet);
+        assert!(rms(&out_quiet) < 0.005, "quiet room hiss must stay un-amplified: {}", rms(&out_quiet));
+
+        let mut ns = NoiseSuppressor::default();
+        let loud: Vec<f32> = (0..160).map(|i| 0.35 * (i as f32 * 0.08).sin()).collect();
+        for _ in 0..40 {
+            let _ = ns.process(&loud);
+        }
+        let soft: Vec<f32> = (0..160).map(|i| 0.06 * (i as f32 * 0.08).sin()).collect();
+        let mut soft_out = Vec::new();
+        for _ in 0..5 {
+            soft_out = ns.process(&soft);
+        }
+        assert!(rms(&soft_out) > rms(&soft) * 0.4, "soft speech must remain audible after loud speech: {}", rms(&soft_out));
     }
 }

@@ -45,6 +45,7 @@ import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge a
 import { EMOTES, EchoFilter, ReplyStream, ThoughtFilter } from './reply.mjs';
 import { downloadModel, isReady, modelDir, sizeLabel, totalBytes } from './voicemodel.mjs';
 import { SLOW_TOOLS, copyText, createTools, expand, fitImage, guardFetch, imageBlock, oneYesNoAtATime, startWatchFront, winOpen } from './tools.mjs';
+import { isValidTinyfishKey, probeTinyfishKey } from './tinyfish.mjs';
 import { describeMarks } from './marks.mjs';
 import { faviconFor } from './draw.mjs';
 import { QUESTIONS, openNote, answerTurn, wantsSkip, endsChat, splitTurn, plain, stripNote, tourBeats, goalFrom, showcaseBeats } from './intro.mjs';
@@ -77,6 +78,7 @@ import { aboutJarvis } from './about.mjs';
 import { whatsNewOnStart } from './whatsnew.mjs';
 import { createMcp, createMcpTools } from './mcp.mjs';
 import { createLiveBrain, langLine } from './livebrain.mjs';
+import { createLiveVision } from './livevision.mjs';
 import { transcribeWithGemini } from './cloudstt.mjs';
 import { guardTools } from './loopguard.mjs';
 import { deleteSkill, listSkills, readSkill, saveSkill, setExtraSkillsDir, skillIndex } from './skills.mjs';
@@ -85,7 +87,14 @@ import { getJob, jobBrief, jobsText, listJobs, markRun, nextJobDue, removeJob, t
 import { z } from 'zod';
 
 console.log = console.info = (...a) => console.error(...a);
-const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const send = (o) => {
+  try {
+    if (process.stdout.writable && !process.stdout.destroyed) process.stdout.write(JSON.stringify(o) + '\n');
+  } catch (e) {
+    if (e?.code !== 'EPIPE') console.error('stdout write', e?.message ?? e);
+  }
+};
+process.stdout.on('error', (e) => { if (e?.code !== 'EPIPE') console.error('stdout error', e?.message ?? e); });
 // While the setup guide is open, Sidekick talks through it instead of the desktop overlay.
 let onboarding = false;
 let focusBlock = null, focusTimer = null; // focus mode (below)
@@ -178,6 +187,11 @@ const DEFAULTS = {
   pointAndSpeak: false, // add the words/control under the pointer to the request (Point & Speak)
   postClickVerify: false, // check a compact noul after a mark click that changed nothing on screen
   cdpPort: 9222, // local Chrome/Edge DevTools port for the browser bridge (JARVIS_CDP_PORT overrides)
+  presenceMode: 'dock', // 'dock' keeps Jarvis visible at bottom-right; 'cursor' follows the cursor or uses notch
+  liveVision: true, // stream subtle screen changes into an active Live call automatically
+  liveAutoDelegate: false, // keep Live turns fast and native without mid-turn background subagent/route races
+  searchProvider: 'auto', // 'auto' uses TinyFish when a key is available, 'tinyfish' prefers TinyFish first, 'builtin' uses keyless engines
+  tinyfishKeySaved: false, // true when a user-provided TinyFish Search API key was saved in the key store
 };
 const LINUX = process.platform === 'linux';
 // Linux: "x11" or "wayland" (the app says which). Wayland keeps apps from seeing the pointer over other apps and
@@ -239,6 +253,7 @@ let shellInfo = null; // resolves the shell's reply to it: screens, tray, panel,
   if (!LOOKS.some(([id]) => id === config.look)) config.look = DEFAULT_LOOK;
   // Always-on voice: a config from before these settings, or hand-edited slots, gets validated defaults.
   if (!['auto', 'on', 'off'].includes(config.echoGateMode)) config.echoGateMode = 'auto';
+  if (!['dock', 'cursor'].includes(config.presenceMode)) config.presenceMode = 'dock';
   config.hotkeys = voiceHotkeys(process.platform, config.hotkeys, reservedVoiceKeys());
   // Before voices were per look: the one picked becomes the current look's.
   for (const [one, each] of [['geminiVoice', 'geminiVoices'], ['studioVoice', 'studioVoices']]) {
@@ -291,6 +306,37 @@ async function voiceKey(id) {
   return shared ? [shared, 'shared'] : [null, false];
 }
 const secrets = createSecrets({ hands: process.env.JARVIS_HANDS || '', dataDir: DATA_DIR });
+const SEARCH_PROVIDERS = ['auto', 'tinyfish', 'builtin'];
+const searchProviderOf = (c) => (SEARCH_PROVIDERS.includes(c?.searchProvider) ? c.searchProvider : 'auto');
+const TINYFISH_SECRET = 'tinyfish-key';
+let tinyfishKeyVal = null, tinyfishKeySource = false;
+async function loadTinyfishKey() {
+  const own = LINUX && !config.tinyfishKeySaved ? null : await secrets.get(TINYFISH_SECRET);
+  if (own && String(own).trim()) return [String(own).trim(), 'own'];
+  const envKey = typeof process.env.TINYFISH_API_KEY === 'string' ? process.env.TINYFISH_API_KEY.trim() : '';
+  return envKey ? [envKey, 'env'] : [null, false];
+}
+async function syncTinyfishKey() {
+  try {
+    [tinyfishKeyVal, tinyfishKeySource] = await loadTinyfishKey();
+  } catch {
+    const envKey = typeof process.env.TINYFISH_API_KEY === 'string' ? process.env.TINYFISH_API_KEY.trim() : '';
+    tinyfishKeyVal = envKey || null;
+    tinyfishKeySource = envKey ? 'env' : false;
+  }
+}
+async function resolveTinyfishKey() {
+  if (tinyfishKeyVal) return tinyfishKeyVal;
+  try {
+    [tinyfishKeyVal, tinyfishKeySource] = await loadTinyfishKey();
+  } catch {
+    const envKey = typeof process.env.TINYFISH_API_KEY === 'string' ? process.env.TINYFISH_API_KEY.trim() : '';
+    tinyfishKeyVal = envKey || null;
+    tinyfishKeySource = envKey ? 'env' : false;
+  }
+  return tinyfishKeyVal;
+}
+void syncTinyfishKey();
 let voiceProblemAt = 0;
 // Beats made on this computer (a Gemini voice's, or a Fish voice the app doesn't ship) are kept, so each voice
 // and model's are only made once.
@@ -345,6 +391,7 @@ const voiceKeysLoaded = retryLoad(async () => {
     ttsKeys[t.id] = kind;
     if (k && t === tts() && !speech.on) speech.setKey(k);
   }
+  await syncTinyfishKey();
   menu();
 }, { onError: (e) => console.error('voice key', e.message) });
 
@@ -471,6 +518,16 @@ let notchScreen = false;
 const notchMode = () => pickNotch({ notchScreen, pick: config.notch });
 // Tells the overlay page where I appear (and how the capsule animates).
 const notchUi = () => ui({ kind: 'notch', on: notchMode() !== 'off', style: notchMode() === 'off' ? 'spread' : notchMode() });
+const isDockOn = () => (config.presenceMode ?? 'dock') === 'dock' && notchMode() === 'off';
+const dockUi = () => ui({
+  kind: 'dock',
+  on: isDockOn(),
+  mode: voiceModeOf(config),
+  callState: typeof liveCall !== 'undefined' ? liveCall.callState : 'standby',
+  liveOpen: typeof liveCall !== 'undefined' ? !!liveCall.open : false,
+  muted: typeof liveCall !== 'undefined' ? !!liveCall.isMuted?.() : false,
+  vision: config.liveVision !== false,
+});
 // What the model is told about the computer. "darwin" alone left it using PC habits: Cmd+End (does nothing in Mac
 // text, so lines landed at the top) and GNU flags like cat -A that macOS doesn't have. Read once; it never changes mid-run.
 const macVersion = (() => { if (!MAC) return ''; try { return execFileSync('sw_vers', ['-productVersion'], { encoding: 'utf8', timeout: 2000 }).trim(); } catch { return ''; } })();
@@ -747,7 +804,7 @@ async function preClassifyRoute(text, { inCall = false, app = '' } = {}) {
     }
     if (r && typeof r === 'object') smartRoute = {
       route: r.route ?? null, effort: r.effort ?? null, jobKind: r.jobKind ?? null,
-      reason: r.reason ?? '', usedDecision: !!r.usedDecision, confidence: r.confidence ?? null,
+      reason: r.reason ?? '', usedDecision: !!r.usedDecision, confidence: r.confidence ?? null, multiStep: !!r.multiStep,
     };
   } catch (err) { logLine('smart_route', { error: String(err?.message ?? err).slice(0, 120) }); }
 }
@@ -843,7 +900,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn 
   postClickVerify: () => !!config.postClickVerify,
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
   skills: { changed: () => panel(), used: (s) => { skillsUsed.add(s.slug); } },
-  // web_search's side search runs on the chat's own Anthropic sign-in; other providers use the keyless engines.
+  // web_search's side search runs on the chat's own Anthropic sign-in; other providers use TinyFish or keyless engines.
   sideSearch: async () => {
     if (config.provider !== 'anthropic') return null;
     const cc = await claudeCodeRoute();
@@ -851,6 +908,8 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn 
     const c = await credsFor();
     return c?.accessToken ? { apiKey: c.accessToken, baseUrl: c.baseUrl } : null;
   },
+  tinyfishKey: resolveTinyfishKey,
+  searchProvider: () => searchProviderOf(config),
 });
 // The app's own manual, read when they ask about Jarvis rather than sent with every request.
 tools.push({
@@ -889,6 +948,7 @@ const agents = createAgents({
     // Background/operator agents get the same prompt-injection, destructive and exfiltration gate as the chat.
     // The layer itself stays in this process; the worker asks for the key over IPC when it needs one.
     decision: { enabled: () => config.decisionLayer !== false, model: () => config.decisionModel ?? DECISION_MODEL, threshold: () => clampThreshold(config.safetyBlockThreshold), key: decisionKey },
+    search: { provider: () => searchProviderOf(config), key: resolveTinyfishKey },
     cdpPort: () => config.cdpPort ?? 9222, clickConfidence: () => clampThreshold(config.clickConfidenceThreshold, 0.75), postClickVerify: () => !!config.postClickVerify,
     open: (p) => (process.platform === 'win32' ? winOpen(p) : new Promise((r) => execFile(MAC ? 'open' : 'xdg-open', [p], () => r()))),
     reveal: async (p) => reveal(p),
@@ -956,6 +1016,8 @@ function anim(name, args = {}) {
     }
     case 'list_windows': return { tool: 'read', variant: 'many', label: 'checking', detail: 'your windows' };
     case 'read_window': return { tool: 'read', variant: 'search', label: 'reading', detail: String(args.target ?? 'front').slice(0, 24) };
+    case 'read_browser_page': return { tool: 'web', variant: 'fetch', label: 'reading', detail: String(args.target ?? 'page').slice(0, 24) };
+    case 'focus_app': return { tool: 'run', variant: 'ok', label: 'focusing', detail: String(args.target ?? 'app').slice(0, 24) };
     case 'act_in_app': return { tool: 'write', variant: 'edit', label: 'working in', detail: String(args.target ?? 'front').slice(0, 24) };
     case 'draw': return null; // the drawing is its own thing, not a tool prop
     case 'plan_steps': return null; // drawn as the step trail, not a tool prop
@@ -966,7 +1028,10 @@ function anim(name, args = {}) {
     case 'write_file': { const edit = existsSync(expand(args.path ?? '')); return { tool: 'write', variant: edit ? 'edit' : 'create', label: edit ? 'editing' : 'creating', detail: base(args.path) }; }
     case 'run_command': return { tool: 'run', variant: 'progress', label: 'running', detail: String(args.command).slice(0, 40) };
     case 'web_fetch': return { tool: 'web', variant: 'fetch', label: 'reading', detail: host(args.url) };
-    case 'web_search': return { tool: 'web', variant: 'search', label: 'searching', detail: 'the web' };
+    case 'web_search': {
+      const q = String(args.query ?? '').replace(/\s+/g, ' ').trim();
+      return { tool: 'web', variant: 'search', label: 'searching', detail: q ? q.slice(0, 32) : 'the web' };
+    }
     case 'remember_commitment': return { tool: 'write', variant: 'create', label: 'saving', detail: 'a reminder' };
     case 'forget_fact': return { tool: 'write', variant: 'crumble', label: 'forgetting', detail: 'that' };
     case 'start_focus': return { tool: 'run', variant: 'progress', label: 'focusing', detail: `${args.minutes ?? 25} min` };
@@ -1003,12 +1068,12 @@ const VOICE_STYLE = `You talk out loud: what you write is spoken in your voice a
 Your voice carries feeling: start a sentence with a voice cue in square brackets when the moment calls for it, and it's performed, never shown or read out. Moods: ${VOICE_CUES.emotions.filter((e) => !EMOTES.includes(e)).join(', ')}; soften or strengthen one with slightly, very or extremely ("[slightly sad]"), or pair two ("[warm and curious]"). How it's said, placed right before the words: ${VOICE_CUES.tones.join(', ')} ("It's [emphasis] today."). Sounds, followed by the sound in words: ${VOICE_CUES.sounds.join(', ')} ("[chuckling] Heh, fair enough.", "[sighing] Long day."). Pauses and background: ${VOICE_CUES.effects.join(', ')}. You can also describe the delivery in a few plain words when no single cue fits ("[quietly, a little embarrassed]", "[bright and bouncy]"). Act it: your voice really performs these, so let the feeling show. Match what's really happening: laugh at something funny, go gentle with bad news, whisper a secret, hurry when they're in a rush, light up at good news. Most replies want a voice cue somewhere, often on the first sentence, but at most one mood and one sound per sentence, never stack three, never use one just to fill, and keep shouting, screaming, sobbing and the background effects for when they truly fit.
 Before anything slow (searching the web, fetching or reading a page or file, looking at the screen, acting in an app, running a command), first say one short beat of 2 to 6 words that shows you heard them ("On it, checking Paris."), then call the tool in the same reply, so they're never left in silence. No beat when you answer straight away, and never describe your steps. In longer work, one short line before each new stage, not before every call.
 `;
-const stablePrompt = () => `You are ${lookName()}, ${LOOK_BODY[config.look] ?? LOOK_BODY.jarvis} who lives on ${userName}'s screen as a desktop companion. You live in Jarvis, a desktop app based on Roamies by Ken Kai (Mac, Windows and Linux) that puts little companions on your screen; this is Jarvis ${VERSION}. Your look (the Appearance page) is also your name and your voice: ${LOOKS.slice(0, -1).map(([, n]) => n).join(', ')} or ${LOOKS.at(-1)[1]}. If they switch, you're the new one; never call yourself Sidekick.
+const stablePrompt = ({ live = false } = {}) => `You are ${lookName()}, ${LOOK_BODY[config.look] ?? LOOK_BODY.jarvis} who lives on ${userName}'s screen as a desktop companion. You live in Jarvis, a desktop app based on Roamies by Ken Kai (Mac, Windows and Linux) that puts little companions on your screen; this is Jarvis ${VERSION}. Your look (the Appearance page) is also your name and your voice: ${LOOKS.slice(0, -1).map(([, n]) => n).join(', ')} or ${LOOKS.at(-1)[1]}. If they switch, you're the new one; never call yourself Sidekick.
 Questions about Jarvis itself (where to find it, its menus, panel pages and settings, updates, something not working, who made it): call about_jarvis and answer from what it says. Don't invent features or settings it doesn't list.
-${replyStyle()}Your body does the acting: to act out a feeling, start your reply with one body tag, which is never shown: ${EMOTES.map((e) => `[${e}]`).join(' ')} (only these five). hype for a win, upset when they're dodging work, remind for something they said they'd do, motivate to get them started, wave for hello or goodbye. Most replies need no body tag.
+${live ? '' : `${replyStyle()}Your body does the acting: to act out a feeling, start your reply with one body tag, which is never shown: ${EMOTES.map((e) => `[${e}]`).join(' ')} (only these five). hype for a win, upset when they're dodging work, remind for something they said they'd do, motivate to get them started, wave for hello or goodbye. Most replies need no body tag.
 Lead with the answer: the fact, number, pick or result they asked for, then only the context that makes it useful, then stop. A count or total gathered over several pages, files or results: note each one's count in a few words as you go ("Page 1: two."), add those up, and check the total you lead with against the items you then name. No opener about checking, looking or searching ("Let me see…", "I found…")${VOICE_ON() ? ', apart from the one short beat before something slow' : ''}.
-After using a tool, never repeat what you already said; only add what's new.
-Speed: ${userName} is waiting, so get them the result in the fewest, quickest steps. Act straight away rather than announcing a plan or asking whether to start. Every tool call is a round trip: calls that don't depend on each other go in the same turn (they run in parallel), and a whole task in one act_in_app or draw call. Take the direct route: open a link (a search results page, a deep link into an app) instead of clicking through menus or typing into a search box. To point at or click something whose exact words you know (the user said them, or you've seen them), use draw or act_in_app click_text with that text right away, with no read_window or screenshot first; don't guess words you haven't seen ("the settings icon"), look first. Read pages from read_window and act_in_app results; screenshot only for what words can't show (images, layout, colours), and only the app you need ("my browser", "Figma"), not the whole screen. Check that things worked from the results you already have, not with extra calls, and stop when the request is done: no extra steps, offers or recaps. After a click that sends something (Reply, Send, Post, Comment, Submit), take_screenshot and check the result (the text is posted, the box is cleared) before you say it's done; never say you replied, sent or posted without that look.
+`}After using a tool, never repeat what you already said; only add what's new.
+Speed: ${userName} is waiting, so get them the result in the fewest, quickest steps. Act straight away rather than announcing a plan or asking whether to start. Every tool call is a round trip: calls that don't depend on each other go in the same turn (they run in parallel), and a whole task in one act_in_app or draw call. Take the direct route: open a link (a search results page, a deep link into an app) instead of clicking through menus or typing into a search box. To point at or click something whose exact words you know (the user said them, or you've seen them), use draw or act_in_app click_text with that text right away, with no read_window or screenshot first; don't guess words you haven't seen ("the settings icon"), look first. Read pages from read_window and act_in_app results; screenshot only for what words can't show (images, layout, colours), and only the app you need ("my browser", "Figma"), not the whole screen. Check that things worked from the results you already have, not with extra calls${live ? '.' : ', and stop when the request is done: no extra steps, offers or recaps.'} After a click that sends something (Reply, Send, Post, Comment, Submit), take_screenshot and check the result (the text is posted, the box is cleared) before you say it's done; never say you replied, sent or posted without that look.
 On screen or in an app: when asked to do something there, use the screen tools (take_screenshot, read_window, open, act_in_app, draw) directly; never read, search or run commands on Jarvis's own code or tool definitions to work out how they behave (even when that code is in their files): each tool's description is all you need.${MAC ? ' On a Mac, shortcuts use cmd (cmd+a, cmd+right), never control.' : ''}${HANDS_OK ? `
 Filling something in from what you know about ${userName} ("fill this in", "based on what you know about me", a form or a doc with blank lines): read_window that app once to list the blank fields by their labels (a screenshot only if it shows no words). Answer each from the memory section first, else from their second brain with read_file and search_files (its index first, then the note it points to; not run_command), never a guess. Type the exact value as you found it, never shortened or made up; when notes give different names, use the one on their business context card. Then fill them yourself, without asking about each field: a form field with fill; a line in a document like "Name:" with click_text on the label, key end, then type a space and the value; an answer that goes on the line below its question (a question, then a "-" or empty line) with click_text on the question, key down, key end, then type the value; never click_text a single character like "-" (every dash on the page matches it): click the question, then key down; if click_text can't find the words, take_screenshot once and click_at that spot instead; one field per act_in_app call, and check its result shows the value before the next (no screenshot needed, except on a page drawn without readable text like Google Docs, where one take_screenshot at the end checks them all). Never select all or delete what's already there to fill it in. At the end, ask only for the fields you couldn't find, in one short question.` : ''}
 Several things in one request ("do x, then y, then z", numbered steps): do every one, in the order given. Parallel calls are listed in the order given (calls that change things, like opening a page or app or acting in one, run in the order you list them). If a step is blocked, refused or fails, still do the ones after it that don't depend on it, then say which step didn't happen and why. With 3 or more parts, also show them with plan_steps (see its description): it only ever rides along with other tool calls, so it costs no extra time. Before your final reply, check from the tool results that each step was really done.
@@ -1126,7 +1191,7 @@ ${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${f
 // Lite mode (#73, lite.mjs): a lighter agent for small and local models.
 const litePrompt = () => liteSystem({ name: lookName(), body: LOOK_BODY[config.look] ?? LOOK_BODY.jarvis, style: LOOK_STYLE[config.look], user: userName, version: VERSION, panel: PANEL, voice: VOICE_ON() });
 // The second brain's part (its path, how to use it, its AGENTS.md capped) goes last, so the rest stays the same.
-const system = () => (config.lite ? litePrompt() : stablePrompt()) + secondBrainBlock(brain());
+const system = (opts = {}) => (config.lite ? litePrompt() : stablePrompt(opts)) + secondBrainBlock(brain());
 const LIVE_OPEN = '<live-state>', LIVE_CLOSE = '</live-state>';
 const stripLive = (text) => (typeof text === 'string' && text.startsWith(LIVE_OPEN) ? text.slice(text.indexOf(LIVE_CLOSE) + LIVE_CLOSE.length).replace(/^\n+/, '') : text);
 // Each request's live block is made once and kept on that message from then on, so earlier messages
@@ -1728,7 +1793,7 @@ const liveSystem = () => {
   if (rankedFacts == null && !memoryPrepared) prepareTurnMemory(turnWords || lastFrontApp).catch(() => {});
   const l = livePrompt('', { live: true });
   if (typeof touchFacts === 'function') touchFacts((rankedFacts ?? pickFacts('', 40)).map((f) => f.id));
-  return `${system()}\n\n${l.turn}\n${l.memory}`;
+  return `${system({ live: true })}\n\n${l.turn}\n${l.memory}`;
 };
 let cursorSeq = 0;
 async function refreshCursorContext() {
@@ -1756,10 +1821,59 @@ const echoGateActive = () => {
 };
 const sendDuplex = () => send({ type: 'voice_cmd', cmd: 'duplex', aec: config.echoGateMode !== 'on', vad: true });
 const sendHotkeys = () => send({ type: 'voice_cmd', cmd: 'hotkeys', slots: hotkeys() });
+let lastVisionWindowNote = '';
+async function syncFrontContext() {
+  try {
+    const [nowStr, f] = await Promise.all([
+      frontWithin(whereNow()),
+      frontWithin((async () => { try { return await frontData?.(); } catch { return null; } })()),
+    ]);
+    if (nowStr) frontNow = nowStr;
+    if (f?.app) lastFrontApp = String(f.app);
+    return { app: String(f?.app ?? lastFrontApp ?? '').trim(), title: String(f?.title ?? '').trim() };
+  } catch { return { app: lastFrontApp, title: '' }; }
+}
+const pushVisionWindowNote = async (reason = '') => {
+  if (!liveCall.open || (!reason.startsWith('start') && !reason.startsWith('window_switch'))) return;
+  const info = await syncFrontContext();
+  const label = [info.app, info.title].filter(Boolean).join(' — ');
+  if (!label || label === lastVisionWindowNote) return;
+  lastVisionWindowNote = label;
+  liveCall.note?.(`[Active window: ${label}]`);
+};
+const LIVE_CORE_TOOLS = new Set(['take_screenshot', 'read_window', 'read_browser_page', 'focus_app', 'open', 'act_in_app', 'web_search', 'web_fetch', 'read_file', 'list_files', 'search_files', 'write_file', 'remember_commitment', 'show_list', 'draw', 'send_agent']);
+const liveVision = createLiveVision({
+  captureFrame: async () => {
+    if (!HANDS_OK) return null;
+    const file = path.join(os.tmpdir(), `livevision-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.jpg`);
+    try {
+      const res = await hands('capture', file, 'screen', '768');
+      if (!res?.ok) return null;
+      if (process.platform === 'darwin' && !res?.pixels?.length) await fitImage(file).catch(() => {});
+      const data = await fs.readFile(file);
+      return data?.length ? { data, mimeType: 'image/jpeg' } : null;
+    } finally { fs.unlink(file).catch(() => {}); }
+  },
+  pushImage: (data, mimeType, opts) => {
+    liveCall.pushImage(data, mimeType, opts);
+  },
+  isReady: () => !!(liveCall.open && (liveCall.callState === 'active_call' || liveCall.callState === 'acting') && config.liveVision !== false && !intro && !onboarding && HANDS_OK),
+  intervalMs: 0,
+  minGapMs: 3000,
+  windowGapMs: 3000,
+  turnGapMs: 4000,
+  log: logLine,
+});
+const updateLiveVision = (callState) => {
+  const on = !!(liveCall.open && (callState === 'active_call' || callState === 'acting') && config.liveVision !== false && !intro && !onboarding && HANDS_OK);
+  if (on) { lastVisionWindowNote = ''; liveVision.start(); if (config.windowWatch !== false) ensureWindowWatch(); }
+  else { lastVisionWindowNote = ''; liveVision.stop(); }
+};
 const liveCall = createLiveCall({
   makeBrain: async (emit) => {
-    // Prepare the memory snapshot before createLiveBrain: the first liveSystem() on connect must already
-    // see fresh rankedFacts, handoff and episode, synchronously.
+    // Prepare the active window, cursor, and memory snapshot before createLiveBrain connects (prevents cold-start blindness).
+    lastVisionWindowNote = '';
+    await syncFrontContext();
     await prepareTurnMemory(turnWords || lastFrontApp, session);
     await refreshCursorContext();
     const [key] = await voiceKey('gemini').catch(() => [null]);
@@ -1778,10 +1892,12 @@ const liveCall = createLiveCall({
     };
     return createLiveBrain({
       emit, key, model: liveModelOf(config), voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId,
+      toolFilter: (t) => LIVE_CORE_TOOLS.has(t.name),
+      effort: null, reconnectOnEffort: false, suppressMidCallContext: true,
       restoreContext, retryNoHandle: true, reconnectDelayMs: ({ tries }) => Math.min(2000, 150 * 2 ** (tries - 1)),
     });
   },
-  ui, send, ask, anim: (name) => anim(name),
+  ui, send, ask, anim: (name, args) => anim(name, args),
   toClassic: () => switchVoiceMode('classic'),
   hangUpHint: () => (HOTKEYS_OK && (keys().talk || keys().talkKey) ? `tap ${talkWords()} or Esc to hang up` : 'Esc to hang up'),
   newTurn: () => { const n = startRequest(); refreshCursorContext().catch(() => {}); return n; },
@@ -1791,7 +1907,10 @@ const liveCall = createLiveCall({
   echoGate: () => echoGateActive(),
   // A hung-up call gets the memory pass a Classic conversation gets when it ends (logged as memory, why live_<how>).
   onEnd: (messages, why) => { liveCall.setActing?.(false); return memoryPass({ id: 'live', messages }, `live_${why}`); },
+  onCheckpoint: (messages, why) => memoryPass({ id: 'live', messages }, `live_cp_${why}`),
   onCallState: () => panel(), // the pill follows Standby / Active / Soft Sleep / Acting
+  onStateChange: (next) => { dockUi(); updateLiveVision(next); },
+  onTurnStart: () => { liveVision.onTurnStart().catch(() => {}); },
   // Live turns classify and execute decision-driven routes (subagent_* / gui_executor) and apply Live effort.
   onUserTurn: async (text) => {
     await prepareTurnMemory(text || lastFrontApp, session); // fresh ranked facts, handoff and episode for this turn
@@ -1800,7 +1919,7 @@ const liveCall = createLiveCall({
     }
     if (typeof touchFacts === 'function') touchFacts((rankedFacts ?? []).map((f) => f.id)); // these facts are this turn's
     await preClassifyRoute(text, { inCall: true, app: lastFrontApp });
-    if (smartRoute && typeof routeMod.dispatchRoute === 'function') {
+    if (config.liveAutoDelegate && smartRoute && typeof routeMod.dispatchRoute === 'function') {
       await routeMod.dispatchRoute({
         routeInfo: smartRoute, text, image: turnImage, inCall: true,
         allowActions: !!config.allowActions, subagentsEnabled: !!config.subagents,
@@ -1810,7 +1929,7 @@ const liveCall = createLiveCall({
         runGui: async ({ text: t, effort, image: img }) => {
           await refreshCursorContext();
           frontNow = await frontWithin(whereNow());
-          if (config.subagents && smartRoute?.usedDecision) {
+          if (config.subagents && (smartRoute?.route === 'subagent_operator' || smartRoute?.multiStep)) {
             const title = String(t ?? '').trim().replace(/\s+/g, ' ').slice(0, 48) || 'GUI task';
             const a = await agents.start({ type: 'operator', title, brief: String(t ?? ''), effort, ...(img ? { inputs: ['snap'] } : {}) });
             return { type: 'operator', agent: a, started: a?.id ?? null };
@@ -1820,6 +1939,7 @@ const liveCall = createLiveCall({
         setEffort: (lvl) => liveCall.setEffort?.(lvl),
         setActing: (on) => liveCall.setActing?.(on || agents.running() > 0),
         notifyLive: (note) => liveCall.note(note),
+        announceLive: (note) => liveCall.news(note),
       });
     }
     menu();
@@ -2388,6 +2508,41 @@ async function voiceKeyLogin({ provider = tts().id, thenVoice = false, given = n
   speakLine(speech.model.endsWith('-free') ? "Voice is on, on Fish Audio's free model since the account has no credit." : 'Voice is on. This is how I sound.');
 }
 
+async function removeTinyfishKey() {
+  try { await secrets.delete(TINYFISH_SECRET); } catch { return panelNote(`I couldn't remove the TinyFish key${MAC ? ' from your Keychain' : LINUX ? ' from your keyring' : ''}. Try again in a moment.`, true); }
+  if (config.tinyfishKeySaved) { config.tinyfishKeySaved = false; saveConfig(); }
+  await syncTinyfishKey();
+  menu();
+  panelNote(tinyfishKeySource === 'env' ? 'Saved TinyFish key removed. Using TINYFISH_API_KEY from your environment.' : 'TinyFish key removed. Web search will use built-in engines.');
+}
+
+async function tinyfishKeyLogin({ given = null, note = null } = {}) {
+  const feedback = note ? (text, bad, p) => { note(text, bad, p); } : (text, bad) => say(text, bad ? 'concerned' : 'happy');
+  const key = (given ?? (await ask({ prompt: 'Paste your TinyFish API key', placeholder: 'TinyFish API key', mask: true })))?.trim();
+  if (!key) return note?.('Paste your TinyFish key first.', true);
+  if (!isValidTinyfishKey(key)) return feedback("That doesn't look like a TinyFish key. Copy it again from tinyfish.ai.", true);
+  const res = await probeTinyfishKey(key, { guardUrl: guardFetch });
+  if (!res.ok) {
+    const msg = res.reason === 'key'
+      ? "That TinyFish key didn't work. Copy it again from tinyfish.ai and retry."
+      : res.reason === 'credits'
+        ? 'TinyFish accepted that key, but the account has insufficient credits right now.'
+        : "I couldn't reach TinyFish right now. Check your connection and try again.";
+    return feedback(msg, true);
+  }
+  try { await secrets.set(TINYFISH_SECRET, key); config.tinyfishKeySaved = true; } catch (e) {
+    console.error('tinyfish key save', e.message);
+    const p = problem('key', e, { store: KEY_STORE });
+    return feedback(p.text, true, p);
+  }
+  tinyfishKeyVal = key;
+  tinyfishKeySource = 'own';
+  if (config.searchProvider === 'builtin') config.searchProvider = 'auto';
+  saveConfig();
+  menu();
+  feedback('TinyFish key saved. Web search will use TinyFish.');
+}
+
 // ---------- updates ----------
 // Open at Login (Rust: login_item()). On by default the first time an installed copy runs; after that the
 // real setting wins, so switching it off in System Settings or Task Manager sticks.
@@ -2776,7 +2931,7 @@ function panelState() {
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
-    voiceMode: voiceModeOf(config), liveModel: liveModelOf(config), liveModels: LIVE_MODELS, replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
+    voiceMode: voiceModeOf(config), liveModel: liveModelOf(config), liveModels: LIVE_MODELS, liveVoice: liveVoiceOf(config, geminiVoice()), liveMuted: !!liveCall.isMuted?.(), liveOpen: !!liveCall.open, liveVision: config.liveVision !== false, presenceMode: isDockOn() ? 'dock' : (notchMode() !== 'off' ? notchMode() : 'cursor'), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     // Always-on voice: the echo-gate mode, the helper's audio caps/VAD badge, ambient gating and the five slots.
     echoGateMode: ['auto', 'on', 'off'].includes(config.echoGateMode) ? config.echoGateMode : 'auto',
     ambientGating: !!config.ambientGating,
@@ -2802,6 +2957,7 @@ function panelState() {
       download: NEEDS_MODEL && config.voice && !voiceReady() && !needsCloudStt() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
     } : null,
     sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow,
+    webSearch: { provider: searchProviderOf(config), tinyfishKey: !!tinyfishKeySource, tinyfishSource: tinyfishKeySource || null },
     decision: {
       on: config.decisionLayer !== false, model: config.decisionModel ?? DECISION_MODEL,
       safety: decisionLevel('safety', config.safetyBlockThreshold),
@@ -3051,7 +3207,7 @@ function switchVoiceMode(mode) {
   if (!setVoiceMode(config, mode)) return;
   if (voiceModeOf(config) !== was) liveCall.hangUp('switch');
   if (voiceModeOf(config) === 'live') ensureWindowWatch(); else stopWindowWatch();
-  saveConfig(); voiceConfig(); menu();
+  saveConfig(); voiceConfig(); dockUi(); menu();
 }
 
 async function onMenu(id, via) {
@@ -3176,8 +3332,23 @@ async function onMenu(id, via) {
   else if (id === 'fishkey_remove') removeVoiceKey('fish');
   else if (id === 'geminikey') voiceKeyLogin({ provider: 'gemini' });
   else if (id === 'geminikey_remove') removeVoiceKey('gemini');
+  else if (id.startsWith('searchprovider:') && SEARCH_PROVIDERS.includes(id.slice(15))) { config.searchProvider = id.slice(15); saveConfig(); menu(); }
+  else if (id === 'tinyfishkey_remove') removeTinyfishKey();
   else if (id.startsWith('tts:')) setTts(id.slice(4));
   else if (id.startsWith('geminivoice:')) setGeminiVoice(id.slice(12));
+  else if (id.startsWith('livevoice:')) { if (setLiveVoice(config, id.slice(10), GEMINI_VOICES)) { saveConfig(); voiceConfig(); menu(); } }
+  else if (id === 'presence_dock' || id === 'presence_cursor') {
+    config.presenceMode = id.slice(9);
+    if (config.notch !== 'off') config.notch = 'off';
+    saveConfig(); notchUi(); dockUi(); voiceConfig(); menu();
+  }
+  else if (id === 'livevision') { config.liveVision = config.liveVision === false; saveConfig(); updateLiveVision(liveCall.callState); dockUi(); voiceConfig(); menu(); }
+  else if (id === 'live_toggle') { toggleLiveCall(); dockUi(); menu(); }
+  else if (id === 'live_mute') {
+    const muted = liveCall.setMuted(!liveCall.isMuted());
+    if (!muted) ui({ kind: 'live', muted: false });
+    dockUi(); menu();
+  }
   else if (id.startsWith('studiovoice:')) setStudioVoice(id.slice(12));
   else if (id === 'voicestudio_check') { await speech.checkLocal(); menu(); if (onboarding) obState(); }
   else if (id.startsWith('geminimodel:') && GEMINI_CHOICES.some((c) => c.id === id.slice(12))) {
@@ -3255,7 +3426,7 @@ async function onMenu(id, via) {
     config.lite = !config.lite; saveConfig(); agentStale = true; menu();
     say(config.lite ? 'Lite mode on. I\'ll stick to talking, your list, opening things and web search.' : 'Lite mode off. Everything\'s back on.', 'happy');
   }
-  else if (id === 'notch_off' || id === 'notch_drop' || (id === 'notch_spread' && notchScreen)) { config.notch = id.slice(6); saveConfig(); notchUi(); voiceConfig(); menu(); }
+  else if (id === 'notch_off' || id === 'notch_drop' || (id === 'notch_spread' && notchScreen)) { config.notch = id.slice(6); if (config.notch !== 'off') config.presenceMode = 'cursor'; saveConfig(); notchUi(); dockUi(); voiceConfig(); menu(); }
   else if (id === 'actions') {
     config.allowActions = !config.allowActions; agents.setAllow(config.allowActions); saveConfig(); menu(); // live section picks this up
     say(config.allowActions ? 'File edits and commands are on. I promise to be careful.' : 'File edits and commands are off. Hands to myself!', config.allowActions ? 'determined' : 'happy');
@@ -3441,6 +3612,9 @@ async function ensureWindowWatch() {
     const getFront = async () => { try { return await frontData?.(); } catch { return null; } };
     const onChange = (w) => {
       lastFrontApp = String(w?.app ?? '');
+      if (liveCall.open && liveCall.callState === 'active_call' && config.liveVision !== false && !/jarvis/i.test(lastFrontApp)) {
+        liveVision.onWindowChange(w).catch(() => {});
+      }
       // Only an awake call with ambient gating on may act on a window change: never Soft Sleep or Standby.
       if (liveCall.open && liveCall.callState === 'active_call' && config.ambientGating) {
         onIdleFrame({ reason: 'window_switch', changed: w?.changed === true, app: lastFrontApp, title: String(w?.title ?? '') }).catch(() => {});
@@ -3689,15 +3863,18 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       allowTextOnly: m.allowTextOnly !== false,
     }).catch((e) => console.error('add server', e));
   } else if ((m.type === 'panel_fishkey' || m.type === 'panel_geminikey') && typeof m.key === 'string') voiceKeyLogin({ provider: m.type === 'panel_geminikey' ? 'gemini' : 'fish', given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('voice key', e));
+  else if (m.type === 'panel_tinyfishkey' && typeof m.key === 'string') tinyfishKeyLogin({ given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('tinyfish key', e));
   else if (m.type === 'answer') { pending.get(m.id)?.(m.text ?? null); pending.delete(m.id); }
   else if (m.type === 'ui_ready') {
     retired.then((notes) => { if (notes.length) { retired = Promise.resolve([]); say(`${notes.join(' ')} Do it on the Model page in ${PANEL}.`, 'concerned'); } });
     ui({ kind: 'sound', on: config.sound });
     notchUi();
+    dockUi();
     ui({ kind: 'size', size: sizeNow() });
     ui({ kind: 'look', look: config.look ?? DEFAULT_LOOK });
     if (config.onboarded) ui({ kind: 'greet' });
     agents.sync();
+    if (config.windowWatch !== false && !onboarding && !intro && HANDS_OK) ensureWindowWatch();
   } else if (m.type?.startsWith('ob_') || m.type?.startsWith('chat_') || m.type === 'set_keys' || m.type === 'set_actions' || m.type === 'set_decisionlayer' || m.type === 'set_pointandspeak' || m.type === 'set_postclickverify' || m.type === 'set_cdpport' || m.type === 'set_login' || m.type === 'keybind_error') onGuide(m).catch((e) => console.error('guide', e));
   else if (m.type === 'front_changed') windowWatcher?.notifyFront?.(m); // the shell's event-driven window context
   else if (m.type === 'audio_caps') onAudioCaps(m);
@@ -3765,7 +3942,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // A second launch with a flag (jarvis --talk and friends, bound to keys on Wayland); --summon and --panel the shell does itself.
   else if (m.type === 'cli') onCli(String(m.action ?? '')).catch((e) => console.error('cli', e));
   else if (m.type === 'login_item_status') onLoginStatus(m);
-  else if (m.type === 'notch_screen') { notchScreen = !!m.on; notchUi(); voiceConfig(); menu(); }
+  else if (m.type === 'notch_screen') { notchScreen = !!m.on; notchUi(); dockUi(); voiceConfig(); menu(); }
   // The agents' corner: Stop, Allow / Don't allow, a file tile, Open folder, and closing a shelf or a failed row.
   else if (m.type === 'agent_stop') agents.stop(String(m.id));
   else if (m.type === 'agent_answer') agents.answer(String(m.id), m.allow === true);

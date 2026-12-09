@@ -173,7 +173,7 @@ for (const { skipAllow, answer, runs, asks } of [
   callTool(s, 's1', 'take_screenshot', {});
   await until(() => responses(s).length);
   assert.deepEqual(s.sent.filter((m) => m.realtime?.video), [{ realtime: { video: { data: 'SlBH', mimeType: 'image/jpeg' } } }]);
-  assert.deepEqual(responses(s), [{ id: 's1', name: 'take_screenshot', response: { output: 'Screenshot of the main display.' } }]);
+  assert.deepEqual(responses(s), [{ id: 's1', name: 'take_screenshot', response: { output: 'Screenshot of the main display.' }, scheduling: 'WHEN_IDLE' }]);
   brain.stop();
 }
 

@@ -63,3 +63,19 @@ curl installers`. Types: ✨ feat · 🐛 fix · 🔧 chore · ♻️ refactor �
 - Never commit with `--no-verify`.
 - Never commit experiments (prototypes, test pages, design tools). They stay local and are listed in `.git/info/exclude`; check `git status` before every commit.
 - Never commit secrets (Apple ID passwords, certificates, `~/.gg/auth.json`); signing credentials go in GitHub Actions secrets.
+
+## PowerShell safety (read before running tests that isolate a home)
+
+`$home` (and `$HOME`) is a PowerShell **automatic variable**. `$home = Join-Path $env:TEMP ...` fails with
+"Cannot overwrite variable HOME because it is read-only or constant", the assignment is skipped, and `$home`
+still points at the real user profile. Any `Remove-Item -Recurse -Force $home` later in the same block then
+deletes the user's home. This happened on 2026-12-08 and wiped `~/.dsh`, `~/.dsh-backups`, `~/.codex`,
+`~/.antigravity`, `~/.claude`, `~/.gemini` and `~/.cursor`.
+
+Rules:
+1. Never name a variable `$home`, `$HOME`, `$profile`, `$env` or `$input`. Use `$tmpHome`, `$sandboxHome`.
+2. Set the sandbox with `$env:USERPROFILE`, `$env:HOME`, `$env:APPDATA` and `$env:LOCALAPPDATA` together —
+   tools resolve the home from any of them, so setting only two still leaves the real profile reachable.
+3. Guard every recursive delete: resolve the path first and refuse unless it starts with `$env:TEMP`.
+   `$p = [IO.Path]::GetFullPath($tmpHome); if (-not $p.StartsWith([IO.Path]::GetFullPath($env:TEMP))) { throw }`
+4. Never run `Remove-Item -Recurse` against a variable that has not just been checked against a fixed prefix.

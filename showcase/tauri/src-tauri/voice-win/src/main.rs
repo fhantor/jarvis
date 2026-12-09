@@ -1142,6 +1142,7 @@ impl Voice {
         self.live_buf.lock().unwrap().clear();
         let mut sink = Sink::new(self.live_buf.clone(), self.tx.clone());
         sink.set_duplex(self.aec_on, self.vad_on, self.voice_dir.as_deref());
+        sink.set_live_passthrough(true);
         let onnx = sink.has_onnx_vad();
         let started = match &self.test_audio {
             Some(p) => audio::play_file(p, sink).map_err(|e| MicError::new("failed", e)),

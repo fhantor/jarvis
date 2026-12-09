@@ -9,11 +9,12 @@
   const typing = (on) => invoke('set_typing', { on }).catch(() => {});
   // Drawings (ink.js) talk to the sidecar (started, waits done, buttons, closed cards) and arm the shell's click watch.
   if (Jarvis.ink) { Jarvis.ink.send = send; Jarvis.ink.invoke = (cmd, args) => invoke(cmd, args).catch(() => {}); }
-  // The agents' corner (agent-home.js): Stop, Allow, file tiles and Open folder go to the sidecar.
+  // The agents' corner (agent-home.js) and bottom-right dock pill (dock.js): actions go to the sidecar.
   if (Jarvis.agentHome) Jarvis.agentHome.send = send;
+  if (Jarvis.dock) Jarvis.dock.send = send;
   window.__jarvisClick = (x, y) => Jarvis.ink?.click(x, y);
 
-  window.__jarvisSafe = (s) => Jarvis.setSafe?.(s);
+  window.__jarvisSafe = (s) => { Jarvis.setSafe?.(s); Jarvis.dock?.place?.(); };
   // macOS: the voice helper can draw the cursor-form sidekick while it just follows the cursor (agent.js nativeStep,
   // voice/buddy.swift). Not available (Windows, helper not running): the page keeps drawing it.
   let buddyOff = /Mac/.test(navigator.platform) ? 0 : Infinity;
@@ -27,6 +28,12 @@
   window.__jarvisBuddy = (m) => { Jarvis.wake?.(); Jarvis.buddy.onEvent?.(m); };
   // handsBusy: Jarvis is acting in another app (it may take the real cursor), so clicks always go through.
   let hot = null, cursor = null, handsBusy = false;
+  let dockState = { on: false, mode: 'live', callState: 'standby', liveOpen: false, muted: false, vision: true };
+  const dockOn = () => !!(dockState.on && !Jarvis.notch?.enabled);
+  const syncDock = (extra = {}) => {
+    dockState = { ...dockState, ...extra };
+    Jarvis.dock?.update?.({ ...dockState, on: dockOn() });
+  };
   // Linux ("x11" or "wayland", set by the shell): clicks are let through by region instead (below).
   const LINUX = !!window.JARVIS_LINUX;
   const setHot = (h) => { if (!LINUX && h !== hot) { hot = h; invoke('set_hot', { hot: h }).catch(() => { hot = null; }); } };
@@ -35,13 +42,13 @@
     cursor = [x, y];
     Jarvis.ink?.ptr(x, y);
     Jarvis.askBar?.ptr(x, y);
-    const h = Jarvis.ptr(x, y, t);
+    const h = Jarvis.ptr(x, y, t) || !!Jarvis.dockHit?.(x, y);
     setHot(h && !handsBusy && !Jarvis.game);
   };
   // The shell only sends the cursor when it moves, but what's under a resting cursor can change (an Allow button
   // grows into place there while a reply is spoken): look again a few times a second, or a click on it goes to the
   // app below until the mouse moves. Linux sends its click areas on a timer of its own (below).
-  if (!LINUX) setInterval(() => { if (cursor && window.Jarvis?.ptr) setHot(Jarvis.ptr(cursor[0], cursor[1]) && !handsBusy && !Jarvis.game); }, 120);
+  if (!LINUX) setInterval(() => { if (cursor && window.Jarvis?.ptr) setHot((Jarvis.ptr(cursor[0], cursor[1]) || !!Jarvis.dockHit?.(cursor[0], cursor[1])) && !handsBusy && !Jarvis.game); }, 120);
   // macOS: a fullscreen game is in front (fullscreen.rs). It holds the cursor, so every click is its own and the
   // Sidekick stops following the cursor (agent.js).
   window.__jarvisGame = (on) => { if (!window.Jarvis) return; Jarvis.game = !!on; if (on) setHot(false); };
@@ -63,6 +70,8 @@
       for (const r of Jarvis.homeRects?.() ?? []) grown(r);
       const capsule = Jarvis.notchTakes?.() ? Jarvis.notchRect?.() : null;
       if (capsule) grown(capsule);
+      const dockR = Jarvis.dockRect?.();
+      if (dockR) grown(dockR);
       // Sampled a little past the canvas: hit areas can reach beyond what's drawn.
       const box = Jarvis.hitBox();
       if (box) rects.push(...Jarvis.hitRects(Jarvis.hitTest, [box[0] - 48, box[1] - 48, box[2] + 96, box[3] + 96]));
@@ -180,9 +189,16 @@
   };
   // The card opens just past the cursor and the Sidekick beside it.
   const near = () => (cursor ? { cursor, buddy: getAgent()?.pos } : null);
-  const webStatus = (anim) => (anim.variant === 'fetch' && anim.detail ? `Reading ${anim.detail}` : 'Searching the web');
+  const webStatus = (anim) => (anim.variant === 'fetch' && anim.detail ? `Reading ${anim.detail}` : anim.detail && anim.detail !== 'the web' ? `Searching: ${anim.detail}` : 'Searching the web');
   const jobs = [];
   let current = null;
+  const activeDockToolIds = new Set();
+  const activeDockAgents = new Map();
+  const dockIdleAgentText = () => {
+    const last = [...activeDockAgents.values()].pop();
+    return last || null;
+  };
+  const dockBusyNow = () => !!(responding || activeDockToolIds.size > 0 || activeDockAgents.size > 0);
   const MOODS = { hype: 'happy', wave: 'happy', upset: 'annoyed', remind: 'concerned', motivate: 'determined' };
   // Notch mode (notch.js): the turn plays in the capsule at the notch instead of beside the cursor.
   const notchOn = () => !!Jarvis.notch?.enabled;
@@ -285,6 +301,7 @@
         // Nor is it still working in another app, even if that work's end was missed.
         a.hand?.end();
         responding = true;
+        syncDock({ busy: true });
         a.working?.(true);
         Jarvis.voiceOut?.warm?.();
         heard = null;
@@ -294,16 +311,21 @@
           const p = a.visible ? [a.pos.x, a.pos.y - a.pos.r - 28] : cursor ? [cursor[0] + 30, cursor[1] + 26] : [innerWidth / 2, innerHeight / 3];
           Jarvis.agentHome?.hatch(p);
         } else if (notchOn()) N().begin();
-        else if (!listen?.open && !waveTurn) thought = a.think('', { stream: true });
+        else if (!listen?.open && !waveTurn) {
+          if (dockOn()) Jarvis.dock?.toast?.('Thinking…', { sticky: true });
+          else thought = a.think('', { stream: true });
+        }
         break;
       case 'thinking':
         if (notchOn()) { if (!research && !agentish) N().think(e.text); break; }
+        if (dockOn()) break;
         if (speech || listen?.open || research || agentish || (waveTurn && !a.visible)) break;
         if (!thought) thought = a.think('', { stream: true, quiet: true });
         thought.append(e.text);
         break;
       case 'text': {
         if (listen?.open) break;
+        if (dockOn() && activeDockToolIds.size === 0 && activeDockAgents.size === 0) Jarvis.dock?.clearToast?.();
         if (research) {
           if (research === 'looking') { research = 'writing'; panel()?.status('Writing it up'); }
           panel()?.append(e.text);
@@ -361,10 +383,26 @@
           fromWeb = true;
           if (research) { research = 'looking'; panel()?.status(webStatus(e.anim)); break; }
         }
+        if (dockOn()) {
+          activeDockToolIds.add(e.id ?? `tool-${activeDockToolIds.size}`);
+          syncDock({ busy: true });
+          Jarvis.dock?.toast?.(toolWords(e.anim), { sticky: true });
+          break;
+        }
         jobs.push({ id: e.id, anim: e.anim }); playTools();
         break;
       case 'tool_end':
         settle(e.id, e.isError);
+        if (dockOn()) {
+          if (e.id != null) activeDockToolIds.delete(e.id);
+          else activeDockToolIds.clear();
+          syncDock({ busy: dockBusyNow() });
+          if (activeDockToolIds.size === 0) {
+            const nextAgent = dockIdleAgentText();
+            if (nextAgent) Jarvis.dock?.toast?.(nextAgent, { sticky: true });
+            else Jarvis.dock?.clearToast?.();
+          }
+        }
         break;
       // A drawing's next segment (beats with their places already on screen), or clearing what's drawn.
       case 'draw':
@@ -403,6 +441,9 @@
         break;
       case 'done':
         responding = false;
+        if (!liveOn) activeDockToolIds.clear();
+        syncDock({ busy: dockBusyNow() });
+        if (dockOn() && activeDockToolIds.size === 0 && activeDockAgents.size === 0) Jarvis.dock?.clearToast?.();
         a.working?.(false);
         if (agentish) { agentish = false; Jarvis.agentHome?.hatchOff(); }
         if (research) panel()?.end(fromWeb ? 'From the web' : 'Answer');
@@ -415,6 +456,9 @@
       case 'error':
         dropAutoListen();
         responding = false;
+        activeDockToolIds.clear();
+        syncDock({ busy: activeDockAgents.size > 0 });
+        if (dockOn()) Jarvis.dock?.toast?.(String(e.message ?? 'Something went wrong').slice(0, 60), { sticky: false, ms: 4000 });
         a.working?.(false);
         if (agentish) { agentish = false; Jarvis.agentHome?.hatchOff(); }
         if (research) panel()?.fail(e.message);
@@ -494,8 +538,19 @@
     const a = getAgent();
     if (m.state) liveOn = m.state !== 'closed';
     if (m.callState) liveState = m.callState;
+    if (typeof m.muted === 'boolean') dockState.muted = m.muted;
+    if (m.state === 'closed') {
+      liveState = null; listen?.close(); listen = null; liveShown = null;
+      activeDockToolIds.clear();
+      syncDock({ liveOpen: false, callState: 'standby', muted: false, busy: activeDockAgents.size > 0 });
+      const nextAgent = dockIdleAgentText();
+      if (nextAgent) Jarvis.dock?.toast?.(nextAgent, { sticky: true });
+      else Jarvis.dock?.clearToast?.();
+      if (notchOn() && !responding) N().close();
+      return;
+    }
+    syncDock({ liveOpen: liveOn, callState: liveState ?? dockState.callState ?? 'standby', busy: dockBusyNow() });
     if (m.turn) { if (!notchOn()) { listen?.close(); listen = null; liveShown = null; } return; }
-    if (m.state === 'closed') { liveState = null; listen?.close(); listen = null; liveShown = null; if (notchOn() && !responding) N().close(); return; }
     if (m.hint) liveHint = m.hint;
     const placeholder = () => (liveState === 'soft_sleep' ? 'Live · Sleeping — say Jarvis or tap to wake'
       : liveState === 'acting' ? 'Live · Working…' : liveHint);
@@ -506,7 +561,30 @@
       if (listen && liveShown !== placeholder()) { listen.close(); listen = null; liveShown = null; }
       if (!listen) { endTalk(); listen = a.listen({ placeholder: placeholder() }); liveShown = placeholder(); }
     };
-    if (m.heard != null) { if (notchOn()) N().heard(m.heard); else { open(); listen?.set(m.heard); } return; }
+    if (m.heard != null) {
+      if (notchOn()) N().heard(m.heard);
+      else if (dockOn()) {
+        if (activeDockToolIds.size === 0 && activeDockAgents.size === 0) {
+          const clean = String(m.heard).replace(/\s+/g, ' ').trim();
+          const clip = clean.length > 36 ? `…${clean.slice(-35)}` : clean;
+          if (clip) Jarvis.dock?.toast?.(`Heard: ${clip}`, { sticky: false, ms: 2500 });
+        }
+      } else { open(); listen?.set(m.heard); }
+      return;
+    }
+    if (dockOn() && !notchOn()) {
+      if (liveState === 'soft_sleep') {
+        if (listen) { listen.close(); listen = null; liveShown = null; }
+        if (activeDockToolIds.size === 0 && activeDockAgents.size === 0) Jarvis.dock?.toast?.('Sleeping', { sticky: false, ms: 2000 });
+        return;
+      }
+      if (activeDockToolIds.size > 0 || activeDockAgents.size > 0) return;
+      if (m.state === 'connecting') Jarvis.dock?.toast?.('Connecting Live…', { sticky: true });
+      else if (m.state === 'thinking') { listen?.processing(); Jarvis.dock?.toast?.('Thinking…', { sticky: true }); }
+      else if (m.state === 'speaking') Jarvis.dock?.toast?.('Speaking…', { sticky: false, ms: 1500 });
+      else if (m.state === 'listening') Jarvis.dock?.toast?.(dockState.vision !== false ? 'Watching & listening' : 'Listening…', { sticky: false, ms: 2000 });
+      return;
+    }
     if (liveState === 'soft_sleep') { if (notchOn()) N().listen(); else open(); return; }
     if (liveState === 'acting') { if (notchOn()) N().think(); else open(); return; }
     if (m.state === 'connecting' || m.state === 'listening') {
@@ -523,6 +601,12 @@
     const q = held.q; clearTimeout(held.t); held = null;
     dispatchEvent(new Event('resize')); // the screen's scale may differ even when its size doesn't
     for (const m of q) window.__jarvisHost(m);
+    if (dockOn()) {
+      const a = getAgent();
+      a?.setDock?.(true);
+      Jarvis.dock?.place?.();
+      if (!responding && !ask && !listen?.open && !a?.hasBubble) a?.hide?.({ instant: true });
+    }
   };
   window.__jarvisMoved = () => {
     dropAutoListen();
@@ -540,7 +624,22 @@
     Jarvis.wake?.(); // the frame loop naps while the sidekick is hidden
     if (m.kind === 'speech') { Jarvis.voiceOut?.handle(m); return; } // plays on, even while it changes screens
     if (held) { held.q.push(m); return; }
-    if (m.kind === 'notch') { if (Jarvis.notch) { Jarvis.notch.enabled = !!m.on; if (m.style) Jarvis.notch.style = m.style; if (!m.on) Jarvis.notch.close(); } return; }
+    if (m.kind === 'notch') {
+      if (Jarvis.notch) { Jarvis.notch.enabled = !!m.on; if (m.style) Jarvis.notch.style = m.style; if (!m.on) Jarvis.notch.close(); }
+      syncDock();
+      getAgent()?.setDock?.(dockOn());
+      return;
+    }
+    if (m.kind === 'dock') {
+      syncDock(m);
+      const on = dockOn();
+      const a = getAgent();
+      if (a) {
+        a.setDock?.(on);
+        if (on && !responding && !ask && !listen?.open && !a.hasBubble) a.hide?.({ instant: true });
+      }
+      return;
+    }
     if (m.kind === 'sound') { if (Jarvis.sfx) Jarvis.sfx.enabled = m.on; return; }
     if (m.kind === 'size') { for (const t of Jarvis.tiles ?? []) t.creature.setForm?.(m.size); return; }
     if (m.kind === 'look') {
@@ -554,6 +653,25 @@
       // A launch flies out of the visible Jarvis (or from the cursor); the hatch, when there is one, wins.
       const a = getAgent();
       Jarvis.agentHome?.event(m.e, { from: a.visible ? [a.pos.x, a.pos.y] : cursor });
+      const ag = m.e?.agent;
+      if (dockOn() && ag?.id) {
+        const typ = m.e?.type;
+        if (ag.state === 'working' || ag.state === 'waiting') {
+          const text = String(m.e?.detail || ag.step || ag.tool || ag.title || 'Working…').replace(/\s+/g, ' ').trim().slice(0, 44);
+          activeDockAgents.set(ag.id, text);
+          syncDock({ busy: true });
+          if (activeDockToolIds.size === 0) Jarvis.dock?.toast?.(text, { sticky: true });
+        } else if (typ === 'done' || typ === 'fail' || typ === 'gone' || ag.state === 'done' || ag.state === 'failed' || ag.state === 'stopped') {
+          activeDockAgents.delete(ag.id);
+          syncDock({ busy: dockBusyNow() });
+          const nextAgent = dockIdleAgentText();
+          if (activeDockToolIds.size === 0) {
+            if (nextAgent) Jarvis.dock?.toast?.(nextAgent, { sticky: true });
+            else if (typ === 'done' || ag.state === 'done') Jarvis.dock?.toast?.(`Done: ${String(ag.title || 'agent').slice(0, 32)}`, { sticky: false, ms: 3500 });
+            else Jarvis.dock?.clearToast?.();
+          }
+        }
+      }
       return;
     }
     if (m.kind === 'hands') {
@@ -606,21 +724,27 @@
   // reminders card does while it shows (it goes by itself in a few seconds).
   // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
   // So does a Live call, open or being made: Esc hangs it up, the same hang-up as a tap of the talk chord.
-  const up = () => !!(liveOn || getAgent()?.visible || Jarvis.notch?.active || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || hearing || waveTurn || Jarvis.voiceOut?.playing());
+  const agentEsc = () => (dockOn() ? !!(listen || responding || getAgent()?.hasBubble) : !!getAgent()?.visible);
+  const up = () => !!(liveOn || Jarvis.dock?.expanded || agentEsc() || Jarvis.notch?.active || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || hearing || waveTurn || Jarvis.voiceOut?.playing());
   function onEsc() {
     dropAutoListen();
     const a = getAgent();
     if (!a || !up()) return;
     if (ask) { finishAsk(null); return; }
+    if (Jarvis.dock?.expanded) { Jarvis.dock.collapse(); return; }
     if (liveOn) { send({ type: 'live_hangup', via: 'esc' }); return; }
     if (hearing) { hearing = false; send({ type: 'listen_cancel' }); return; }
     if (responding || Jarvis.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'esc' }); Jarvis.voiceOut?.stop(); return; }
     // A drawing on screen: Esc takes it all away (and the sidecar forgets its parts).
     if (Jarvis.ink?.busy) { Jarvis.ink.clear({ all: true }); send({ type: 'ink_cleared' }); return; }
     if (Jarvis.panel?.isOpen) Jarvis.panel.close();
+    Jarvis.agentHome?.closeShelves?.();
     endTalk(); listen?.close(); listen = null;
     Jarvis.notch?.close();
-    if (a.visible) a.hide();
+    if (a.visible || a.hasBubble) {
+      if (dockOn()) { a.clearBubble?.(); a.hide?.(); }
+      else a.hide();
+    }
   }
   let escUp = null;
   setInterval(() => {

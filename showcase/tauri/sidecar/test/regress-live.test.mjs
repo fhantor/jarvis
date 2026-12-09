@@ -131,7 +131,7 @@ await cp('CP-5 Live see the screen: a screenshot\'s image goes into the call as 
   await until(() => responses(s).length === 1);
   const vids = s.sent.filter((m) => m.realtime?.video).map((m) => m.realtime.video);
   assert.deepEqual(vids, [{ data: 'iVBORw0K', mimeType: 'image/png' }]);
-  assert.deepEqual(responses(s)[0], { id: 'ss1', name: 'take_screenshot', response: { output: 'Screenshot of the main display.' } });
+  assert.deepEqual(responses(s)[0], { id: 'ss1', name: 'take_screenshot', response: { output: 'Screenshot of the main display.' }, scheduling: 'WHEN_IDLE' });
   const imgAt = s.sent.findIndex((m) => m.realtime?.video), ansAt = s.sent.findIndex((m) => m.tool);
   assert.ok(imgAt < ansAt, 'the picture is in the call before the answer that describes it');
   callTools(s, [{ id: 'rw1', name: 'read_window', args: {} }]);
@@ -276,8 +276,8 @@ await cp('CP-10 Live mode switch, crop and mic: voiceMode flips, a look opens th
   callTools(s, [{ id: 'c2', name: 'act_in_app', args: { app: 'Notes' } }]);
   await until(() => responses(s).length === 2);
   assert.deepEqual(responses(s), [
-    { id: 'c1', name: 'act_in_app', response: { error: 'App not found: Notez' } },
-    { id: 'c2', name: 'act_in_app', response: { output: 'clicked' } },
+    { id: 'c1', name: 'act_in_app', response: { error: 'App not found: Notez' }, scheduling: 'WHEN_IDLE' },
+    { id: 'c2', name: 'act_in_app', response: { output: 'clicked' }, scheduling: 'WHEN_IDLE' },
   ]);
   assert.deepEqual(out.filter((e) => e.type === 'toolEnd').map((e) => e.ok), [false, true]);
   brain.stop();

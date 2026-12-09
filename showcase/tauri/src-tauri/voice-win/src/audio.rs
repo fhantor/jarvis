@@ -141,11 +141,34 @@ pub struct Sink {
     out: Vec<f32>,
     dsp: Option<DspPipeline>,
     vad: Option<VadDetector>,
+    live_passthrough: bool,
+    hp_prev_x: f32,
+    hp_prev_y: f32,
 }
 
 impl Sink {
     pub fn new(buf: Arc<Mutex<Vec<f32>>>, tx: Sender<Ev>) -> Self {
-        Sink { buf, tx, resampler: None, channels: 1, mono: Vec::new(), out: Vec::new(), dsp: None, vad: None }
+        Sink {
+            buf,
+            tx,
+            resampler: None,
+            channels: 1,
+            mono: Vec::new(),
+            out: Vec::new(),
+            dsp: None,
+            vad: None,
+            live_passthrough: false,
+            hp_prev_x: 0.0,
+            hp_prev_y: 0.0,
+        }
+    }
+
+    /// Stream clean high-passed 16 kHz mic PCM directly to Gemini Live without destructive noise gating,
+    /// 8x AGC noise-pumping, or short-window NLMS artifacts (Gemini Live handles neural denoising/VAD server-side).
+    pub fn set_live_passthrough(&mut self, on: bool) {
+        self.live_passthrough = on;
+        self.hp_prev_x = 0.0;
+        self.hp_prev_y = 0.0;
     }
 
     /// Enable/disable AEC + VAD for this stream. The voice model folder is where `silero_vad.onnx` is looked up.
@@ -191,7 +214,28 @@ impl Sink {
         if let Some(r) = self.resampler.as_mut() {
             r.push(&self.mono, &mut self.out);
         }
-        let (out, rms) = if let Some(dsp) = self.dsp.as_mut() {
+        let (out, rms) = if self.live_passthrough {
+            let rc = 1.0 / (2.0 * std::f32::consts::PI * 80.0);
+            let dt = 1.0 / RATE as f32;
+            let a = rc / (rc + dt);
+            let mut cleaned = Vec::with_capacity(self.out.len());
+            let (mut px, mut py) = (self.hp_prev_x, self.hp_prev_y);
+            for &x in &self.out {
+                let y = a * (py + x - px);
+                px = x;
+                py = y;
+                cleaned.push(y.clamp(-1.0, 1.0));
+            }
+            self.hp_prev_x = px;
+            self.hp_prev_y = py;
+            if let Some(vad) = self.vad.as_mut() {
+                if let Some((speech, prob)) = vad.process(&cleaned) {
+                    let _ = self.tx.send(Ev::Vad { speech, prob });
+                }
+            }
+            let rms = (cleaned.iter().map(|s| s * s).sum::<f32>() / cleaned.len().max(1) as f32).sqrt();
+            (cleaned, rms)
+        } else if let Some(dsp) = self.dsp.as_mut() {
             let far = if dsp.has_aec() {
                 far_end().take_aligned(self.out.len(), FarEnd::MAX_LAG)
             } else {
@@ -867,6 +911,7 @@ mod tests {
 
     #[test]
     fn sink_with_duplex_writes_cleaned_audio_and_levels() {
+        let _guard = GLOBAL_FAR_END.lock().unwrap();
         let (tx, rx) = mpsc::channel();
         let buf = Arc::new(Mutex::new(Vec::new()));
         let mut sink = Sink::new(buf.clone(), tx);
@@ -877,6 +922,43 @@ mod tests {
         sink.feed(&speech);
         assert!(!buf.lock().unwrap().is_empty(), "cleaned audio reaches the take buffer");
         assert!(rx.try_iter().any(|e| matches!(e, Ev::Level(_))));
+    }
+
+    #[test]
+    fn sink_live_passthrough_preserves_quiet_speech_without_agc_noise_pumping() {
+        let _guard = GLOBAL_FAR_END.lock().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = Sink::new(buf.clone(), tx);
+        sink.start(RATE, 1);
+        sink.set_duplex(true, true, None);
+        sink.set_live_passthrough(true);
+
+        let sine = |amp: f32, len: usize| -> Vec<f32> {
+            (0..len).map(|i| amp * (2.0 * std::f32::consts::PI * 200.0 * i as f32 / RATE as f32).sin()).collect()
+        };
+        let rms = |s: &[f32]| -> f32 { (s.iter().map(|v| v * v).sum::<f32>() / s.len().max(1) as f32).sqrt() };
+
+        // Quiet room noise stays quiet (no 8x AGC amplification).
+        let noise = sine(0.002, 160);
+        for _ in 0..20 {
+            sink.feed(&noise);
+        }
+        let noise_out = std::mem::take(&mut *buf.lock().unwrap());
+        assert!(rms(&noise_out) < 0.005, "quiet room noise must not be pumped up: {}", rms(&noise_out));
+
+        // Loud speech followed immediately by soft speech stays audible (no noise-floor lockout).
+        let loud = sine(0.35, 160);
+        for _ in 0..20 {
+            sink.feed(&loud);
+        }
+        buf.lock().unwrap().clear();
+        let soft = sine(0.03, 160);
+        for _ in 0..10 {
+            sink.feed(&soft);
+        }
+        let soft_out = std::mem::take(&mut *buf.lock().unwrap());
+        assert!(rms(&soft_out) > 0.015, "soft speech must remain audible: {}", rms(&soft_out));
     }
 
     #[test]

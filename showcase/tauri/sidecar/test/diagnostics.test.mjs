@@ -8,6 +8,7 @@ import { activityLogs, buildReport, redact, reportName, scrubConfig, tail } from
 const who = { home: '/Users/jane', user: 'jane' };
 const r = (s) => redact(s, who);
 assert.equal(r('key sk-ant-api03-AbCdEfGhIjKlMnOpQrSt here'), 'key <key> here');
+assert.equal(r('key sk-tinyfish-AbCdEfGhIjKlMnOpQrSt here'), 'key <key> here');
 assert.equal(r('sk-proj-abcdefghijklmnop1234'), '<key>');
 assert.equal(r('xai-abcdefghijklmnopqrstu'), '<key>');
 assert.equal(r('AIzaSyA1234567890abcdefghijklmnopqrs'), '<key>');

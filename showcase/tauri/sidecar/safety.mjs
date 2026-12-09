@@ -96,6 +96,8 @@ export function redactArgs(name, args = {}) {
   if (name === 'use_connection') return { ...args, args: len(args.args) };
   if (name === 'save_skill') return { ...args, steps: len(args.steps) };
   if (name === 'schedule_job') return { ...args, brief: len(args.brief) };
+  if (name === 'read_browser_page') return { target: args.target, tab_action: args.tab_action, scroll_to_load: !!args.scroll_to_load, ...(args.query ? { query: len(args.query) } : {}) };
+  if (name === 'focus_app') return { target: String(args.target ?? '').slice(0, 80) };
   return args;
 }
 /** A tool call's 'tool' line in the activity log, the same for Classic and Live: its arguments through redactArgs. */
@@ -541,6 +543,51 @@ export function checkLink(url) {
   if (u.protocol === 'mailto:') return verdict(SAFE);
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return verdict(BLOCK, 'Only web and email links open from a reply.');
   if (u.username || u.password) return verdict(BLOCK, 'Links with passwords in them are blocked.');
+  return verdict(SAFE);
+}
+
+const BROWSER_ACTIONS = new Set(['read', 'read_page', 'list_tabs', 'switch_tab', 'scroll', 'close_tab']);
+const TARGET_PREFIX = /^(app|window|tab):/i;
+
+/** Validate read_browser_page arguments and resolved page URLs before returning DOM data. */
+export async function checkBrowserAction({ action = 'read', url = '', target = '', allowLocal = false, lookup = dns.lookup } = {}) {
+  const act = String(action || 'read').toLowerCase();
+  if (!BROWSER_ACTIONS.has(act)) return verdict(BLOCK, `Browser action "${act}" is not supported.`);
+  const t = String(target ?? '').trim();
+  if (t) {
+    if (/[\x00-\x1f]|\.\./.test(t)) return verdict(BLOCK, 'That browser target looks unsafe.');
+    if (/^[a-z][a-z0-9+.-]*:/i.test(t) && !TARGET_PREFIX.test(t)) {
+      const targetCheck = allowLocal ? checkLink(t) : await checkFetch(t, { lookup });
+      if (targetCheck.level === BLOCK) return targetCheck;
+    }
+  }
+  const u = String(url ?? '').trim();
+  if (u) {
+    if (allowLocal) {
+      let parsed;
+      try { parsed = new URL(u); } catch { return verdict(BLOCK, "That isn't a valid link."); }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return verdict(BLOCK, 'I only read http and https browser pages.');
+      if (parsed.username || parsed.password) return verdict(BLOCK, 'Links with passwords in them are blocked.');
+    } else {
+      const v = await checkFetch(u, { lookup });
+      if (v.level === BLOCK) return v;
+    }
+  }
+  return verdict(SAFE);
+}
+
+/** Validate focus_app targets: clean app names or window:/app: qualifiers only, never shell paths or commands. */
+export function checkFocusApp(target) {
+  const t = String(target ?? '').trim();
+  if (!t) return verdict(BLOCK, 'Nothing to focus.');
+  if (/[\x00-\x1f;&|`$<>]|\.\./.test(t)) return verdict(BLOCK, `"${t}" isn't an app or window name.`);
+  const bare = t.replace(/^(app|window):/i, '');
+  if (!bare) return verdict(BLOCK, 'Nothing to focus.');
+  if (/[/\\]/.test(bare) || (/^[a-z][a-z0-9+.-]*:/i.test(t) && !/^(app|window):/i.test(t))) {
+    return verdict(BLOCK, `"${t}" isn't an app or window name.`);
+  }
+  const prog = bare.toLowerCase().replace(/\.(exe|com|bat|cmd|app)$/i, '');
+  if (BLOCKED_PROGRAMS[prog]) return verdict(BLOCK, `I won't switch to ${bare}: ${BLOCKED_PROGRAMS[prog]}.`);
   return verdict(SAFE);
 }
 

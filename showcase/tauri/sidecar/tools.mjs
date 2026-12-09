@@ -6,9 +6,10 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createWebFetchTool, createWebSearchTool, runSideWebSearch, runSideWebSearchViaClaudeCode } from '@kenkaiiii/ggcoder/web';
+import { searchTinyfish } from './tinyfish.mjs';
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
-import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, decisionGate, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { ASK, BLOCK, checkBrowserAction, checkDrawAction, checkFetch, checkFocusApp, checkOpen, checkRead, checkWrite, classifyCommand, decisionGate, isRiskyClick, isYes, riskyKind } from './safety.mjs';
 import { createSom } from './som.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { plain } from './intro.mjs';
@@ -21,7 +22,7 @@ import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkil
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
  *  beat and stays free (livebrain.mjs). */
-export const SLOW_TOOLS = new Set(['web_search', 'web_fetch', 'see_photo', 'take_screenshot', 'read_window', 'act_in_app', 'run_command', 'search_files', 'list_windows']);
+export const SLOW_TOOLS = new Set(['web_search', 'web_fetch', 'see_photo', 'take_screenshot', 'read_window', 'act_in_app', 'read_browser_page', 'focus_app', 'run_command', 'search_files', 'list_windows']);
 
 const HOME = os.homedir();
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
@@ -270,7 +271,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, decision = null, som = null, browserBridge = null, clickConfidence = () => 0.75, postClickVerify = () => false }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, tinyfishKey = () => null, searchProvider = () => 'auto', pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, decision = null, som = null, browserBridge = null, clickConfidence = () => 0.75, postClickVerify = () => false }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -1247,11 +1248,42 @@ A drawing stays until the user clears it or the window changes; your next drawin
         return out;
       },
     },
-    // GG Coder's own web tools: search with a side search or keyless engines, pages as Markdown with offset to read on.
-    createWebSearchTool(undefined, async (req) => {
-      const side = sideSearchFor(await Promise.resolve().then(sideSearch).catch(() => null));
-      return side ? side(req) : null;
-    }),
+    // GG Coder's own web tools: use TinyFish Search when enabled with a key, else side search or keyless engines.
+    (() => {
+      const baseSearch = createWebSearchTool(undefined, async (req) => {
+        const side = sideSearchFor(await Promise.resolve().then(sideSearch).catch(() => null));
+        return side ? side(req) : null;
+      });
+      return {
+        ...baseSearch,
+        execute: async (args, context) => {
+          const mode = typeof searchProvider === 'function' ? searchProvider() : 'auto';
+          if (mode !== 'builtin') {
+            const key = await Promise.resolve().then(() => tinyfishKey?.()).catch(() => null);
+            if (typeof key === 'string' && key.trim()) {
+              try {
+                const maxResults = Math.min(Math.max(1, Number(args?.max_results) || 5), 20);
+                const r = await searchTinyfish({
+                  query: String(args?.query ?? ''),
+                  maxResults,
+                  includeDomains: args?.include_domains,
+                  excludeDomains: args?.exclude_domains,
+                  timeRange: args?.time_range,
+                  apiKey: key.trim(),
+                  signal: context?.signal,
+                  guardUrl: guardFetch,
+                });
+                if (r.count > 0) return { content: r.text, details: { engine: 'tinyfish', count: r.count } };
+              } catch (e) {
+                if (context?.signal?.aborted) throw e;
+                console.error('tinyfish web_search fallback:', String(e?.message ?? e).slice(0, 160));
+              }
+            }
+          }
+          return baseSearch.execute(args, context);
+        },
+      };
+    })(),
     createWebFetchTool(undefined, { guardUrl: guardFetch }),
     {
       name: 'open', description: 'Open a website, a file or folder, or an app by name (e.g. "Safari", "https://skool.com", "~/Documents"). Links open in the default browser; set app to open one in a particular browser or app (e.g. app "Safari" when the user says "in Safari").',
@@ -1279,6 +1311,194 @@ A drawing stays until the user clears it or the window changes; your next drawin
         if (r.err) throw new Error(r.stderr.trim() || `Couldn't open ${t}.`);
         if (lastShot) lastShot.used = true;
         return `Opened ${t}${inApp.length ? ` in ${app}` : ''}.`;
+      },
+    },
+    {
+      name: 'focus_app',
+      description: 'Bring an already-running app or window to the foreground (or launch it if not yet open). Use this when switching context to local apps like VS Code, Explorer, Terminal, Brave, Chrome, etc.',
+      parameters: z.object({ target: z.string().min(1).max(200) }),
+      execute: async ({ target }) => {
+        const t = allowed(checkFocusApp(target));
+        agentChangesScreen();
+        lastRead = null;
+        const spec = t === 'front' || /^(app|window):/i.test(t) ? t : `app:${t}`;
+        if (HANDS) {
+          const res = await hands('focus', spec).catch(() => null);
+          if (res?.ok) return `Focused ${res.window?.app ?? t}${res.window?.title ? ` — ${res.window.title}` : ''}.`;
+        }
+        if (!/^(app|window):/i.test(t) && t !== 'front') {
+          allowed(checkOpen(t, HOME));
+          if (HANDS && await launchApp(t, hands)) return `Opened and focused ${t}.`;
+          if (process.platform === 'win32') {
+            const r = await winOpen(t);
+            if (!r?.err) return `Opened ${t}.`;
+          }
+        }
+        throw new Error(`Couldn't focus "${t}": no matching open window found.`);
+      },
+    },
+    {
+      name: 'read_browser_page',
+      description: 'Read loaded page content, posts, comments, search results, and links from an open browser tab (Brave, Chrome, Edge), or manage tabs (`tab_action`: `read`, `list_tabs`, `switch_tab`, `scroll`, or `close_tab` with `position`: `left`|`right`|`current` and `count` — works with or without CDP). Set scroll_to_load: true for dynamic feeds (X posts + comments, YouTube search results).',
+      parameters: z.object({
+        target: z.string().optional(),
+        scroll_to_load: z.boolean().optional(),
+        max_scrolls: z.number().int().min(1).max(8).optional(),
+        query: z.string().max(120).optional(),
+        tab_action: z.enum(['read', 'list_tabs', 'switch_tab', 'scroll', 'close_tab']).optional(),
+        direction: z.enum(['down', 'up']).optional(),
+        count: z.number().int().min(1).max(10).optional(),
+        position: z.enum(['current', 'left', 'right']).optional(),
+      }),
+      execute: async ({ target, scroll_to_load = false, max_scrolls = 4, query, tab_action = 'read', direction = 'down', count = 1, position = 'current' }) => {
+        allowed(await checkBrowserAction({ action: tab_action, target }));
+        const bridge = browserBridge;
+        const findBrowserWin = async (t) => {
+          if (t && /^window:\d+$/i.test(t)) return { id: Number(t.slice(7)), app: t };
+          const all = await hands('windows').catch(() => null);
+          const wins = (all?.windows ?? []).filter((w) => /(chrome|brave|msedge|edge|firefox|opera|arc|vivaldi|safari)/i.test(String(w.app ?? '')));
+          if (!wins.length) return null;
+          if (t && !/^(front|browser|app:browser)$/i.test(t)) {
+            const q = t.replace(/^app:/i, '').toLowerCase();
+            const hit = wins.find((w) => `${w.app} ${w.title}`.toLowerCase().includes(q));
+            if (hit) return hit;
+          }
+          return wins[0];
+        };
+        if (tab_action === 'list_tabs') {
+          const tabs = bridge ? await bridge.listTabs() : null;
+          if (tabs?.length) {
+            return tabs.map((t, i) => `${i + 1}. [${t.id}] ${t.title || '(untitled)'} — ${t.url}`).join('\n');
+          }
+          if (HANDS) {
+            const all = await hands('windows').catch(() => null);
+            const bWins = (all?.windows ?? []).filter((w) => /(chrome|brave|msedge|edge|firefox|opera|arc|vivaldi|safari)/i.test(String(w.app ?? '')));
+            if (bWins.length) {
+              return bWins.map((w) => `window:${w.id} ${w.app} — ${w.title}`).join('\n')
+                + '\n(CDP debugging port is off, so individual tab titles are not listed. To close tabs from the left/right or current tab, call read_browser_page with tab_action: "close_tab", position: "left"|"right"|"current", count: N.)';
+            }
+          }
+          return 'No open browser tabs found (and CDP debugging port is not listening).';
+        }
+        if (tab_action === 'switch_tab') {
+          if (!target) throw new Error('Specify a tab title, URL fragment, or id in target.');
+          const sw = bridge ? await bridge.switchTab(target) : null;
+          if (sw?.ok) {
+            allowed(await checkBrowserAction({ action: 'switch_tab', url: sw.url }));
+            lastRead = null;
+            return `Switched to tab: ${sw.title || '(untitled)'} (${sw.url}).`;
+          }
+          if (HANDS) {
+            const spec = /^(app|window):/i.test(target) ? target : 'app:browser';
+            const r = await hands('focus', spec).catch(() => null);
+            if (r?.ok) return `Focused browser window ${r.window?.app ?? ''} (${r.window?.title ?? ''}). CDP is off so tab switching uses window focus.`;
+          }
+          throw new Error('Could not switch browser tab: no matching CDP tab or browser window.');
+        }
+        if (tab_action === 'scroll') {
+          const s = bridge ? await bridge.scroll(direction, 800) : null;
+          if (s?.ok) return `Scrolled ${direction} (y=${s.scrollY}/${s.scrollHeight}).`;
+          if (HANDS && allowActions()) {
+            const bw = await findBrowserWin(target);
+            await hands('act', JSON.stringify({ ...(bw ? { window: bw.id } : { app: 'browser' }), steps: [{ do: 'scroll', direction, amount: 6 }] }));
+            return `Scrolled browser window ${direction} via UIA.`;
+          }
+          throw new Error('Could not scroll browser page: CDP debugging port is off and UIA scrolling needs Allow actions enabled.');
+        }
+        if (tab_action === 'close_tab') {
+          if (!allowActions()) throw new Error(actionsOff);
+          agentChangesScreen();
+          const n = Math.max(1, Math.min(10, Number(count) || 1));
+          const tabs = bridge ? await bridge.listTabs().catch(() => null) : null;
+          if (tabs?.length) {
+            let picks;
+            if (target && !/^(front|browser|app:|window:)/i.test(target)) {
+              const q = target.toLowerCase();
+              picks = tabs.filter((t) => t.id === target || `${t.title} ${t.url}`.toLowerCase().includes(q)).slice(0, n);
+            } else if (position === 'right') {
+              picks = tabs.slice(-n);
+            } else {
+              picks = tabs.slice(0, n);
+            }
+            const closed = [];
+            for (const tab of picks) {
+              const res = await bridge.closeTab(tab.id).catch(() => null);
+              if (res?.ok) closed.push(res);
+            }
+            if (closed.length) {
+              lastRead = null;
+              return `Closed ${closed.length} browser tab(s): ${closed.map((t) => t.title || t.url).join(', ')}.`;
+            }
+          }
+          if (!HANDS) throw new Error('Could not close browser tabs: CDP debugging port is off and native UI helper is not running.');
+          const bw = await findBrowserWin(target);
+          if (!bw) throw new Error('Could not close browser tabs: no open browser window found.');
+          const mod = process.platform === 'darwin' ? 'cmd' : 'ctrl';
+          const steps = [];
+          for (let i = 0; i < n; i++) {
+            if (position === 'left') {
+              steps.push({ do: 'key', key: `${mod}+1` }, { do: 'wait', seconds: 0.15 }, { do: 'key', key: `${mod}+w` }, { do: 'wait', seconds: 0.15 });
+            } else if (position === 'right') {
+              steps.push({ do: 'key', key: `${mod}+9` }, { do: 'wait', seconds: 0.15 }, { do: 'key', key: `${mod}+w` }, { do: 'wait', seconds: 0.15 });
+            } else {
+              steps.push({ do: 'key', key: `${mod}+w` }, { do: 'wait', seconds: 0.15 });
+            }
+          }
+          await hands('focus', `window:${bw.id}`);
+          await hands('act', JSON.stringify({ window: bw.id, steps }));
+          lastRead = null;
+          return `Closed ${n} browser tab(s) (${position}) in ${bw.app || 'browser'} via keyboard shortcuts.`;
+        }
+
+        const page = bridge ? await bridge.readPage({ target, scrollToLoad: !!scroll_to_load, maxScrolls: max_scrolls }) : null;
+        if (page) {
+          allowed(await checkBrowserAction({ action: 'read_page', url: page.url }));
+          markUntrusted(`${page.title} ${page.url} ${page.text}`.slice(0, 900));
+          const needle = String(query ?? '').trim().toLowerCase();
+          const filterLines = (txt) => {
+            if (!needle) return txt;
+            const hits = String(txt).split('\n').filter((l) => l.toLowerCase().includes(needle));
+            return hits.length ? hits.join('\n') : txt;
+          };
+          const out = [`${page.title || '(untitled)'} — ${page.url}${page.scrolledSteps ? ` (scrolled ${page.scrolledSteps}x)` : ''}`];
+          if (page.articles?.length) {
+            const items = page.articles.map((a, i) => `[Item ${i + 1}]\n${filterLines(a)}`).filter(Boolean);
+            out.push(`--- Loaded items (${items.length}) ---\n${items.join('\n\n')}`);
+          }
+          if (page.text) out.push(`--- Page text ---\n${filterLines(page.text)}`);
+          if (page.links?.length) {
+            out.push(`--- Links (${page.links.length}) ---\n${page.links.slice(0, 20).map((l) => `- ${l.text}: ${l.href}`).join('\n')}`);
+          }
+          return clip(out.join('\n\n'), 14000);
+        }
+
+        // CDP off fallback: read via UIA/OCR on an open browser window and scroll when allowed.
+        if (!HANDS) throw new Error('Browser bridge CDP port is unavailable and native UI helper is not running.');
+        const winTarget = target && !/^(front|browser)$/i.test(target) ? target : 'browser';
+        const spec = winTarget === 'front' ? 'front' : /^(app|window):/i.test(winTarget) ? winTarget : `app:${winTarget}`;
+        if (scroll_to_load && allowActions()) await hands('focus', spec).catch(() => null);
+        const sections = [await readWindow(winTarget)];
+        const seenChunk = new Set([sections[0]]);
+        let scrolled = 0;
+        if (scroll_to_load && allowActions()) {
+          const bw = await findBrowserWin(winTarget);
+          const steps = Math.min(4, Math.max(1, max_scrolls | 0));
+          for (let i = 0; i < steps; i++) {
+            await hands('act', JSON.stringify({ ...(bw ? { window: bw.id } : { app: winTarget }), steps: [{ do: 'scroll', direction, amount: 6 }] })).catch(() => null);
+            await new Promise((r) => setTimeout(r, 350));
+            const next = await readWindow(winTarget).catch(() => null);
+            if (!next || seenChunk.has(next)) break;
+            seenChunk.add(next);
+            sections.push(next);
+            scrolled++;
+          }
+        }
+        const combined = sections.join('\n\n--- Scrolled view ---\n\n');
+        const note = scroll_to_load && !allowActions()
+          ? '\n\n[CDP port is off; auto-scroll fallback needs Allow file edits & commands, or start browser with --remote-debugging-port=9222.]'
+          : scrolled ? `\n\n[Read via UIA/OCR fallback with ${scrolled} scroll step(s); launch browser with --remote-debugging-port=9222 for full DOM extraction.]`
+          : '\n\n[Read via UIA/OCR fallback; launch browser with --remote-debugging-port=9222 for full DOM extraction.]';
+        return clip(combined + note, 14000);
       },
     },
     {

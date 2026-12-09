@@ -60,7 +60,7 @@ export const val = (x) => (typeof x === 'function' ? x() : x);
  * key, systemInstruction and tools may be values or functions (read again on every connect, so a reconnect gets
  * fresh context). connect defaults to the real Gemini socket for the key.
  */
-export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect, reconnectDelayMs = null, retryNoHandle = false, effort = null }) {
+export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect, reconnectDelayMs = null, retryNoHandle = false, effort = null, reconnectOnEffort = true, suppressMidCallContext = false }) {
   // Legacy callers keep the one-drop-without-a-handle error. Supplying reconnectDelayMs (0, a number or a function
   // of the attempt) opts into silent reconnect even before a resumption handle arrives.
   const delayOf = reconnectDelayMs == null
@@ -263,10 +263,12 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     pushImage(data, mimeType = 'image/png') { send('sendRealtimeInput', { video: { data: b64(data), mimeType } }); },
     /**
      * Silent context for the model: sendClientContent with turnComplete:false adds it to the conversation without
-     * starting a reply, so internal notes never make her answer twice. Held during a gap, like a note.
+     * starting a reply. Suppressed mid-call when suppressMidCallContext is true (unless force: true for reconnect
+     * restoration), because sending turnComplete:false around user audio/turns tells Gemini Live to keep waiting.
      */
-    pushContext(text) {
+    pushContext(text, { force = false } = {}) {
       if (stopped) return;
+      if (suppressMidCallContext && !force) return;
       const line = String(text);
       if (session) send('sendClientContent', { turns: [{ role: 'user', parts: [{ text: line }] }], turnComplete: false });
       else pendingContexts.push(line);
@@ -285,13 +287,12 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       if (changed) emit({ type: 'effort', effort: currentEffort });
       if (!session || stopped) return currentEffort;
       const want = thinkingConfigFor(model, currentEffort);
-      if (currentEffort !== appliedEffort) {
+      if (!suppressMidCallContext && currentEffort !== appliedEffort) {
         live.pushContext(`[Session directive — thinking effort: ${currentEffort ?? 'off'}]`);
-        appliedEffort = currentEffort;
       }
-      // The same thinking mode (high -> max) only needs the directive. A different one cannot reuse the old handle:
-      // Gemini refuses a resume whose thinking config changed, so open a fresh session instead.
-      if (sameThinking(want, sessionThinking)) return currentEffort;
+      appliedEffort = currentEffort;
+      // The same thinking mode (high -> max) or reconnectOnEffort=false only sends the directive, keeping the live socket open.
+      if (!reconnectOnEffort || sameThinking(want, sessionThinking)) return currentEffort;
       handle = null;
       if (live.state === 'listening' && !audioOut) open(true, { hadHandle: false, fresh: true });
       else pendingReconfig = true;

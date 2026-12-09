@@ -136,6 +136,12 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
             let Some(w) = resolve(t) else { fail(&no_window(t)) };
             out(json!({ "ok": true, "window": win_info(&w) }))
         }
+        "focus" => {
+            let Some(t) = arg(1) else { fail("usage: focus <target>") };
+            let Some(w) = resolve(t) else { fail(&no_window(t)) };
+            let focused = win::bring_to_front(&w);
+            out(json!({ "ok": focused, "window": win_info(&w) }))
+        }
         "capture" => {
             let (Some(file), Some(target)) = (arg(1), arg(2)) else { fail("usage: capture <out> <target> [max] [thumb thumbMax]") };
             let max = arg(3).and_then(|m| m.parse().ok());

@@ -167,7 +167,12 @@
     const ORDER = ['materialize', 'crt', 'drop'];
     const forcedVariant = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('enter') : null;
     // ptr: the real cursor whenever it's on this screen (even when it hasn't moved for a while), else null.
-    const presence = { auto: false, idle: 1.5, summonIdle: 4.5, lastActive: 0, summoned: false, working: false, cursor: null, ptr: null, n: 0 };
+    const presence = { auto: false, dock: false, idle: 1.5, summonIdle: 4.5, lastActive: 0, summoned: false, working: false, cursor: null, ptr: null, n: 0 };
+    let lastDockSpot = null;
+    const dockSpot = () => {
+      const S = bounds();
+      return [clamp(S.r - k.R - 28, S.l + k.R + 12, S.r - k.R - 12), clamp(S.b - k.R - 48, S.t + k.R + 12, S.b - k.R - 12)];
+    };
     let SAFE = R.safe;
     // The visible screen: overlay minus menu bar / Dock / taskbar.
     const bounds = () => ({ l: SAFE.left, t: SAFE.top, r: W - SAFE.right, b: H - SAFE.bottom });
@@ -353,7 +358,7 @@
 
     // A new request (talking, typing, summoning): come over to the cursor if it's somewhere else now.
     const comeToCursor = () => {
-      if (R.sidebar?.on) return; // game mode: it stays in its panel
+      if (R.sidebar?.on || presence.dock) return; // game mode or persistent dock: stay anchored
       const p = presence.ptr;
       if (!p || !visible() || pen.held || m.dragging || m.flung) return;
       if (station.byCursor && Math.hypot(p[0] - station.byCursor[0], p[1] - station.byCursor[1]) < k.R * 2.5) return;
@@ -370,9 +375,9 @@
     // Appear beside the cursor. With the cursor on another screen: at home, unless the cursor is there
     // now, then at the nearest spot that's clear of it.
     const spot = () => {
-      // Game mode (sidebar.js): at the top of the panel at the screen's edge, never beside a cursor that isn't there.
-      const dock = R.sidebar?.dock?.();
-      if (dock) { setStation(dock[0], dock[1]); station.atDock = true; return dock; }
+      // Game mode (sidebar.js) or persistent dock: anchored spot, never beside the cursor.
+      const dock = R.sidebar?.dock?.() ?? (presence.dock ? dockSpot() : null);
+      if (dock) { setStation(dock[0], dock[1]); station.atDock = true; lastDockSpot = dock.slice(); return dock; }
       const near = besideCursor();
       if (near) { setStation(near[0], near[1], presence.ptr.slice()); station.quietUntil = now + 4; return near; }
       const [cx, cy] = presence.cursor ?? [null, null];
@@ -851,7 +856,7 @@
     const hitBubble = (bb, x, y) => bb && !bb.closing && x >= bb.x.x && x <= bb.x.x + bb.w.x && y >= bb.y.x && y <= bb.y.x + bb.h.x;
 
     // Back beside the cursor wherever it is now (they may have moved on meanwhile), else where it was when taken.
-    const penHome = () => R.sidebar?.dock?.() ?? (presence.ptr && besideCursor(fol.side < 0 ? 'left' : 'right', presence.ptr)) ?? pen.home ?? [m.x, m.y];
+    const penHome = () => R.sidebar?.dock?.() ?? (presence.dock ? dockSpot() : null) ?? (presence.ptr && besideCursor(fol.side < 0 ? 'left' : 'right', presence.ptr)) ?? pen.home ?? [m.x, m.y];
     // Working in another app (act_in_app): it turns into its cursor and blinks from spot to spot as the helper reports
     // them, then back beside the user's cursor. Held like a drawing's pen, so it no longer chases the real cursor when
     // a step borrows it. Clicks don't wait for it: when spots come faster than it hops, it skips to the newest one.
@@ -989,6 +994,23 @@
         station.moving = false; station.flee = 0; station.quietUntil = now + 1;
       },
       setAuto: (on, idle) => { presence.auto = !!on; if (idle) presence.idle = idle; presence.lastActive = now; },
+      setDock: (on) => {
+        presence.dock = !!on;
+        presence.lastActive = now;
+        if (presence.dock) {
+          const [dx, dy] = R.sidebar?.dock?.() ?? dockSpot();
+          lastDockSpot = [dx, dy];
+          station.userMoved = false;
+          setStation(dx, dy);
+          station.atDock = true;
+          if (visible()) { m.goTo(dx, dy); station.moving = true; }
+        } else {
+          station.atDock = false;
+          lastDockSpot = null;
+        }
+      },
+      clearBubble: () => { if (b) close(b); },
+      get hasBubble() { return !!b; },
       // A request is in progress: the Sidekick stays up for the whole turn, between its thoughts, tools and replies.
       working: (on) => { presence.working = !!on; presence.lastActive = now; },
       get visible() { return visible(); },
@@ -1226,14 +1248,18 @@
         if (k.presence === 'shown') {
           if (station.x == null) setStation(m.x, m.y);
           const held = m.dragging || m.flung;
-          // Game mode turned on while it's up: off to the panel at the screen's edge, once (it can still be dragged).
-          const dock = R.sidebar?.dock?.();
-          if (dock && !station.atDock && !held && !pen.held) { setStation(dock[0], dock[1]); m.goTo(dock[0], dock[1]); station.moving = true; station.atDock = true; }
-          else if (!dock && station.atDock) station.atDock = false;
+          // Game mode or persistent dock turned on / resized while up: anchor smoothly without fighting a manual drag.
+          const dock = R.sidebar?.dock?.() ?? (presence.dock ? dockSpot() : null);
+          const dockMoved = !!(dock && (!lastDockSpot || Math.hypot(dock[0] - lastDockSpot[0], dock[1] - lastDockSpot[1]) > 2));
+          if (dock && !held && !pen.held && (!station.atDock || (dockMoved && !station.userMoved))) {
+            lastDockSpot = dock.slice();
+            setStation(dock[0], dock[1]); m.goTo(dock[0], dock[1]); station.moving = true; station.atDock = true;
+          } else if (!dock && station.atDock) { station.atDock = false; lastDockSpot = null; }
           if (held && !station.held) station.from = [m.x, m.y];
           // Dropped somewhere new: that's home now, and the cursor gets a moment to move off.
           // A plain click (press without moving it) isn't a move.
           if (station.held && !held && station.from && Math.hypot(m.x - station.from[0], m.y - station.from[1]) > k.R * 0.5) {
+            if (presence.dock) station.userMoved = true;
             setStation(m.x, m.y); station.quietUntil = now + 2.5; station.moving = false;
           }
           station.held = held;
@@ -1248,8 +1274,8 @@
           else if (!held && station.byCursor && presence.ptr) { follow(env, dt); station.flee = 0; }
           else { fol.on = false; m.drive = null; }
           nativeStep(dt, self);
-          // While drawing, stay put: the user's cursor is supposed to come over here.
-          if (!held && env.mouse && !pen.held && !station.byCursor) {
+          // While drawing or permanently docked at bottom-right, stay put.
+          if (!held && env.mouse && !pen.held && !station.byCursor && !presence.dock) {
             const cx = env.mouse.x, cy = env.mouse.y, dBody = Math.hypot(cx - m.x, cy - m.y);
             // Pointing right at it or its bubble means "I want this"; hovering around it means "you're in my way".
             const onIt = dBody < m.radius * 1.1 || (b && hitBubble(b, cx, cy));

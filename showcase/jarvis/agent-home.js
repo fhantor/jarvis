@@ -317,6 +317,16 @@
   const openRow = (row) => { requestAnimationFrame(() => row.el.classList.remove('shut')); };
 
   // ---------- the made shelf ----------
+  const shelfMs = (fallback) => (typeof R.agentHomeShelfMs === 'number' && R.agentHomeShelfMs > 0 ? R.agentHomeShelfMs : fallback);
+  const armShelf = (shelf, ms = 10_000) => {
+    clearTimeout(shelf.timer);
+    shelf.timer = setTimeout(() => {
+      if (!shelves.includes(shelf)) return;
+      if (shelf.hovered) return armShelf(shelf, 1500);
+      send({ type: 'agent_dismiss', id: shelf.id });
+      closeShelf(shelf, false);
+    }, shelfMs(ms));
+  };
   function addShelf(a) {
     for (const s of shelves.filter((s) => s.id === a.id)) closeShelf(s, false);
     const el = mk('section', 'ahs'), inner = mk('div', 'ahs-in');
@@ -363,12 +373,15 @@
       inner.append(foot);
     } else inner.lastElementChild.style.paddingBottom = '12px';
     el.append(inner);
-    const shelf = { id: a.id, el, mini, ctx: mini.getContext('2d'), at: now(), seed: Math.random() * 6 };
+    const shelf = { id: a.id, el, mini, ctx: mini.getContext('2d'), at: now(), seed: Math.random() * 6, hovered: false, timer: 0 };
     shelf.d = sizeCanvas(mini, 24);
+    el.addEventListener('pointerenter', () => { shelf.hovered = true; clearTimeout(shelf.timer); });
+    el.addEventListener('pointerleave', () => { shelf.hovered = false; armShelf(shelf, Math.min(3500, shelfMs(10_000))); });
     x.addEventListener('click', () => { send({ type: 'agent_dismiss', id: a.id }); closeShelf(shelf, true); });
     shelves.unshift(shelf);
     glide(() => shelvesEl.prepend(el));
     while (shelves.length > 3) closeShelf(shelves[shelves.length - 1], false);
+    armShelf(shelf, 10_000);
     setTimeout(place, 260);
     fitNames(el);
     requestAnimationFrame(() => {
@@ -378,6 +391,7 @@
     wake();
   }
   function closeShelf(s, sound) {
+    clearTimeout(s.timer);
     const i = shelves.indexOf(s);
     if (i < 0) return;
     shelves.splice(i, 1);
@@ -506,6 +520,12 @@
         S('poof');
         say(`${a.title} stopped.`);
         if (row) { if (armed === row) disarm(); row.status.textContent = 'Stopped'; row.ask.classList.remove('open'); removeRow(row, 'stop'); }
+      }
+    },
+    closeShelves() {
+      for (const s of [...shelves]) {
+        send({ type: 'agent_dismiss', id: s.id });
+        closeShelf(s, false);
       }
     },
   };

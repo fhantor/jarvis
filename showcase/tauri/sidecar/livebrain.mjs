@@ -14,7 +14,13 @@ import { unknownToolMessage } from '@kenkaiiii/gg-agent';
 import { createLive, val } from './live.mjs';
 import { SLOW_TOOLS } from './tools.mjs';
 
-export const LIVE_GUIDANCE = `You're in a live voice call: everything you say is heard out loud, the moment you say it, and they can cut in any time. Talk like on the phone: one to three short sentences, plain words, contractions. No markdown, lists, emoji, links, code, file paths, bracketed cues or tags like [happy]: they'd be read aloud. Name the site, file or app instead. Before anything slow (the web, a page, the screen, an app, a command), say a short beat like "On it, one sec." and keep talking with them while it runs. When a result comes back, tell them briefly. Never say you don't know something about them before looking it up with your tools (their second brain, if they have one). Reply in the language they're speaking and keep that one language for the whole call: never switch because a bit of audio was unclear or sounded foreign, only when they clearly switch themselves. If you're not sure, use English.`;
+export const LIVE_GUIDANCE = `You're in a live voice call acting as ${'a'} cohesive, observant desktop partner: everything you say is heard out loud the moment you say it, and they can cut in any time.
+Read cues and implied intent naturally rather than taking broad questions literally:
+- Match your response depth to what they actually want. For quick confirmations, casual remarks, greetings, or simple factual questions (like the time), keep it crisp and natural (1 to 2 short sentences — never pad or repeat yourself).
+- When they clearly want information, nuance, analysis, or point at something on screen (like "Can you see this post?" / "তুমি কি এই পোস্টটা দেখতে পাচ্ছো?" or "What's happening here?"), never reply with a flat "Yes, I see it" and stop. Show immediately that you understand it: summarize who/what it is about, share a thoughtful takeaway or context, and offer a natural next step (e.g., offering to scroll comments or search further).
+- Stay cohesive across the session: build smoothly on what you both were just discussing or looking at on screen rather than starting cold every turn.
+- While screen watching is on, you receive automatic visual updates of their screen; use read_browser_page (with scroll_to_load: true for X posts/comments, YouTube results, or feeds) and web_search proactively when important context is hidden or needs verification. For closing or switching browser tabs (such as closing N tabs from the left/right), use read_browser_page with tab_action: 'close_tab' (position: 'left'|'right'|'current', count). Use focus_app to bring an already-open local app forward before reading or acting in it. Never fabricate excuses like an internet connection issue when a local tool fails — state the real issue briefly.
+Talk naturally for the ear: contractions, plain words, no markdown, bullet lists, emoji, links, code, file paths, or bracketed tags like [happy] (they'd be read aloud). Name the site, file or app instead. Before anything slow (web search, reading a page, an app, a command), say a short natural beat like "One sec, checking that." and continue seamlessly when the result arrives. Never say you don't know something about them before looking it up with your tools (their second brain, if they have one). Reply in the language they're speaking and keep that one language for the whole call: never switch because a bit of audio was unclear or sounded foreign, only when they clearly switch themselves. If you're not sure, use English.`;
 
 /** The tools as Live function declarations: [{functionDeclarations}] for the session's config.tools. */
 export function liveDeclarations(tools, slow = SLOW_TOOLS) {
@@ -53,9 +59,24 @@ export const langLine = (code) => {
  * is named in the prompt. Native-audio Live models take their language from the conversation and the system
  * instruction (the Live API guide), so it isn't sent as speechConfig.languageCode.
  */
-export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, ...liveOpts }) {
+export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFilter = null, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, watchdogMs = 4500, ...liveOpts }) {
   const running = new Map(); // call id → AbortController
   const held = []; // agent news waiting for a quiet moment
+  let watchdog = null, watchdogFired = false, speaking = false, pendingToolFollowup = false;
+  const clearWatchdog = () => { if (watchdog) { clearTimeout(watchdog); watchdog = null; } };
+  const armWatchdog = (why) => {
+    if (!(watchdogMs > 0) || watchdogFired || live.state === 'closed' || running.size || speaking) return;
+    clearWatchdog();
+    const wait = why === 'tool_result' ? Math.min(watchdogMs, 3500) : watchdogMs;
+    watchdog = setTimeout(() => {
+      watchdog = null;
+      if (watchdogFired || live.state === 'closed' || running.size || speaking) return;
+      watchdogFired = true;
+      emit({ type: 'stall', kind: 'live_silent', why });
+      live.pushNote('[System: The user is waiting. Answer concisely out loud right now.]');
+    }, wait);
+    watchdog.unref?.();
+  };
   const maxTurns = Number.isFinite(Number(maxRollingTurns)) && Number(maxRollingTurns) > 0 ? Math.floor(Number(maxRollingTurns)) : 8;
   const rolling = []; // compact [{ who, text }] log of finished turns and tool results in this call
   const record = (who, text) => {
@@ -80,7 +101,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
     if (liveState) parts.push(`<live-state>\n${liveState}\n</live-state>`);
     const mem = [memory, internal].filter(Boolean).join('\n');
     if (mem) parts.push(`[Rolling memory]\n${mem}`);
-    live.pushContext(parts.join('\n')); // silent: context only, never a new answer (that duplicated the last one)
+    live.pushContext(parts.join('\n'), { force: true }); // silent restore on reconnect only
     void e; // reconnected payload is intentionally not discussed with the user
   }
   const quiet = () => live.state === 'listening' && live.ready !== false && !running.size;
@@ -94,15 +115,32 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
         : LIVE_GUIDANCE;
       return `${val(system) ?? ''}\n\n${guidance}${langLine(lang)}`;
     },
-    tools: () => liveDeclarations(val(tools), slow),
+    tools: () => {
+      const list = val(tools);
+      return liveDeclarations(typeof toolFilter === 'function' ? list.filter(toolFilter) : list, slow);
+    },
     emit: (e) => {
-      if (e.type === 'toolCall') return batch(e.calls);
+      if (e.type === 'toolCall') { pendingToolFollowup = false; clearWatchdog(); return batch(e.calls); }
       if (e.type === 'toolCancel') return e.ids.forEach((id) => running.get(id)?.abort());
       emit(e);
+      if (e.type === 'turn' || e.type === 'userTurn') { watchdogFired = false; armWatchdog(e.type); }
+      if (e.type === 'audio' || e.type === 'interrupted') { clearWatchdog(); watchdogFired = true; if (e.type === 'interrupted' || !speaking) pendingToolFollowup = false; }
+      if (e.type === 'caption' && e.who === 'jarvis') { clearWatchdog(); watchdogFired = true; if (!speaking) pendingToolFollowup = false; }
       if (e.type === 'caption' && e.done) record(e.who === 'jarvis' ? 'jarvis' : 'user', e.text);
       if (e.type === 'toolEnd') record('tool', `${e.name}: ${String(e.output ?? '').slice(0, 160)}`);
-      if (e.type === 'reconnected') { restore(e); flush(); } // silent: no state flash, just compact notes into the new session
-      if (e.type === 'state') flush();
+      if (e.type === 'reconnected') { pendingToolFollowup = false; clearWatchdog(); restore(e); flush(); } // silent: no state flash, just compact notes into the new session
+      if (e.type === 'state') {
+        speaking = e.state === 'speaking';
+        if (e.state === 'speaking') clearWatchdog();
+        else if (e.state === 'listening') {
+          flush();
+          if (pendingToolFollowup && !running.size) {
+            pendingToolFollowup = false;
+            watchdogFired = false;
+            armWatchdog('tool_result');
+          }
+        }
+      }
     },
   });
 
@@ -116,7 +154,18 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
   async function answer(group) {
     const done = (await Promise.all(group.map(run))).filter(Boolean);
     for (const { id, name, ok, response } of done) emit({ type: 'toolEnd', id, name, ok, output: response.output ?? response.error });
-    if (done.length) live.respond(done.map(({ id, name, response }) => ({ id, name, response })));
+    if (done.length) {
+      live.respond(done.map(({ id, name, response }) => ({ id, name, response, ...(slow.has(name) ? { scheduling: 'WHEN_IDLE' } : {}) })));
+      if (!running.size) {
+        if (speaking) {
+          pendingToolFollowup = true;
+        } else {
+          pendingToolFollowup = false;
+          watchdogFired = false;
+          armWatchdog('tool_result');
+        }
+      }
+    }
     flush();
   }
 
@@ -155,6 +204,9 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
     setEffort: (level) => live.setEffort?.(level),
     start: () => live.start(),
     stop() {
+      clearWatchdog();
+      speaking = false;
+      pendingToolFollowup = false;
       live.stop();
       held.length = 0;
       for (const ac of running.values()) ac.abort();

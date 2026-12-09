@@ -201,11 +201,20 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     return r?.result?.value ?? null;
   }
 
+  const pickTarget = (list, target = null) => {
+    if (!Array.isArray(list) || !list.length) return null;
+    if (target && typeof target === 'object') return target;
+    if (target == null || target === '' || target === 'browser' || target === 'front') return list[0];
+    const needle = String(target).toLowerCase();
+    return list.find((t) => t.id === String(target))
+      ?? list.find((t) => String(t.url ?? '').toLowerCase().includes(needle) || String(t.title ?? '').toLowerCase().includes(needle))
+      ?? list[0];
+  };
+
   async function interactive(target = null) {
     const list = await targets();
     if (!list?.length) return null;
-    const page = target && typeof target === 'object' ? target
-      : list.find((t) => (typeof target === 'number' ? t.id === String(target) : String(t.url ?? '').includes(String(target)))) ?? list[0];
+    const page = pickTarget(list, target);
     const conn = await connect(page);
     if (!conn) return null;
     const data = await evaluate(EXTRACT);
@@ -305,12 +314,164 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     return r === true ? { ok: true, option: String(option ?? '') } : null;
   }
 
+  const PAGE_EXPR = (maxChars = 16000) => `(() => {
+    const norm = (s) => String(s ?? '').replace(/[ \\t]+/g, ' ').replace(/\\n{3,}/g, '\\n\\n').trim();
+    const isVis = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const root = document.querySelector('main, [role="main"], article, #contents') || document.body;
+    const itemEls = [...document.querySelectorAll('article, [role="article"], ytd-video-renderer, ytd-comment-thread-renderer, [data-testid="tweet"]')].filter(isVis);
+    const articles = [];
+    const seenArt = new Set();
+    for (const el of itemEls) {
+      const txt = norm(el.innerText);
+      if (txt.length < 12 || seenArt.has(txt)) continue;
+      seenArt.add(txt);
+      articles.push(txt.slice(0, 700));
+      if (articles.length >= 30) break;
+    }
+    const links = [];
+    const seenHref = new Set();
+    for (const a of document.querySelectorAll('a[href]')) {
+      if (!isVis(a)) continue;
+      const href = a.href;
+      if (!href || !/^https?:/i.test(href) || seenHref.has(href)) continue;
+      const label = norm(a.innerText || a.getAttribute('aria-label') || '');
+      if (label.length < 2) continue;
+      seenHref.add(href);
+      links.push({ text: label.slice(0, 100), href });
+      if (links.length >= 40) break;
+    }
+    const raw = norm((root && root.innerText) || document.body?.innerText || '');
+    return {
+      title: document.title || '',
+      url: location.href || '',
+      text: raw.slice(0, ${Math.max(1000, Math.min(32000, Number(maxChars) || 16000))}),
+      articles,
+      links,
+      scrollY: Math.round(window.scrollY || 0),
+      scrollHeight: Math.round(document.documentElement?.scrollHeight || document.body?.scrollHeight || 0),
+      innerHeight: Math.round(window.innerHeight || 0),
+    };
+  })()`;
+
+  async function scroll(direction = 'down', amount = 800) {
+    if (!(await ensure()) || !(await safe())) return null;
+    const mag = Math.max(100, Math.min(4000, Number(amount) || 800));
+    const dir = String(direction || 'down').toLowerCase();
+    const dy = dir === 'up' ? -mag : dir === 'down' ? mag : 0;
+    const dx = dir === 'left' ? -mag : dir === 'right' ? mag : 0;
+    const r = await evaluate(`(() => { window.scrollBy(${dx}, ${dy}); return { scrollY: Math.round(window.scrollY || 0), scrollHeight: Math.round(document.documentElement?.scrollHeight || 0), innerHeight: Math.round(window.innerHeight || 0) }; })()`);
+    return r && typeof r.scrollY === 'number' ? { ok: true, ...r } : null;
+  }
+
+  async function readPage({ target = null, scrollToLoad = false, maxScrolls = 4, scrollDelayMs = 600, maxChars = 16000 } = {}) {
+    const list = await targets();
+    if (!list?.length) return null;
+    const page = pickTarget(list, target);
+    const conn = await connect(page);
+    if (!conn) return null;
+    const cap = Math.max(1000, Math.min(32000, Number(maxChars) || 16000));
+    const first = await evaluate(PAGE_EXPR(cap));
+    if (!first || conn !== socket || !allowedPageUrl(first.url || page.url)) return null;
+
+    const mergedArticles = [...(first.articles ?? [])];
+    const seenArticles = new Set(mergedArticles);
+    const mergedLinks = [...(first.links ?? [])];
+    const seenLinks = new Set(mergedLinks.map((l) => l.href));
+    const chunks = first.text ? [first.text] : [];
+    const seenLines = new Set(String(first.text ?? '').split('\n').map((l) => l.trim()).filter(Boolean));
+    let scrolledSteps = 0;
+
+    if (scrollToLoad && maxScrolls > 0) {
+      const steps = Math.min(8, Math.max(1, maxScrolls | 0));
+      let cur = first;
+      let stale = 0;
+      for (let i = 0; i < steps; i++) {
+        if (cur.innerHeight && cur.scrollHeight && cur.scrollY + cur.innerHeight >= cur.scrollHeight - 24) break;
+        const stepPx = Math.max(450, Math.round((cur.innerHeight || 800) * 0.85));
+        const moved = await evaluate(`(() => { const before = window.scrollY; window.scrollBy(0, ${stepPx}); return window.scrollY !== before; })()`);
+        if (!moved) break;
+        scrolledSteps++;
+        if (scrollDelayMs > 0) await new Promise((r) => setTimeout(r, scrollDelayMs));
+        if (!(await safe())) break;
+        const next = await evaluate(PAGE_EXPR(cap));
+        if (!next) break;
+        let added = 0;
+        for (const a of next.articles ?? []) {
+          if (!seenArticles.has(a)) { seenArticles.add(a); mergedArticles.push(a); added++; }
+        }
+        for (const l of next.links ?? []) {
+          if (!seenLinks.has(l.href)) { seenLinks.add(l.href); mergedLinks.push(l); }
+        }
+        const extra = String(next.text ?? '').split('\n').map((l) => l.trim()).filter((l) => l && !seenLines.has(l));
+        if (extra.length) {
+          for (const l of extra) seenLines.add(l);
+          chunks.push(extra.join('\n'));
+          added += extra.length;
+        }
+        cur = next;
+        stale = added === 0 ? stale + 1 : 0;
+        if (stale >= 2) break;
+        if (chunks.join('\n\n').length >= cap) break;
+      }
+    }
+
+    const fullText = chunks.join('\n\n');
+    return {
+      id: page.id,
+      title: first.title || page.title || '',
+      url: first.url || page.url,
+      text: fullText.slice(0, cap),
+      articles: mergedArticles.slice(0, 40),
+      links: mergedLinks.slice(0, 40),
+      scrolledSteps,
+      truncated: fullText.length > cap,
+    };
+  }
+
+  async function listTabs() {
+    const list = await targets();
+    if (!list) return null;
+    return list.map(({ id, title, url }) => ({ id, title, url }));
+  }
+
+  async function switchTab(idOrQuery) {
+    const list = await targets();
+    if (!list?.length) return null;
+    const tab = pickTarget(list, idOrQuery);
+    if (!tab) return null;
+    const conn = await connect(tab);
+    if (!conn) return null;
+    await send('Page.bringToFront').catch(() => null);
+    await send('Target.activateTarget', { targetId: tab.id }).catch(() => null);
+    return { ok: true, id: tab.id, title: tab.title, url: tab.url };
+  }
+
+  async function closeTab(idOrMatch) {
+    if (!idOrMatch) return { ok: false };
+    const list = await targets();
+    if (!list?.length) return { ok: false };
+    const tab = pickTarget(list, idOrMatch);
+    if (!tab) return { ok: false };
+    const res = await get(`${cdpBase(portOf())}/json/close/${encodeURIComponent(tab.id)}`, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res?.ok) return { ok: false };
+    if (connectedTarget?.id === tab.id) drop();
+    return { ok: true, id: tab.id, title: tab.title, url: tab.url };
+  }
+
   // A stalled/closed socket rejects in-flight CDP calls; public methods stay null-returning so list_marks and
   // act_on_mark can fall back to UIA/OCR without special-casing a transport error.
   const guarded = (fn) => async (...args) => { try { return await fn(...args); } catch { return null; } };
   return {
     port: portOf, targets, interactive: guarded(interactive), click: guarded(click), focus: guarded(focus),
-    type: guarded(type), fill: guarded(fill), choose: guarded(choose), close,
+    type: guarded(type), fill: guarded(fill), choose: guarded(choose),
+    readPage: guarded(readPage), scroll: guarded(scroll), listTabs: guarded(listTabs), switchTab: guarded(switchTab), closeTab: guarded(closeTab),
+    close,
     /** Drop the socket and use the (possibly changed) port again, without retiring the bridge. */
     reset: () => { drop(); closed = false; disposed = false; selectorsById = new Map(); },
     available: async () => !!(await targets())?.length,

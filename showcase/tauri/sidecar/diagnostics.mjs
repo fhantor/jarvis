@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const KEYS = [
-  [/\b(?:sk|rk|pk)-(?:ant-|proj-|or-|svcacct-)?[A-Za-z0-9_-]{16,}/g, '<key>'],
+  [/\b(?:sk|rk|pk)-(?:ant-|proj-|or-|svcacct-|tinyfish-)?[A-Za-z0-9_-]{16,}/g, '<key>'],
   [/\bxai-[A-Za-z0-9_-]{16,}/g, '<key>'],
   [/\bAIza[0-9A-Za-z_-]{30,}/g, '<key>'],
   [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, '<key>'],

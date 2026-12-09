@@ -26,6 +26,9 @@
   const isOver = (x) => { over.add(x); if (over.size > 20) over.delete(over.values().next().value); };
 
   const ctx = () => {
+    if (ac && ac.state === 'closed') {
+      ac = null; meter = null; buf = null; group = null; id = null; endAt = 0; live = [];
+    }
     if (!ac) {
       // Fish sends 44.1 kHz; a context at the same rate avoids resampling every chunk (older WebKit can't set it).
       // Gemini's 24 kHz chunks say their own rate and are resampled as they play.
@@ -52,6 +55,7 @@
     if (id) isOver(id);
     const old = group;
     group = null; id = null; endAt = 0;
+    if (old) old.retired = true;
     if (!ac || !old) return;
     live = live.filter((s) => s.group !== old);
     if (!old.sources.length) { retire(old); return; }
@@ -69,7 +73,10 @@
       stop(); // the old group keeps fading on its own gain
       id = m.id; secs = 0; sched = []; if (!late) lead = Math.max(LEAD, lead * 0.75); late = false;
       const gain = a.createGain(); gain.gain.value = 0; gain.connect(meter);
-      group = { id: m.id, gain, sources: [] };
+      group = { id: m.id, gain, sources: [], retired: false };
+    } else if (!group || group.retired) {
+      const gain = a.createGain(); gain.gain.value = 0; gain.connect(meter);
+      group = { id: m.id, gain, sources: [], retired: false };
     }
     const b = pcm(m.pcm, m.rate || 44100), s = a.createBufferSource();
     s.buffer = b; s.connect(group.gain);
@@ -88,7 +95,7 @@
     s.onended = () => {
       live = live.filter((x) => x !== s);
       const g = s.group;
-      if (g) { g.sources = g.sources.filter((x) => x !== s); if (!g.sources.length) retire(g); }
+      if (g) { g.sources = g.sources.filter((x) => x !== s); if (!g.sources.length && (g.retired || g !== group)) retire(g); }
     };
   };
 

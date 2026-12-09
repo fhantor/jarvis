@@ -267,4 +267,61 @@ console.log('CDP target/URL safety tests: passed');
   assert.deepEqual(evalOffset(100, 40, -1280, 0, 1280, 720), [-1180, 40], 'left-of-primary monitor coords gain negative availLeft');
   b.close();
 }
+{
+  // Full-page DOM read with scroll-to-load, tab listing/switching, and manual scroll.
+  const twoTabs = [
+    TARGETS[0],
+    { id: 'p2', type: 'page', title: 'X / Feed', url: 'https://x.com/home', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/p2' },
+  ];
+  let pass = 0;
+  class PageWS extends FakeWS {
+    send(json) {
+      const m = JSON.parse(json); this.sent.push(m);
+      const reply = (result) => queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: m.id, result }) }));
+      if (m.method === 'Runtime.evaluate') {
+        const expr = String(m.params.expression);
+        if (expr.includes('window.scrollBy(') && expr.includes('before = window.scrollY')) {
+          reply({ result: { value: pass < 2 } });
+        } else if (expr.includes('window.scrollBy(')) {
+          reply({ result: { value: { scrollY: 800, scrollHeight: 2400, innerHeight: 800 } } });
+        } else if (expr.includes('ytd-video-renderer')) {
+          pass++;
+          const base = {
+            title: 'X / Feed', url: 'https://x.com/home',
+            scrollY: (pass - 1) * 800, scrollHeight: 2400, innerHeight: 800,
+            links: [{ text: 'Post Link', href: 'https://x.com/i/status/1' }],
+          };
+          if (pass === 1) reply({ result: { value: { ...base, text: 'Post 1 header\nFirst tweet', articles: ['Tweet 1'] } } });
+          else reply({ result: { value: { ...base, text: 'Post 1 header\nReply 1 comment', articles: ['Tweet 1', 'Comment 1'] } } });
+        } else super.send(json);
+      } else super.send(json);
+    }
+  }
+  const b = createBrowserBridge({ port: 9222, fetchImpl: mockFetch(twoTabs), WebSocketImpl: PageWS });
+  const tabs = await b.listTabs();
+  assert.deepEqual(tabs.map((t) => t.id), ['p1', 'p2']);
+  const sw = await b.switchTab('x.com');
+  assert.equal(sw.id, 'p2');
+  const pg = await b.readPage({ target: 'x.com', scrollToLoad: true, maxScrolls: 3, scrollDelayMs: 0 });
+  assert.equal(pg.url, 'https://x.com/home');
+  assert.deepEqual(pg.articles, ['Tweet 1', 'Comment 1']);
+  assert.match(pg.text, /Reply 1 comment/);
+  assert.equal(pg.scrolledSteps, 1);
+  const sc = await b.scroll('down', 600);
+  assert.equal(sc.scrollY, 800);
+  b.close();
+
+  const closedUrls = [];
+  const fetchWithClose = async (url) => {
+    const s = String(url);
+    if (s.includes('/json/close/')) { closedUrls.push(s); return { ok: true, json: async () => ({}) }; }
+    return mockFetch(twoTabs)(url);
+  };
+  const bc = createBrowserBridge({ port: 9222, fetchImpl: fetchWithClose, WebSocketImpl: PageWS });
+  const cRes = await bc.closeTab('x.com');
+  assert.equal(cRes.ok, true);
+  assert.equal(cRes.id, 'p2');
+  assert.ok(closedUrls.some((u) => u.endsWith('/json/close/p2')), 'closeTab hits /json/close/<id>');
+  bc.close();
+}
 console.log('CDP timeout/close tests: passed');

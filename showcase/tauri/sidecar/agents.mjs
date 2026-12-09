@@ -21,7 +21,7 @@ const returnsOf = (a) => (RETURNS.includes(a?.returns) ? a.returns : DEFAULT_RET
 // the exception: a long task in other apps, handed over from a Live call, with the chat's own screen tools (their
 // allowActions and Allow prompts come with them, through agentrun.mjs) and nothing else.
 const WORK_TOOLS = ['read_file', 'list_files', 'search_files', 'write_file', 'run_command', 'web_search', 'web_fetch'];
-export const OPERATOR_TOOLS = ['take_screenshot', 'list_windows', 'read_window', 'act_in_app', 'open', 'list_marks', 'act_on_mark', 'context_at_cursor'];
+export const OPERATOR_TOOLS = ['take_screenshot', 'list_windows', 'read_window', 'act_in_app', 'open', 'focus_app', 'read_browser_page', 'list_marks', 'act_on_mark', 'context_at_cursor'];
 export const TYPE_TOOLS = { maker: WORK_TOOLS, researcher: WORK_TOOLS, organizer: WORK_TOOLS, operator: OPERATOR_TOOLS };
 export const SCREEN_TOOLS = ['take_screenshot', 'list_windows', 'read_window', 'act_in_app', 'draw', 'open', 'see_photo',
   'remember_commitment', 'update_commitment', 'forget_fact', 'plan_steps', 'show_list', 'list_commitments', 'about_jarvis'];
@@ -443,6 +443,10 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     } else if (m.t === 'decision_key') {
       // The worker's decision layer asks for the same Gemini key the chat uses; no secret goes in the start message.
       Promise.resolve().then(() => config.decision?.key?.()).then((key) => ({ key: key || null }), (e) => ({ error: String(e?.message ?? e) }))
+        .then((value) => { if (p.child.connected) p.child.send({ t: 'reply', id: m.id, value }); });
+    } else if (m.t === 'search_key') {
+      Promise.resolve().then(() => (config.search?.provider?.() === 'builtin' ? null : config.search?.key?.()))
+        .then((key) => ({ key: key || null }), (e) => ({ error: String(e?.message ?? e) }))
         .then((value) => { if (p.child.connected) p.child.send({ t: 'reply', id: m.id, value }); });
     } else if (m.t === 'finish') a.result = m.result;
     else if (m.t === 'end') p.end = m;

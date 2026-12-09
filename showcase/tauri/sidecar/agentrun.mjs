@@ -115,13 +115,14 @@ async function run({ agent: a, model: md, content }) {
     clickConfidence: () => { const n = Number(a.clickConfidence); return Number.isFinite(n) && n >= 0 && n <= 1 ? n : 0.75; },
     postClickVerify: () => !!a.postClickVerify,
     ask: (opts, signal) => request({ t: 'ask', question: String(opts?.placeholder ?? '').slice(0, 300) }, signal).then((yes) => (yes ? 'yes' : null)),
-    // web_search's side search runs on the same Anthropic sign-in as this agent; other providers use the keyless engines.
+    // web_search's side search runs on the same Anthropic sign-in as this agent; other providers use TinyFish or keyless engines.
     sideSearch: async () => {
       if (md.provider !== 'anthropic') return null;
       if (route === 'claude-code') return { cc: md.cc, cwd: a.dir };
       const c = await request({ t: 'creds' });
       return c?.apiKey ? { apiKey: c.apiKey, baseUrl: md.baseUrl } : null;
     },
+    tinyfishKey: async () => (await request({ t: 'search_key' }))?.key ?? null,
   });
   const tools = [
     ...guardTools(toolsFor(a.type, all)),
