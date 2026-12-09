@@ -318,6 +318,8 @@ console.log('CDP target/URL safety tests: passed');
     return mockFetch(twoTabs)(url);
   };
   const bc = createBrowserBridge({ port: 9222, fetchImpl: fetchWithClose, WebSocketImpl: PageWS });
+  assert.equal(await b.switchTab('front'), null, 'switchTab default target never falls back when fallbackFirst is false');
+  assert.equal((await bc.closeTab('browser')).ok, false, 'closeTab default target never closes list[0]');
   const cRes = await bc.closeTab('x.com');
   assert.equal(cRes.ok, true);
   assert.equal(cRes.id, 'p2');
@@ -392,3 +394,23 @@ console.log('CDP timeout/close tests: passed');
   bd.close();
 }
 console.log('CDP DevTools error inspector tests: passed');
+
+// Step 4: local development pages are explicitly allowed for DevTools inspection while the general URL guard stays strict.
+{
+  const localTargets = [{
+    id: 'local1', type: 'page', title: 'Local app', url: 'http://localhost:3000/',
+    webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/local1',
+  }];
+  const lb = createBrowserBridge({
+    port: 9222,
+    fetchImpl: mockFetch(localTargets),
+    WebSocketImpl: FakeWS,
+    urlGuard: (url) => (/localhost/.test(String(url)) ? 'private address blocked' : ''),
+  });
+  assert.deepEqual(await lb.targets(), [], 'the general URL guard still blocks localhost');
+  const inspected = await lb.inspectErrors();
+  assert.equal(inspected.ok, true);
+  assert.equal(inspected.tab.url, 'http://localhost:3000/');
+  lb.close();
+}
+console.log('CDP localhost inspection tests: passed');

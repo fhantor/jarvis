@@ -61,5 +61,24 @@ import { createEmbedder } from '../embed.mjs';
   const rTimeout = await timedOut.embed('slow request falls back');
   assert.equal(rTimeout.kind, 'local');
   assert.equal(rTimeout.vec.length, 64);
+
+  const bounded = createEmbedder({
+    getApiKey: () => 'AIzaFakeKey',
+    timeoutMs: 4000,
+    loadSdk: async () => ({
+      GoogleGenAI: class {
+        constructor() {
+          this.models = {
+            embedContent: () => new Promise((resolve) => setTimeout(() => resolve({ embeddings: [{ values: [1] }] }), 200)),
+          };
+        }
+      },
+    }),
+  });
+  const started = Date.now();
+  const rBounded = await bounded.embed('query-time bound', { timeoutMs: 50 });
+  assert.equal(rBounded.kind, 'local');
+  assert.equal(rBounded.vec.length, 64);
+  assert.ok(Date.now() - started < 180, 'per-call timeout is shorter than the embedder default');
 }
 console.log('embedder tests: passed');

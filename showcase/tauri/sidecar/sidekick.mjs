@@ -1034,6 +1034,13 @@ function anim(name, args = {}) {
       const q = String(args.query ?? '').replace(/\s+/g, ' ').trim();
       return { tool: 'web', variant: 'search', label: 'searching', detail: q ? q.slice(0, 32) : 'the web' };
     }
+    case 'read_youtube': return { tool: 'web', variant: 'fetch', label: 'reading', detail: 'YouTube' };
+    case 'read_reddit': return { tool: 'web', variant: 'fetch', label: 'reading', detail: 'Reddit' };
+    case 'inspect_browser_errors': return { tool: 'web', variant: 'search', label: 'checking', detail: 'browser errors' };
+    case 'diagnose_system': return { tool: 'run', variant: 'progress', label: 'diagnosing', detail: 'this computer' };
+    case 'rollback_fix': return { tool: 'write', variant: 'edit', label: 'rolling back', detail: String(args.id ?? 'a file').slice(0, 24) };
+    case 'zoom_cursor_region': return { tool: 'look', variant: 'window', label: 'zooming in', detail: 'near the cursor' };
+    case 'read_clipboard': return { tool: 'read', variant: 'file', label: 'reading', detail: 'the clipboard' };
     case 'remember_commitment': return { tool: 'write', variant: 'create', label: 'saving', detail: 'a reminder' };
     case 'forget_fact': return { tool: 'write', variant: 'crumble', label: 'forgetting', detail: 'that' };
     case 'start_focus': return { tool: 'run', variant: 'progress', label: 'focusing', detail: `${args.minutes ?? 25} min` };
@@ -3913,6 +3920,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     });
     storeMod.setMemoryEmbedder?.(memoryEmbedder);
     setTimeout(() => { storeMod.backfillMemoryEmbeddings?.({ batchSize: 5 }).catch(() => {}); }, 2000).unref?.();
+    const backfillTimer = setInterval(async () => {
+      try {
+        const r = await storeMod.backfillMemoryEmbeddings?.({ batchSize: 5 });
+        if (!r || r.checked === 0) clearInterval(backfillTimer);
+      } catch {}
+    }, 5 * 60_000);
+    backfillTimer.unref?.();
     retired.then((notes) => { if (notes.length) { retired = Promise.resolve([]); say(`${notes.join(' ')} Do it on the Model page in ${PANEL}.`, 'concerned'); } });
     ui({ kind: 'sound', on: config.sound });
     notchUi();

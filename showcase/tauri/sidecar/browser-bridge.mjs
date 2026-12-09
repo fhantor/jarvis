@@ -163,7 +163,7 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
   /** Terminal shutdown: a closed bridge never silently reconnects behind the caller's back. */
   const close = () => { disposed = true; drop(); };
 
-  async function targets() {
+  async function targets({ allowLocal = false } = {}) {
     if (disposed) return null;
     try {
       const r = await get(targetsUrl(), { signal: AbortSignal.timeout(timeoutMs) });
@@ -175,7 +175,12 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
       if (!pages.length || typeof urlGuard !== 'function') return pages;
       const allowed = [];
       for (const p of pages) {
-        try { if (!(await urlGuard(p.url))) allowed.push(p); } catch { /* a guard that fails blocks the page */ }
+        try {
+          if (!(await urlGuard(p.url)) || (allowLocal && isLocalDevUrl(p.url))) allowed.push(p);
+        } catch {
+          // inspectErrors explicitly opts local development pages in, even when the general URL guard rejects them.
+          if (allowLocal && isLocalDevUrl(p.url)) allowed.push(p);
+        }
       }
       return allowed;
     } catch { return null; }
@@ -245,6 +250,16 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     } catch { return String(a ?? '') === String(b ?? ''); }
   };
 
+  const isLocalDevUrl = (raw) => {
+    try {
+      const u = new URL(raw);
+      return (u.protocol === 'http:' || u.protocol === 'https:')
+        && (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '::1' || u.hostname === '[::1]');
+    } catch {
+      return false;
+    }
+  };
+
   /** Before any action, make sure the connected page is still an allowed target and the socket is live. */
   async function safe() {
     if (disposed || !socket || !connectedTarget) return false;
@@ -268,10 +283,10 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
   }
 
   /** Connect on first use, so click/focus/type work without an explicit interactive() call. */
-  async function ensure(target = null) {
+  async function ensure(target = null, opts = {}) {
     if (disposed) return null;
     if (socket && !closed && (!target || socket.__jarvisTarget === target.id)) return socket;
-    const list = await targets();
+    const list = await targets({ allowLocal: !!opts.allowLocal });
     if (!list?.length) return null;
     return connect(target && typeof target === 'object' ? target : list[0]);
   }
@@ -285,7 +300,7 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
   const pickTarget = (list, target = null, { fallbackFirst = true } = {}) => {
     if (!Array.isArray(list) || !list.length) return null;
     if (target && typeof target === 'object') return target;
-    if (target == null || target === '' || target === 'browser' || target === 'front') return list[0];
+    if (target == null || target === '' || target === 'browser' || target === 'front') return fallbackFirst ? list[0] : null;
     const needle = String(target).toLowerCase();
     return list.find((t) => t.id === String(target))
       ?? list.find((t) => String(t.url ?? '').toLowerCase().includes(needle) || String(t.title ?? '').toLowerCase().includes(needle))
@@ -561,7 +576,7 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
   }
 
   async function inspectErrors({ limit = 25, includeWarnings = false, clear = false } = {}) {
-    if (!(await ensure())) return null;
+    if (!(await ensure(null, { allowLocal: true }))) return null;
     await enableDevtools();
     const tab = { title: connectedTarget?.title ?? '', url: connectedTarget?.url ?? '' };
     const cap = Math.min(Math.max(1, Number(limit) || 25), MAX_DEVTOOLS_EVENTS);

@@ -772,7 +772,7 @@ export async function readTurnMemorySnapshot({ query = '', limit = 20, workspace
   if (memoryReadOnly) {
     return { stats: emptyStats, candidates: pickFacts(q, lim), handoff: null, episode: null };
   }
-  const emb = memoryEmbedder && q.trim() ? await memoryEmbedder.embed(q.trim()).catch(() => null) : null;
+  const emb = memoryEmbedder && q.trim() ? await memoryEmbedder.embed(q.trim(), { timeoutMs: 900 }).catch(() => null) : null;
   const searchOpts = emb?.vec ? { limit: lim, workspace, queryVec: emb.vec } : { limit: lim, workspace };
   const snap = await withMemDb((db) => {
     let candidates;

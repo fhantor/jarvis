@@ -62,7 +62,7 @@ assert.deepEqual(argv.filter((x) => x.startsWith('features.')).sort(), [
   'features.tool_search_always_defer_mcp_tools=false', 'features.unified_exec=false', 'features.view_image=false',
 ]);
 assert.ok(argv.includes('web_search="disabled"'));
-assert.deepEqual([...log[1].tools].sort(), ['finish', 'list_files', 'plan', 'read_file', 'run_command', 'search_files', 'web_fetch', 'web_search', 'write_file'], 'only its own tools, plus plan and finish');
+assert.deepEqual([...log[1].tools].sort(), ['diagnose_system', 'finish', 'list_files', 'plan', 'read_file', 'read_reddit', 'read_youtube', 'rollback_fix', 'run_command', 'search_files', 'web_fetch', 'web_search', 'write_file'], 'only its own tools, plus plan and finish');
 assert.match(log[1].input, /Brief from Ken:\nWrite a short note\./);
 assert.ok(log[1].input.includes(`Your folder is ${a.dir}.`), 'our agent prompt goes in');
 assert.equal(log[2].write.isError, undefined, 'write_file worked');

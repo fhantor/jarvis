@@ -59,9 +59,10 @@ export function createEmbedder({
     }
   };
 
-  async function embed(text) {
+  async function embed(text, opts = {}) {
     const q = String(text ?? '').trim();
     if (!q) return { vec: embedText(''), kind: 'local' };
+    const effectiveTimeout = Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : timeoutMs;
 
     const cacheKey = `${model}|${targetDims}|${q}`;
     const hit = cacheGet(cacheKey);
@@ -84,7 +85,7 @@ export function createEmbedder({
         config: { outputDimensionality: targetDims },
       });
       const timed = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Embedding timeout')), Math.max(50, Number(timeoutMs) || 4000));
+        timer = setTimeout(() => reject(new Error('Embedding timeout')), Math.max(50, Number(effectiveTimeout) || 4000));
       });
       const res = await Promise.race([req, timed]);
       const raw = res?.embeddings?.[0]?.values ?? res?.embedding?.values;

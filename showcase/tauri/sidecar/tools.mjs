@@ -35,8 +35,9 @@ export const resolveAt = (p, dir) => { const s = String(p ?? ''); return /^~(?=$
 const clip = (s, n) => (s.length > n ? s.slice(0, n) + `\n…(${s.length - n} more characters)` : s);
 // windowsHide: no console window flashing up for each command or screenshot on Windows.
 // onLine: called with each line of stderr as it arrives (the hands helper's live progress).
-export const run = (cmd, args, { onLine, ...opts } = {}) => new Promise((res) => {
+export const run = (cmd, args, { onLine, onSpawn, ...opts } = {}) => new Promise((res) => {
   const child = execFile(cmd, args, { maxBuffer: 8 << 20, timeout: 60_000, windowsHide: true, ...opts }, (err, stdout, stderr) => res({ err, stdout: String(stdout), stderr: String(stderr) }));
+  onSpawn?.(child);
   if (!onLine || !child.stderr) return;
   let buf = '';
   child.stderr.on('data', (d) => {
@@ -188,13 +189,64 @@ function controlList(controls, texts = []) {
 }
 // A safety verdict: blocked throws with the reason, otherwise returns the checked absolute path.
 const allowed = (v) => { if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason}`); return v.path; };
+async function readImageSize(file) {
+  let fh;
+  try {
+    fh = await fs.open(file, 'r');
+    const buf = Buffer.alloc(65536);
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+    if (bytesRead >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) {
+      return [buf.readUInt32BE(16), buf.readUInt32BE(20)];
+    }
+    if (bytesRead >= 4 && buf[0] === 0xFF && buf[1] === 0xD8) {
+      let i = 2;
+      while (i + 9 < bytesRead) {
+        if (buf[i] !== 0xFF) break;
+        const marker = buf[i + 1];
+        if (marker === 0xC0 || marker === 0xC1 || marker === 0xC2) {
+          return [buf.readUInt16BE(i + 7), buf.readUInt16BE(i + 5)];
+        }
+        const len = buf.readUInt16BE(i + 2);
+        if (len < 2) break;
+        i += 2 + len;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
 // Shrinks an image to at most 1568 px on its long side (Claude's own cap), never enlarging small ones. Returns [w, h].
 export async function fitImage(file) {
-  const size = async () => parseSipsSize((await run('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', file])).stdout);
-  const s = await size();
+  if (process.platform === 'darwin') {
+    const size = async () => parseSipsSize((await run('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', file])).stdout);
+    const s = await size();
+    if (!s || Math.max(...s) <= 1568) return s;
+    await run('sips', ['-Z', '1568', file]);
+    return size();
+  }
+  const s = await readImageSize(file);
   if (!s || Math.max(...s) <= 1568) return s;
-  await run('sips', ['-Z', '1568', file]);
-  return size();
+  if (process.platform === 'win32') {
+    const ps = [
+      'Add-Type -AssemblyName System.Drawing',
+      '$img=[System.Drawing.Image]::FromFile($env:JARVIS_IMG)',
+      '$sc=1568.0/[Math]::Max($img.Width,$img.Height)',
+      '$w=[Math]::Max(1,[int][Math]::Round($img.Width*$sc));$h=[Math]::Max(1,[int][Math]::Round($img.Height*$sc))',
+      '$bmp=New-Object System.Drawing.Bitmap $w,$h',
+      "$g=[System.Drawing.Graphics]::FromImage($bmp);$g.InterpolationMode='HighQualityBicubic';$g.DrawImage($img,0,0,$w,$h);$g.Dispose();$img.Dispose()",
+      '$fmt=if($env:JARVIS_IMG -match "\\.png$") {[System.Drawing.Imaging.ImageFormat]::Png} else {[System.Drawing.Imaging.ImageFormat]::Jpeg}',
+      '$bmp.Save($env:JARVIS_IMG,$fmt);$bmp.Dispose()',
+    ].join(';');
+    await run('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], {
+      env: { ...process.env, JARVIS_IMG: file },
+    }).catch(() => {});
+    return readImageSize(file);
+  }
+  return s;
 }
 export const imageBlock = async (file, mediaType) => {
   const data = (await fs.readFile(file)).toString('base64');

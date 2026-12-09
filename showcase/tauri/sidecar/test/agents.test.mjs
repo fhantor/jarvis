@@ -30,16 +30,18 @@ for (const t of ['what is an AI agent?', 'how do I create an agent in LangChain'
   assert.ok(!wantsAgent(t), `not a request for one: ${t}`);
 
 // Tools: never the screen or the user's lists.
-const all = ['take_screenshot', 'read_file', 'write_file', 'run_command', 'web_search', 'web_fetch', 'list_files', 'search_files', 'draw', 'act_in_app', 'open', 'remember_commitment'].map((name) => ({ name }));
+const all = ['take_screenshot', 'read_file', 'write_file', 'run_command', 'web_search', 'web_fetch', 'list_files', 'search_files', 'draw', 'act_in_app', 'open', 'remember_commitment',
+  'read_youtube', 'read_reddit', 'inspect_browser_errors', 'diagnose_system', 'rollback_fix', 'zoom_cursor_region'].map((name) => ({ name }));
 for (const type of AGENT_TYPES.filter((t) => t !== 'operator')) {
   const names = toolsFor(type, all).map((t) => t.name);
-  assert.deepEqual(names.sort(), ['list_files', 'read_file', 'run_command', 'search_files', 'web_fetch', 'web_search', 'write_file']);
+  assert.deepEqual(names.sort(), ['diagnose_system', 'list_files', 'read_file', 'read_reddit', 'read_youtube', 'rollback_fix', 'run_command', 'search_files', 'web_fetch', 'web_search', 'write_file']);
   assert.ok(!names.some((n) => SCREEN_TOOLS.includes(n)));
 }
 // The operator: a long task in other apps, handed over from a Live call. It gets the same screen tools the chat has
 // (act_in_app with its own allowActions and Allow prompts), and nothing that edits files, runs commands or draws.
 assert.ok(AGENT_TYPES.includes('operator'));
-assert.deepEqual(toolsFor('operator', [...all, { name: 'read_window' }, { name: 'list_windows' }]).map((t) => t.name).sort(), ['act_in_app', 'list_windows', 'open', 'read_window', 'take_screenshot']);
+assert.deepEqual(toolsFor('operator', [...all, { name: 'read_window' }, { name: 'list_windows' }]).map((t) => t.name).sort(),
+  ['act_in_app', 'diagnose_system', 'inspect_browser_errors', 'list_windows', 'open', 'read_window', 'take_screenshot', 'zoom_cursor_region']);
 {
   const s = agentSystem('operator', { dir: '/x/job', userName: 'Ken' });
   assert.ok(!/can't see the screen/.test(s), 'the operator can see the screen');

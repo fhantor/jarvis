@@ -452,7 +452,7 @@ await cp('CP-8 subagents: researcher report reaches the chat; operator runs scre
     const e2 = await end2;
     assert.equal(e2.type, 'done', e2.agent?.reason);
     const opLog = fs.readFileSync(process.env.FAKE_LOG, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.deepEqual([...opLog[0].tools].sort(), ['act_in_app', 'act_on_mark', 'context_at_cursor', 'finish', 'focus_app', 'list_marks', 'list_windows', 'open', 'plan', 'read_browser_page', 'read_window', 'take_screenshot']);
+    assert.deepEqual([...opLog[0].tools].sort(), ['act_in_app', 'act_on_mark', 'context_at_cursor', 'diagnose_system', 'finish', 'focus_app', 'inspect_browser_errors', 'list_marks', 'list_windows', 'open', 'plan', 'read_browser_page', 'read_window', 'take_screenshot', 'zoom_cursor_region']);
     assert.deepEqual(opLog.filter((l) => l.name === 'act_in_app').map((l) => l.isError), [false, false, false, true, false, false], 'the operator is loop-guarded, then both sends run');
 
     await assert.rejects(send.execute({ type: 'researcher', title: 'Bad', brief: 'x', continue: 'nope42' }), /The launch failed, so there is no agent/);
