@@ -10,9 +10,10 @@
 
   // ---------- a card beside the Sidekick: placed and sprung beside it, opening from its top-left corner ----------
   class Card {
-    constructor() { this.open = false; this.age = 0; this.closing = 0; this.until = Infinity; this.x = { x: 0, v: 0 }; this.y = { x: 0, v: 0 }; this.placed = false; this.geo = null; }
-    show(k) { if (!this.open || this.closing) { this.open = true; this.closing = 0; this.age = 0; this.placed = false; k.S('page'); } this.until = Infinity; }
-    close(k, after = 0) { this.until = Math.min(this.until, now() + after); }
+    constructor() { this.open = false; this.pinned = false; this.age = 0; this.closing = 0; this.until = Infinity; this.x = { x: 0, v: 0 }; this.y = { x: 0, v: 0 }; this.placed = false; this.geo = null; }
+    show(k) { if (!this.open || this.closing) { this.open = true; this.pinned = false; this.closing = 0; this.age = 0; this.placed = false; k.S('page'); } this.until = Infinity; }
+    pin(on) { this.pinned = !!on; if (this.pinned) this.until = Infinity; return this.pinned; }
+    close(k, after = 0) { if (this.pinned && after > 0) return; this.until = Math.min(this.until, now() + after); }
     fade() { return this.closing ? clamp(1 - this.closing / 0.3, 0, 1) : clamp(this.age / 0.22, 0, 1); }
     update(dt, k, side, slot) {
       if (!this.open) return;
@@ -73,7 +74,15 @@
         [0, 1].forEach((k) => { ctx.fillStyle = k ? G.DEEP : G.ACC; ctx.fillRect(x + 12 + k * 12, y + 11, 5, 5); });
         G.typed(ctx, this.head, x + w / 2, y + 14, HEAD, G.DIM, a / 0.4, { anchor: 'middle' });
         const steps = this.steps ?? [], done = steps.filter((s) => s.state === 'ok' || s.state === 'bad').length;
-        G.typed(ctx, `${done} of ${steps.length}`, x + w - 14, y + 14, HEAD, G.DIM, 1, { anchor: 'end' });
+        G.typed(ctx, `${done}/${steps.length}`, x + w - 50, y + 14, HEAD, G.DIM, 1, { anchor: 'end' });
+        // Pin toggle button (x + w - 36) and explicit close × button (x + w - 16) in header.
+        const px = x + w - 36, py = y + 14;
+        if (this.pinned) { ctx.fillStyle = G.ACC; ctx.fillRect(px - 8, py - 7, 16, 14); }
+        ctx.strokeStyle = this.pinned ? '#032722' : G.DIM; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(px, py - 2, 3, 0, Math.PI * 2); ctx.moveTo(px, py + 1); ctx.lineTo(px, py + 5); ctx.stroke();
+        const cx = x + w - 16, cy = y + 14;
+        ctx.strokeStyle = G.DIM; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(cx - 3.5, cy - 3.5); ctx.lineTo(cx + 3.5, cy + 3.5); ctx.moveTo(cx + 3.5, cy - 3.5); ctx.lineTo(cx - 3.5, cy + 3.5); ctx.stroke();
         ctx.save(); ctx.beginPath(); ctx.rect(x + 2, y + 27, w - 4, L.h - 29); ctx.clip();
         L.rows.forEach((r, n) => {
           const s = steps[r.i], ra = a - 0.12 - n * 0.06;
@@ -114,7 +123,21 @@
     if (!p) return p;
     const trail = new Trail();
     const shown = () => k.presence === 'shown' || (k.presence === 'in' && k.presU > 0.72);
-    const { over, update, quiet, extent } = p;
+    const { over, update, quiet, extent, hit, press } = p;
+    const headerAction = (px, py) => {
+      if (!shown() || !trail.open || !trail.geo) return null;
+      const g = trail.geo;
+      if (px >= g.x + g.w - 46 && px <= g.x + g.w - 26 && py >= g.y + 2 && py <= g.y + 26) return 'pin';
+      if (px >= g.x + g.w - 26 && px <= g.x + g.w - 4 && py >= g.y + 2 && py <= g.y + 26) return 'close';
+      return null;
+    };
+    p.hit = (px, py) => !!headerAction(px, py) || !!hit?.(px, py);
+    p.press = (px, py) => {
+      const act = headerAction(px, py);
+      if (act === 'pin') { trail.pin(!trail.pinned); k.S('tick'); return; }
+      if (act === 'close') { trail.pin(false); trail.close(k, 0); k.S('poof'); return; }
+      press?.(px, py);
+    };
     p.quiet = () => !!quiet?.() && !trail.open;
     p.extent = () => {
       const e = extent?.(), t = shown() ? trail.box() : null;

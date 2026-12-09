@@ -8,6 +8,7 @@
 //   {kind:'live', turn:true}    she's answering: the listening bubble makes way for her reply
 // The helper hears {type:'live_capture', on} (through send) to start and stop the call's mic.
 import { toolLog } from './safety.mjs';
+import { statusLabelForTool } from './hud.mjs';
 
 const ERRORS = {
   key: 'Live mode needs a Gemini key. Add one on the Speaking page in Settings, or switch to Classic.',
@@ -286,6 +287,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         messages.push({ role: 'assistant', content: [{ type: 'tool_call', name: e.name, args: e.args }] });
         startTurn();
         ui({ kind: 'agent', e: { type: 'tool', id: e.id, anim: anim(e.name, e.args) } });
+        ui({ kind: 'earcon', cue: 'tool_start', label: statusLabelForTool(e.name) });
         activeTools.add(e.id);
         if (brain) setState(CALL_STATES.ACTING); // a running tool is activity; the idle timer is paused
         return;
@@ -294,6 +296,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         // Cancelled or failed: what it held never draws (a cancelled drawing is taken off the overlay).
         if (held.has(e.id)) { if (e.ok) { held.get(e.id).answered = true; holdTimer(e.id); } else { clearTimeout(held.get(e.id).timer); held.delete(e.id); } }
         ui({ kind: 'agent', e: { type: 'tool_end', id: e.id, isError: !e.ok } });
+        ui({ kind: 'earcon', cue: e.ok ? 'tool_done' : 'tool_err', label: '' });
         activeTools.delete(e.id);
         if (callState === CALL_STATES.ACTING && !activeTools.size && !externalActing) setState(CALL_STATES.ACTIVE);
         return;

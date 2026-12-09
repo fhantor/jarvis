@@ -8,6 +8,9 @@ export function createLiveVision({
   captureFrame,
   pushImage,
   isReady = () => true,
+  roiMode = 'full',
+  getActiveWindowBounds = null,
+  getScreenBounds = null,
   intervalMs = 2500,
   minGapMs = 2500,
   windowGapMs = 1500,
@@ -24,6 +27,21 @@ export function createLiveVision({
   let lastWinAt = 0;
   let lastTurnAt = 0;
 
+  async function resolveTarget() {
+    if (roiMode === 'active_window') return 'front';
+    if (roiMode === 'full' && typeof getActiveWindowBounds === 'function' && typeof getScreenBounds === 'function') {
+      try {
+        const [wb, sb] = await Promise.all([getActiveWindowBounds(), getScreenBounds()]);
+        const ww = Number(wb?.[2]) || 0, wh = Number(wb?.[3]) || 0;
+        const sw = Number(sb?.[2]) || 0, sh = Number(sb?.[3]) || 0;
+        if (ww > 0 && wh > 0 && sw > 0 && sh > 0 && (ww * wh) / (sw * sh) < 0.75) {
+          return 'front';
+        }
+      } catch { /* fall back to full screen */ }
+    }
+    return 'screen';
+  }
+
   async function captureNow(reason = 'tick', { force = false, bypassGap = false } = {}) {
     if (!running || inFlight || !isReady()) return false;
     const elapsed = now() - lastSentAt;
@@ -31,7 +49,8 @@ export function createLiveVision({
 
     inFlight = true;
     try {
-      const frame = await captureFrame(reason);
+      const target = await resolveTarget();
+      const frame = await captureFrame(reason, { target });
       if (!running || !isReady() || !frame?.data?.length) return false;
       const digest = hash(frame.data);
       if (!force && digest && digest === lastHash) return false;

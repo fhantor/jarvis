@@ -620,6 +620,7 @@
     addEventListener('resize', () => requestAnimationFrame(() => requestAnimationFrame(flush)), { once: true });
   };
 
+  let earconTimer = 0;
   window.__jarvisHost = (m) => {
     Jarvis.wake?.(); // the frame loop naps while the sidekick is hidden
     if (m.kind === 'speech') { Jarvis.voiceOut?.handle(m); return; } // plays on, even while it changes screens
@@ -640,7 +641,19 @@
       }
       return;
     }
-    if (m.kind === 'sound') { if (Jarvis.sfx) Jarvis.sfx.enabled = m.on; return; }
+    if (m.kind === 'sound') { if (Jarvis.sfx) Jarvis.sfx.enabled = m.on; if (Jarvis.earcons) Jarvis.earcons.enabled = m.on; return; }
+    if (m.kind === 'earcon') {
+      Jarvis.earcons?.play?.(m.cue);
+      clearTimeout(earconTimer);
+      if (m.label) {
+        Jarvis.dock?.toast?.(m.label, { sticky: true });
+      } else if (m.cue === 'tool_done' || m.cue === 'tool_err') {
+        earconTimer = setTimeout(() => {
+          if (activeDockToolIds.size === 0 && activeDockAgents.size === 0) Jarvis.dock?.clearToast?.();
+        }, 400);
+      }
+      return;
+    }
     if (m.kind === 'size') { for (const t of Jarvis.tiles ?? []) t.creature.setForm?.(m.size); return; }
     if (m.kind === 'look') {
       for (const t of Jarvis.tiles ?? []) t.creature.setLook?.(m.look);

@@ -182,9 +182,10 @@ export function createMemDb({ dir = dataPaths().dir, jsonPath = path.join(dir, '
         return false;
       }
     },
-    upsertFact({ id, text, project = '', kind = 'fact', createdAt, updatedAt, usedAt, active: enabled = 1, supersededBy = null } = {}) {
+    upsertFact({ id, text, project = '', kind = 'fact', createdAt, updatedAt, usedAt, active: enabled = 1, supersededBy = null, embedding = null } = {}) {
       const d = active(), t = String(text ?? ''), at = Number(createdAt) || now();
       if (!id) return null;
+      const vec = Array.isArray(embedding) && embedding.length ? embedding : embedText(t);
       d.exec('BEGIN');
       try {
         d.prepare(`INSERT INTO facts (id, text, embedding, kind, project, created_at, updated_at, used_at, active, superseded_by)
@@ -192,7 +193,7 @@ export function createMemDb({ dir = dataPaths().dir, jsonPath = path.join(dir, '
           ON CONFLICT(id) DO UPDATE SET text=excluded.text, embedding=excluded.embedding, kind=excluded.kind,
             project=excluded.project, updated_at=excluded.updated_at, used_at=excluded.used_at,
             active=excluded.active, superseded_by=excluded.superseded_by`)
-          .run(String(id), t, JSON.stringify(embedText(t)), String(kind || 'fact'), String(project ?? ''), at,
+          .run(String(id), t, JSON.stringify(vec), String(kind || 'fact'), String(project ?? ''), at,
             updatedAt ?? at, usedAt ?? null, enabled ? 1 : 0, supersededBy ?? null);
         ftsDelete(d, String(id));
         if (enabled) ftsInsert(d, String(id), t);
@@ -203,6 +204,7 @@ export function createMemDb({ dir = dataPaths().dir, jsonPath = path.join(dir, '
     supersedeFact(oldId, newFact = {}) {
       const d = active(), id = String(newFact?.id ?? '');
       if (!id) return null;
+      const vec = Array.isArray(newFact.embedding) && newFact.embedding.length ? newFact.embedding : embedText(newFact.text);
       d.exec('BEGIN');
       try {
         d.prepare('UPDATE facts SET active = 0, superseded_by = ?, updated_at = ? WHERE id = ?').run(id, now(), String(oldId));
@@ -210,7 +212,7 @@ export function createMemDb({ dir = dataPaths().dir, jsonPath = path.join(dir, '
         d.prepare(`INSERT INTO facts (id, text, embedding, kind, project, created_at, updated_at, used_at, active, superseded_by)
           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1, NULL)
           ON CONFLICT(id) DO UPDATE SET text=excluded.text, embedding=excluded.embedding, active=1, superseded_by=NULL, updated_at=excluded.updated_at`)
-          .run(id, String(newFact.text ?? ''), JSON.stringify(embedText(newFact.text)), String(newFact.kind || 'fact'),
+          .run(id, String(newFact.text ?? ''), JSON.stringify(vec), String(newFact.kind || 'fact'),
             String(newFact.project ?? ''), Number(newFact.createdAt) || now(), now());
         ftsDelete(d, id);
         ftsInsert(d, id, String(newFact.text ?? ''));
@@ -301,7 +303,7 @@ export function createMemDb({ dir = dataPaths().dir, jsonPath = path.join(dir, '
       } catch (e) { d.exec('ROLLBACK'); throw e; }
       return Number(d.prepare('SELECT count(*) n FROM facts').get()?.n ?? 0);
     },
-    searchHybrid(query, { limit = 20, workspace = null, project = null, includeSuperseded = false } = {}) {
+    searchHybrid(query, { limit = 20, workspace = null, project = null, includeSuperseded = false, queryVec = null } = {}) {
       const d = active(), q = String(query ?? '');
       const match = ftsQuery(q);
       const fts = new Map();
@@ -315,15 +317,23 @@ export function createMemDb({ dir = dataPaths().dir, jsonPath = path.join(dir, '
           }
         } catch { /* an empty or unusual query just falls back to vector + recency */ }
       }
-      const vec = embedText(q);
+      const localVec = embedText(q);
+      const semVec = Array.isArray(queryVec) && queryVec.length ? queryVec : null;
       const rows = (includeSuperseded
         ? d.prepare('SELECT * FROM facts')
         : d.prepare('SELECT * FROM facts WHERE active = 1')).all();
       const scored = rows.map((r) => {
         const f = factRow(r), fs = fts.get(r.id) ?? 0;
         const cached = r.embedding ? jsonOf(r.embedding, null) : null;
-        const factVec = Array.isArray(cached) && cached.length === vec.length ? cached : embedText(r.text);
-        const vs = Math.max(0, cosineSimilarity(vec, factVec));
+        let rawVs = 0;
+        if (semVec && Array.isArray(cached) && cached.length === semVec.length) {
+          rawVs = cosineSimilarity(semVec, cached);
+        } else if (Array.isArray(cached) && cached.length === localVec.length) {
+          rawVs = cosineSimilarity(localVec, cached);
+        } else {
+          rawVs = cosineSimilarity(localVec, embedText(r.text));
+        }
+        const vs = Number.isFinite(rawVs) ? Math.max(0, rawVs) : 0;
         const recency = Math.max(0, 1 - (now() - (r.used_at ?? r.updated_at ?? r.created_at)) / (90 * 864e5));
         const boost = (project && r.project === project ? 0.15 : 0) + (workspace && r.project === workspace ? 0.1 : 0);
         f.ftsScore = fs; f.vecScore = vs;
@@ -331,6 +341,25 @@ export function createMemDb({ dir = dataPaths().dir, jsonPath = path.join(dir, '
         return f;
       }).sort((a, b) => b.score - a.score).slice(0, Math.max(1, Math.min(100, Number(limit) || 20)));
       return scored;
+    },
+    updateFactEmbedding(id, vec) {
+      if (!id || !Array.isArray(vec) || !vec.length) return false;
+      const d = active();
+      const info = d.prepare('UPDATE facts SET embedding = ? WHERE id = ?').run(JSON.stringify(vec), String(id));
+      return Number(info?.changes ?? 0) > 0;
+    },
+    listLegacyFacts({ limit = 5, targetDim = 256 } = {}) {
+      const d = active();
+      const n = Math.max(1, Math.min(50, Number(limit) || 5));
+      const out = [];
+      for (const r of d.prepare('SELECT id, text, embedding FROM facts WHERE active = 1 ORDER BY COALESCE(used_at, updated_at, created_at) DESC').all()) {
+        if (out.length >= n) break;
+        const parsed = r.embedding ? jsonOf(r.embedding, null) : null;
+        if (!Array.isArray(parsed) || parsed.length !== targetDim) {
+          out.push({ id: r.id, text: r.text });
+        }
+      }
+      return out;
     },
     upsertEpisode({ id, workspace, project = '', summary = '', state = {} } = {}) {
       // Sidekick saves an episode for the current workspace on every turn without an explicit id. Keying that
@@ -397,5 +426,27 @@ export function createMemDb({ dir = dataPaths().dir, jsonPath = path.join(dir, '
 }
 
 const randomId = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+
+/**
+ * Lazily upgrade up to `batchSize` legacy 64-dim rows to semantic embeddings in the background (non-blocking).
+ */
+export async function backfillEmbeddings(db, embedder, { batchSize = 5 } = {}) {
+  if (!db?.available || typeof embedder?.embed !== 'function' || typeof db.listLegacyFacts !== 'function') {
+    return { updated: 0, checked: 0 };
+  }
+  try {
+    const rows = db.listLegacyFacts({ limit: batchSize, targetDim: embedder.dims || 256 });
+    let updated = 0;
+    for (const row of rows) {
+      const res = await embedder.embed(row.text).catch(() => null);
+      if (res?.kind === 'gemini' && Array.isArray(res.vec) && db.updateFactEmbedding(row.id, res.vec)) {
+        updated++;
+      }
+    }
+    return { updated, checked: rows.length };
+  } catch {
+    return { updated: 0, checked: 0 };
+  }
+}
 
 export default createMemDb;

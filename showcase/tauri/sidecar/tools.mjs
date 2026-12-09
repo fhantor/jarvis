@@ -18,6 +18,7 @@ import { addCommitment, DIR as STORE_DIR, forgetFact, getCommitment, parseDue, p
 import { readReddit, readYouTube } from './research.mjs';
 import { diagnoseSystem } from './doctor.mjs';
 import { listSnapshots, rollbackSnapshot, snapshotFile } from './undo.mjs';
+import { readClipboardText } from './clipboard.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { createWindowWatcher } from './windowwatch.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
@@ -25,7 +26,7 @@ import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkil
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
  *  beat and stays free (livebrain.mjs). */
-export const SLOW_TOOLS = new Set(['web_search', 'web_fetch', 'see_photo', 'take_screenshot', 'read_window', 'act_in_app', 'read_browser_page', 'focus_app', 'run_command', 'search_files', 'list_windows', 'read_youtube', 'read_reddit', 'diagnose_system']);
+export const SLOW_TOOLS = new Set(['web_search', 'web_fetch', 'see_photo', 'take_screenshot', 'read_window', 'act_in_app', 'read_browser_page', 'focus_app', 'run_command', 'search_files', 'list_windows', 'read_youtube', 'read_reddit', 'diagnose_system', 'zoom_cursor_region']);
 
 const HOME = os.homedir();
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
@@ -461,6 +462,86 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     } catch { return ''; }
     finally { if (timer) clearTimeout(timer); }
   };
+
+  /** Capture a crisp zoomed ROI crop centered near the pointer (or front window) so tiny code/traces stay readable. */
+  async function captureRoiAroundCursor({ width = 720, height = 450 } = {}) {
+    const rw = Math.max(200, Math.min(1600, Math.round(Number(width) || 720)));
+    const rh = Math.max(150, Math.min(1200, Math.round(Number(height) || 450)));
+    const cur = HANDS ? await hands('cursor').catch(() => null) : null;
+    const fb = (!cur?.ok || !Number.isFinite(cur.x) || !Number.isFinite(cur.y)) ? await frontBounds() : null;
+    const cx = cur?.ok && Number.isFinite(cur.x) ? cur.x : (fb ? fb[0] + fb[2] / 2 : 0);
+    const cy = cur?.ok && Number.isFinite(cur.y) ? cur.y : (fb ? fb[1] + fb[3] / 2 : 0);
+    const havePoint = (cur?.ok && Number.isFinite(cur.x) && Number.isFinite(cur.y)) || !!fb;
+    const app = String(cur?.app ?? '');
+    const title = String(cur?.title ?? '');
+    const file = path.join(os.tmpdir(), `jarvis-roi-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
+
+    if (process.platform === 'win32') {
+      const ps = [
+        'Add-Type -AssemblyName System.Windows.Forms,System.Drawing',
+        "Add-Type -Name D -Namespace JarvisRoi -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware();'",
+        '[JarvisRoi.D]::SetProcessDPIAware() | Out-Null',
+        '$sc = ([System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero).DpiX / 96.0)',
+        '$hasPt = ($env:JARVIS_ROI_HAS -eq "1")',
+        'if ($hasPt) { $pt = [System.Drawing.Point]::new([int]([double]$env:JARVIS_ROI_CX * $sc), [int]([double]$env:JARVIS_ROI_CY * $sc)) } else { $pt = [System.Windows.Forms.Cursor]::Position }',
+        '$scr = [System.Windows.Forms.Screen]::FromPoint($pt).Bounds',
+        '$w = [Math]::Min($scr.Width, [Math]::Max(200, [int]([double]$env:JARVIS_ROI_W * $sc)))',
+        '$h = [Math]::Min($scr.Height, [Math]::Max(150, [int]([double]$env:JARVIS_ROI_H * $sc)))',
+        '$rx = [Math]::Max($scr.Left, [Math]::Min($scr.Right - $w, [int]($pt.X - $w / 2)))',
+        '$ry = [Math]::Max($scr.Top, [Math]::Min($scr.Bottom - $h, [int]($pt.Y - $h / 2)))',
+        '$bmp = New-Object System.Drawing.Bitmap $w, $h',
+        '$g = [System.Drawing.Graphics]::FromImage($bmp)',
+        '$g.CopyFromScreen($rx, $ry, 0, 0, (New-Object System.Drawing.Size $w, $h))',
+        '$bmp.Save($env:JARVIS_ROI_FILE, [System.Drawing.Imaging.ImageFormat]::Png)',
+        '$g.Dispose(); $bmp.Dispose()',
+        'Write-Output ("{0} {1} {2} {3} {4} {5}" -f $pt.X, $pt.Y, $rx, $ry, $w, $h)',
+      ].join(';');
+      const r = await run('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], {
+        env: {
+          ...process.env,
+          JARVIS_ROI_HAS: havePoint ? '1' : '0',
+          JARVIS_ROI_CX: String(Math.round(cx)),
+          JARVIS_ROI_CY: String(Math.round(cy)),
+          JARVIS_ROI_W: String(rw),
+          JARVIS_ROI_H: String(rh),
+          JARVIS_ROI_FILE: file,
+        },
+      });
+      if (!r.err) {
+        const nums = r.stdout.trim().split(/\s+/).map(Number);
+        await fitImage(file).catch(() => null);
+        const meta = {
+          cursor: [nums[0] ?? cx, nums[1] ?? cy],
+          bounds: [nums[2] ?? 0, nums[3] ?? 0, nums[4] ?? rw, nums[5] ?? rh],
+          app,
+          title,
+        };
+        markUntrusted(`roi: ${app || 'screen'} ${title}`.trim());
+        return { content: [{ type: 'text', text: JSON.stringify(meta) }, await imageBlock(file, 'image/png')] };
+      }
+      await fs.unlink(file).catch(() => {});
+    } else if (process.platform === 'darwin' && havePoint) {
+      const rx = Math.round(cx - rw / 2);
+      const ry = Math.round(cy - rh / 2);
+      const r = await run('screencapture', ['-x', '-R', `${rx},${ry},${rw},${rh}`, file]);
+      if (!r.err) {
+        await fitImage(file).catch(() => null);
+        markUntrusted(`roi: ${app || 'screen'} ${title}`.trim());
+        return {
+          content: [
+            { type: 'text', text: JSON.stringify({ cursor: [cx, cy], bounds: [rx, ry, rw, rh], app, title }) },
+            await imageBlock(file, 'image/png'),
+          ],
+        };
+      }
+      await fs.unlink(file).catch(() => {});
+    }
+
+    if (HANDS) {
+      return handsShot(file.replace(/\.png$/, '.jpg'), 'front');
+    }
+    throw new Error('Cursor ROI screen capture is unavailable on this platform without the hands helper.');
+  }
 
   // The helper's screenshot: one window or app (even behind others), or the screen; shrunk by the helper itself.
   async function handsShot(file, t) {
@@ -1719,6 +1800,31 @@ A drawing stays until the user clears it or the window changes; your next drawin
           home: HOME,
         });
         return `Rolled back ${res.filePath} (${res.action}, snapshot ${res.id}).`;
+      },
+    },
+    {
+      name: 'zoom_cursor_region',
+      description: 'Capture a crisp high-resolution crop around the mouse cursor (or active window) so small code, terminal stack traces, and chart numbers stay razor sharp.',
+      parameters: z.object({
+        width: z.number().int().min(200).max(1600).optional(),
+        height: z.number().int().min(150).max(1200).optional(),
+      }),
+      execute: async ({ width = 720, height = 450 } = {}) => captureRoiAroundCursor({ width, height }),
+    },
+    {
+      name: 'read_clipboard',
+      description: 'Read plain text currently copied to the user\'s clipboard (API keys, Bearer tokens, and private keys are automatically redacted). Call only when the user refers to what they copied ("this", "my clipboard", "what I copied").',
+      parameters: z.object({
+        max_chars: z.number().int().min(100).max(12000).optional(),
+      }),
+      execute: async ({ max_chars = 4000 } = {}) => {
+        const r = await readClipboardText({ maxChars: max_chars, redactSecrets: true });
+        if (!r.text.trim()) return 'Clipboard is empty.';
+        markUntrusted(r.text.slice(0, 900));
+        const notes = [];
+        if (r.redacted) notes.push('secrets redacted');
+        if (r.truncated) notes.push(`truncated to ${r.text.length}/${r.length} chars`);
+        return `${notes.length ? `[Clipboard (${notes.join(', ')})]\n` : ''}${r.text}`;
       },
     },
     ...(jobs ? [{

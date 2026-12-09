@@ -39,6 +39,8 @@ import { saveCardImage } from './cardimage.mjs';
 import { cleanWakeName, wakeName } from './wakename.mjs';
 import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, LIVE_MODELS, liveModelOf, liveVoiceOf, setLiveModel, setLiveVoice, setVoiceMode, voiceModeOf } from './voicemode.mjs';
 import { CALL_STATES, CUT_IN, cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
+import { statusLabelForTool } from './hud.mjs';
+import { createEmbedder } from './embed.mjs';
 import { createAmbientGate } from './ambient.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
@@ -1860,6 +1862,7 @@ const pushVisionWindowNote = async (reason = '') => {
 const LIVE_CORE_TOOLS = new Set([
   'take_screenshot', 'list_windows', 'read_window', 'read_browser_page',
   'read_youtube', 'read_reddit', 'inspect_browser_errors', 'diagnose_system', 'rollback_fix',
+  'zoom_cursor_region', 'read_clipboard',
   'list_marks', 'act_on_mark', 'context_at_cursor',
   'focus_app', 'open', 'act_in_app',
   'web_search', 'web_fetch',
@@ -1868,16 +1871,24 @@ const LIVE_CORE_TOOLS = new Set([
   'send_agent', 'tell_agent', 'answer_agent', 'agent_report',
 ]);
 const liveVision = createLiveVision({
-  captureFrame: async () => {
+  captureFrame: async (_reason, { target = 'screen' } = {}) => {
     if (!HANDS_OK) return null;
     const file = path.join(os.tmpdir(), `livevision-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.jpg`);
     try {
-      const res = await hands('capture', file, 'screen', '768');
+      const res = target === 'front'
+        ? await hands('capture', file, 'front', '1024')
+        : await hands('capture', file, 'screen', '768');
       if (!res?.ok) return null;
       if (process.platform === 'darwin' && !res?.pixels?.length) await fitImage(file).catch(() => {});
       const data = await fs.readFile(file);
       return data?.length ? { data, mimeType: 'image/jpeg' } : null;
     } finally { fs.unlink(file).catch(() => {}); }
+  },
+  getActiveWindowBounds: () => frontBounds().catch(() => null),
+  getScreenBounds: async () => {
+    if (!HANDS_OK) return null;
+    const r = await hands('locate', 'screen').catch(() => null);
+    return r?.bounds ?? null;
   },
   pushImage: (data, mimeType, opts) => {
     liveCall.pushImage(data, mimeType, opts);
@@ -2173,6 +2184,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         toolNames.set(e.toolCallId, e.name);
         if (process.env.JARVIS_USAGE) { toolT.set(e.toolCallId, Date.now()); console.error(`[tool] ${e.name} ${JSON.stringify(e.args ?? {}).slice(0, 160)}`); }
         ui({ kind: 'agent', e: { type: 'tool', id: e.toolCallId, anim: anim(e.name, e.args ?? {}) } });
+        ui({ kind: 'earcon', cue: 'tool_start', label: statusLabelForTool(e.name) });
         if (activity.start(e.toolCallId, e.name, e.args ?? {})) panel();
       } else if (e.type === 'tool_call_end') {
         if (toolNames.get(e.toolCallId) === 'send_agent') { if (e.isError) release(); else { launched = true; hold = null; hatching = false; } }
@@ -2182,6 +2194,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         if (e.isError && toolNames.get(e.toolCallId) !== 'plan_steps') trail.error(typeof e.result === 'string' ? e.result : '');
         if (process.env.JARVIS_USAGE) console.error(`[tool_end] ${e.isError ? 'ERROR' : 'ok'} ${Date.now() - (toolT.get(e.toolCallId) ?? Date.now())}ms ${String(typeof e.result === 'string' ? e.result : JSON.stringify(e.result ?? '')).replace(/\s+/g, ' ').slice(0, 160)}`);
         ui({ kind: 'agent', e: { type: 'tool_end', id: e.toolCallId, isError: e.isError } });
+        ui({ kind: 'earcon', cue: e.isError ? 'tool_err' : 'tool_done', label: '' });
       }
       else if (e.type === 'server_tool_call' && (spoken?.flush(), releaseBeat(true), voice?.beat(), true)) { ui({ kind: 'agent', e: { type: 'tool', id: e.id, anim: anim('web_search', {}) } }); activity.start(e.id, 'web_search', {}); panel(); }
       else if (e.type === 'server_tool_result') { ui({ kind: 'agent', e: { type: 'tool_end', id: e.toolUseId ?? e.id, isError: false } }); activity.end(e.toolUseId ?? e.id, false); panel(); }
@@ -3893,6 +3906,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'panel_tinyfishkey' && typeof m.key === 'string') tinyfishKeyLogin({ given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('tinyfish key', e));
   else if (m.type === 'answer') { pending.get(m.id)?.(m.text ?? null); pending.delete(m.id); }
   else if (m.type === 'ui_ready') {
+    const memoryEmbedder = createEmbedder({
+      getApiKey: async () => (await voiceKey('gemini').catch(() => [null]))[0],
+      model: config.embeddingModel || 'gemini-embedding-001',
+      dims: 256,
+    });
+    storeMod.setMemoryEmbedder?.(memoryEmbedder);
+    setTimeout(() => { storeMod.backfillMemoryEmbeddings?.({ batchSize: 5 }).catch(() => {}); }, 2000).unref?.();
     retired.then((notes) => { if (notes.length) { retired = Promise.resolve([]); say(`${notes.join(' ')} Do it on the Model page in ${PANEL}.`, 'concerned'); } });
     ui({ kind: 'sound', on: config.sound });
     notchUi();

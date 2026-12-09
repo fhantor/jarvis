@@ -2,7 +2,7 @@
 // Writes are atomic (temp file, fsync, rename) and serialised per file, files are private (0600),
 // and a file that fails to parse is kept aside as *.corrupt-<time> instead of being overwritten.
 import { dataPaths, jarvisDir } from './datadir.mjs';
-import { BACKUP_SUFFIX, createMemDb, factsDigest } from './memdb.mjs';
+import { BACKUP_SUFFIX, backfillEmbeddings, createMemDb, factsDigest } from './memdb.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, renameSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -18,9 +18,12 @@ const KEEP_SESSIONS = 60;
 
 // Local SQLite memory is optional: it backs up memory.json before the first migration, and every JSON write stays
 // authoritative so sync and older versions keep working. Nothing here touches Second Brain _raw/ folders.
-let memoryDb = null, memoryDbPromise = null;
+let memoryDb = null, memoryDbPromise = null, memoryEmbedder = null;
 let pendingMemOps = 0, migratedOnce = false, reconciledOnce = false;
 const chains = new Map();
+
+/** Inject an optional async semantic embedder (`{ embed(text), dims }`); null uses local 64-dim FNV-1a only. */
+export const setMemoryEmbedder = (embedder) => { memoryEmbedder = embedder ?? null; };
 
 export const ensureMemDb = () => {
   if (!memoryDbPromise) {
@@ -576,12 +579,13 @@ export async function addFact(text, opts = {}) {
   const t = String(text).trim().replace(/\s+/g, ' ').slice(0, 240);
   const key = factKey(t);
   const same = key ? facts.find((f) => factKey(f.text) === key) : undefined;
+  const emb = memoryEmbedder ? await memoryEmbedder.embed(t).catch(() => null) : null;
   if (same) {
     same.updatedAt = Date.now();
     if (opts?.project !== undefined) same.project = String(opts.project);
     if (opts?.kind !== undefined) same.kind = String(opts.kind);
     const ok = await saveMemory();
-    if (ok && !memoryReadOnly) mirror((db) => db.upsertFact({ ...same, project: same.project ?? '', kind: same.kind ?? 'fact' }));
+    if (ok && !memoryReadOnly) mirror((db) => db.upsertFact({ ...same, project: same.project ?? '', kind: same.kind ?? 'fact', embedding: emb?.vec ?? null }));
     return same;
   }
   const f = { id: newId('f'), text: t, createdAt: Date.now() };
@@ -590,7 +594,7 @@ export async function addFact(text, opts = {}) {
   facts.push(f);
   if (facts.length > FACT_CAP) facts.splice(0, facts.length - FACT_CAP); // oldest go first
   const ok = await saveMemory();
-  if (ok && !memoryReadOnly) mirror((db) => db.upsertFact({ ...f, project: f.project ?? '', kind: f.kind ?? 'fact' }));
+  if (ok && !memoryReadOnly) mirror((db) => db.upsertFact({ ...f, project: f.project ?? '', kind: f.kind ?? 'fact', embedding: emb?.vec ?? null }));
   return f;
 }
 
@@ -675,12 +679,13 @@ export async function supersedeFact(oldId, text, opts = {}) {
   const facts = loadMemory().facts, i = facts.findIndex((f) => f.id === oldId);
   if (i < 0 || memoryReadOnly) return null;
   const t = String(text).trim().replace(/\s+/g, ' ').slice(0, 240);
+  const emb = memoryEmbedder ? await memoryEmbedder.embed(t).catch(() => null) : null;
   const fresh = { id: opts.id ?? newId('f'), text: t, createdAt: Date.now(), ...opts };
   const [old] = facts.splice(i, 1);
   facts.push(fresh);
   if (facts.length > FACT_CAP) facts.splice(0, facts.length - FACT_CAP);
   const ok = await saveMemory();
-  if (ok && !memoryReadOnly) mirror((db) => db.supersedeFact(oldId, fresh));
+  if (ok && !memoryReadOnly) mirror((db) => db.supersedeFact(oldId, { ...fresh, embedding: emb?.vec ?? null }));
   return { old, fact: fresh };
 }
 
@@ -736,6 +741,9 @@ export async function searchMemoryCandidates(query, opts = {}) {
   // Read the JSON again: a v2 written since loadMemory() must switch us off SQLite before any lookup.
   const disk = freshJsonFacts(), limit = Number(opts?.limit) || 20;
   if (memoryReadOnly) return pickFacts(query, limit);
+  const qStr = String(query ?? '').trim();
+  const emb = memoryEmbedder && qStr ? await memoryEmbedder.embed(qStr).catch(() => null) : null;
+  const searchOpts = emb?.vec ? { ...opts, queryVec: emb.vec } : opts;
   const rows = await withMemDb((db) => {
     if (disk.trusted) {
       // A digest catches additions, deletions and edits of text/project/kind even at equal fact counts.
@@ -743,15 +751,15 @@ export async function searchMemoryCandidates(query, opts = {}) {
         reconciledOnce = true;
         db.reconcileFacts(disk.facts); // make SQLite match authoritative memory.json before searching
       }
-      let out = db.searchHybrid(query, opts);
+      let out = db.searchHybrid(query, searchOpts);
       if ((!out || !out.length) && disk.facts.length) {
         db.reconcileFacts(disk.facts); // a crash may have lost the mirror entirely
-        out = db.searchHybrid(query, opts);
+        out = db.searchHybrid(query, searchOpts);
       }
       return out;
     }
     // Untrusted JSON: search the existing index as-is; never reconcile from an empty/unknown set.
-    const out = db.searchHybrid(query, opts);
+    const out = db.searchHybrid(query, searchOpts);
     return Array.isArray(out) && out.length ? out : preSqliteFacts(query, opts);
   });
   return Array.isArray(rows) && rows.length ? rows : pickFacts(query, limit);
@@ -764,6 +772,8 @@ export async function readTurnMemorySnapshot({ query = '', limit = 20, workspace
   if (memoryReadOnly) {
     return { stats: emptyStats, candidates: pickFacts(q, lim), handoff: null, episode: null };
   }
+  const emb = memoryEmbedder && q.trim() ? await memoryEmbedder.embed(q.trim()).catch(() => null) : null;
+  const searchOpts = emb?.vec ? { limit: lim, workspace, queryVec: emb.vec } : { limit: lim, workspace };
   const snap = await withMemDb((db) => {
     let candidates;
     if (disk.trusted) {
@@ -771,13 +781,13 @@ export async function readTurnMemorySnapshot({ query = '', limit = 20, workspace
         reconciledOnce = true;
         db.reconcileFacts(disk.facts);
       }
-      candidates = db.searchHybrid(q, { limit: lim, workspace });
+      candidates = db.searchHybrid(q, searchOpts);
       if ((!candidates || !candidates.length) && disk.facts.length) {
         db.reconcileFacts(disk.facts);
-        candidates = db.searchHybrid(q, { limit: lim, workspace });
+        candidates = db.searchHybrid(q, searchOpts);
       }
     } else {
-      const out = db.searchHybrid(q, { limit: lim, workspace });
+      const out = db.searchHybrid(q, searchOpts);
       candidates = Array.isArray(out) && out.length ? out : preSqliteFacts(q, { limit: lim, workspace });
     }
     const handoff = db.latestHandoff({ sessionId, workspace }) ?? null;
@@ -812,6 +822,10 @@ export async function latestHandoff(sessionId = null, workspace = null) {
 }
 export async function memoryStats() {
   return (await withMemDb((db) => db.stats())) ?? { sqlite: false, dbPath: null, activeFacts: 0, supersededFacts: 0, episodes: 0, handoffs: 0, migratedBackup: null };
+}
+export async function backfillMemoryEmbeddings({ batchSize = 5 } = {}) {
+  if (memoryReadOnly || !memoryEmbedder) return { updated: 0, checked: 0 };
+  return (await withMemDb((db) => backfillEmbeddings(db, memoryEmbedder, { batchSize }))) ?? { updated: 0, checked: 0 };
 }
 export async function closeMemDb() {
   await flushWrites(); // let queued mirrors finish and release the file before dropping the handle
