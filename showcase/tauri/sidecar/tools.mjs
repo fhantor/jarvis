@@ -14,7 +14,10 @@ import { createSom } from './som.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
-import { addCommitment, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
+import { addCommitment, DIR as STORE_DIR, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
+import { readReddit, readYouTube } from './research.mjs';
+import { diagnoseSystem } from './doctor.mjs';
+import { listSnapshots, rollbackSnapshot, snapshotFile } from './undo.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { createWindowWatcher } from './windowwatch.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
@@ -22,7 +25,7 @@ import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkil
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
  *  beat and stays free (livebrain.mjs). */
-export const SLOW_TOOLS = new Set(['web_search', 'web_fetch', 'see_photo', 'take_screenshot', 'read_window', 'act_in_app', 'read_browser_page', 'focus_app', 'run_command', 'search_files', 'list_windows']);
+export const SLOW_TOOLS = new Set(['web_search', 'web_fetch', 'see_photo', 'take_screenshot', 'read_window', 'act_in_app', 'read_browser_page', 'focus_app', 'run_command', 'search_files', 'list_windows', 'read_youtube', 'read_reddit', 'diagnose_system']);
 
 const HOME = os.homedir();
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
@@ -271,7 +274,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, tinyfishKey = () => null, searchProvider = () => 'auto', pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, decision = null, som = null, browserBridge = null, clickConfidence = () => 0.75, postClickVerify = () => false }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, tinyfishKey = () => null, searchProvider = () => 'auto', pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, decision = null, som = null, browserBridge = null, clickConfidence = () => 0.75, postClickVerify = () => false, dataDir = STORE_DIR }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -1240,6 +1243,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         const f = allowed(v);
         if (v.level === ASK && !(await confirm(v.reason, ctx))) throw new Error(`${userName} said no, so I didn't write ${p}.`);
         await gateAction('write_file', { path: p, content }, ctx, /_raw\//.test(String(p).replace(/\\/g, '/')));
+        await snapshotFile(f, { reason: 'write_file', dataDir }).catch(() => null);
         await fs.mkdir(path.dirname(f), { recursive: true });
         await fs.writeFile(f, content);
         return `Wrote ${content.length} characters to ${f}.`;
@@ -1591,6 +1595,131 @@ A drawing stays until the user clears it or the window changes; your next drawin
       name: 'list_commitments', description: "List the open commitments you're keeping track of.",
       parameters: z.object({}),
       execute: async () => commitmentsText() || 'Nothing open.',
+    },
+    {
+      name: 'read_youtube',
+      description: 'Read a YouTube video\'s metadata, chapters, and timestamped transcript directly (much faster and cleaner than scrolling the page). Pass url (or video ID); omit url to automatically inspect an open YouTube tab.',
+      parameters: z.object({ url: z.string().optional(), lang: z.string().max(16).optional() }),
+      execute: async ({ url, lang = 'en' }) => {
+        let targetUrl = String(url ?? '').trim();
+        if (!targetUrl) {
+          const tabs = browserBridge ? await browserBridge.listTabs().catch(() => null) : null;
+          targetUrl = tabs?.find((t) => /(youtube\.com|youtu\.be)/i.test(String(t?.url ?? '')))?.url ?? '';
+          if (!targetUrl) {
+            const front = await frontNow().catch(() => null);
+            if (front?.url && /(youtube\.com|youtu\.be)/i.test(front.url)) targetUrl = front.url;
+          }
+        }
+        if (!targetUrl) return 'No active YouTube tab detected. Please provide the YouTube video URL or ID.';
+        const r = await readYouTube(targetUrl, { lang, guardUrl: guardFetch });
+        if (r.transcript) markUntrusted(r.transcript.slice(0, 900));
+        const head = [
+          `Title: ${r.title}`,
+          `Channel: ${r.author} | Duration: ${r.durationSec}s | Captions: ${r.language ?? 'none'} | URL: ${r.url}`,
+          r.chapters?.length ? `Chapters:\n${r.chapters.map((c) => `  ${c.time} ${c.title}`).join('\n')}` : '',
+          r.transcript ? `\nTranscript${r.truncated ? ' (truncated)' : ''}:\n${r.transcript}` : '\nNo captions track available for this video.',
+        ].filter(Boolean).join('\n');
+        return clip(head, 20_000);
+      },
+    },
+    {
+      name: 'read_reddit',
+      description: 'Read a Reddit thread\'s post content and top comment consensus tree directly without scrolling. Pass url; omit url to automatically inspect an open Reddit tab.',
+      parameters: z.object({ url: z.string().optional(), max_comments: z.number().int().min(1).max(80).optional() }),
+      execute: async ({ url, max_comments = 40 }) => {
+        let targetUrl = String(url ?? '').trim();
+        if (!targetUrl) {
+          const tabs = browserBridge ? await browserBridge.listTabs().catch(() => null) : null;
+          targetUrl = tabs?.find((t) => /(reddit\.com|redd\.it)/i.test(String(t?.url ?? '')))?.url ?? '';
+          if (!targetUrl) {
+            const front = await frontNow().catch(() => null);
+            if (front?.url && /(reddit\.com|redd\.it)/i.test(front.url)) targetUrl = front.url;
+          }
+        }
+        if (!targetUrl) return 'No active Reddit tab detected. Please provide a Reddit thread URL.';
+        const r = await readReddit(targetUrl, { maxComments: max_comments, guardUrl: guardFetch });
+        markUntrusted(r.formatted.slice(0, 900));
+        return clip(r.formatted, 18_000);
+      },
+    },
+    {
+      name: 'inspect_browser_errors',
+      description: 'Inspect captured browser DevTools console errors, uncaught exceptions, and 4xx/5xx network failures on the active CDP tab.',
+      parameters: z.object({
+        limit: z.number().int().min(1).max(80).optional(),
+        include_warnings: z.boolean().optional(),
+        clear: z.boolean().optional(),
+      }),
+      execute: async ({ limit = 25, include_warnings = false, clear = false } = {}) => {
+        if (!browserBridge) return 'Browser CDP bridge is not available.';
+        const res = await browserBridge.inspectErrors({ limit, includeWarnings: include_warnings, clear });
+        if (!res) return 'No active browser CDP tab found (CDP debugging port is not listening or no allowed page is open).';
+        if (!res.errors.length) {
+          return `No browser errors captured on "${res.tab?.title || '(untitled)'}" (${res.tab?.url || 'unknown'}). Listeners are now armed for new errors.`;
+        }
+        const summary = res.errors.map((e, i) => {
+          const loc = [e.url, e.line != null ? `L${e.line}` : ''].filter(Boolean).join(':');
+          const detail = e.kind === 'network'
+            ? `${e.method || 'HTTP'} ${e.status} ${e.url ?? ''}`
+            : e.kind === 'network_fail'
+              ? `${e.type ?? 'request'} failed: ${e.errorText ?? ''}`
+              : `${e.text ?? ''}${loc ? ` (${loc})` : ''}`;
+          return `${i + 1}. [${e.kind}/${e.level}] ${detail}`;
+        }).join('\n');
+        markUntrusted(summary.slice(0, 900));
+        return clip(`Browser DevTools events on "${res.tab?.title || '(untitled)'}" (${res.tab?.url || ''}):\n${summary}`, 12_000);
+      },
+    },
+    {
+      name: 'diagnose_system',
+      description: 'Read-only system and developer diagnostics: inspect what listens on a port (`port`), tail a log file safely (`logs`), read recent Windows Application/System error events (`events`), or snapshot RAM/CPU resource hogs (`resources`).',
+      parameters: z.object({
+        mode: z.enum(['port', 'logs', 'events', 'resources']),
+        port: z.number().int().min(1).max(65535).optional(),
+        log_path: z.string().optional(),
+        lines: z.number().int().min(1).max(200).optional(),
+        hours: z.number().int().min(1).max(168).optional(),
+      }),
+      execute: async ({ mode, port, log_path, lines, hours }) => {
+        const logPath = log_path ? at(log_path) : undefined;
+        const r = await diagnoseSystem({ mode, port, logPath, lines, hours, safety: { checkRead }, home: HOME });
+        if (mode === 'logs' && /_raw\//.test(String(r.path ?? '').replace(/\\/g, '/'))) {
+          markUntrusted(String(r.text ?? '').slice(0, 900));
+        }
+        return clip(JSON.stringify(r, null, 2), 12_000);
+      },
+    },
+    {
+      name: 'rollback_fix',
+      description: 'List recent automatic pre-edit file snapshots (`action: "list"`) or safely roll back a file edit (`action: "rollback"`, optional snapshot `id`, defaults to `"latest"`). Always asks the user before restoring or deleting a file.',
+      parameters: z.object({
+        action: z.enum(['list', 'rollback']).optional(),
+        id: z.string().optional(),
+      }),
+      executionMode: 'sequential',
+      execute: async ({ action = 'rollback', id }, ctx) => {
+        const snaps = await listSnapshots({ limit: 30, dataDir });
+        if (action === 'list') {
+          if (!snaps.length) return 'No automatic file snapshots are saved yet.';
+          return snaps.slice(0, 10).map((s) => `${s.id} | ${s.existed ? 'existed' : 'new-file'} | ${s.filePath}${s.rolledBackAt ? ' [rolled back]' : ''}`).join('\n');
+        }
+        if (!allowActions()) throw new Error(actionsOff);
+        if (!snaps.length) throw new Error('No file snapshots available to roll back.');
+        const target = id && id !== 'latest' ? snaps.find((s) => s.id === id) : snaps[0];
+        if (!target) throw new Error(`Snapshot "${id}" not found.`);
+        const v = checkWrite(target.filePath, HOME, { exists: true, own, readOnly: readOnly() });
+        allowed(v);
+        if (!(await confirm(`Roll back ${target.filePath} (${target.existed ? 'restore pre-edit backup' : 'delete newly created file'})?`, ctx))) {
+          throw new Error(`${userName} said no, so I didn't roll back ${target.filePath}.`);
+        }
+        await gateAction('rollback_fix', { id: target.id, path: target.filePath }, ctx, true);
+        const res = await rollbackSnapshot(target.id, {
+          dataDir,
+          safety: { checkWrite: (fp) => checkWrite(fp, HOME, { exists: true, own, readOnly: readOnly() }) },
+          home: HOME,
+        });
+        return `Rolled back ${res.filePath} (${res.action}, snapshot ${res.id}).`;
+      },
     },
     ...(jobs ? [{
       name: 'schedule_job',

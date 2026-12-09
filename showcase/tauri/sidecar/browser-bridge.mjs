@@ -99,11 +99,63 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
   const get = fetchImpl || ((...a) => fetch(...a));
   const WS = WebSocketImpl || (() => WebSocket);
   const portOf = () => Number(port ?? process.env.JARVIS_CDP_PORT ?? DEFAULT_CDP_PORT) || DEFAULT_CDP_PORT;
+  const MAX_DEVTOOLS_EVENTS = 80;
   let socket = null, pending = new Map(), seq = 0, closed = false, disposed = false, selectorsById = new Map(), connectedTarget = null;
+  let devtoolsEvents = [], devtoolsEnabled = false;
+  function pushDevtoolsEvent(ev) {
+    devtoolsEvents.push({ ts: now(), ...ev });
+    if (devtoolsEvents.length > MAX_DEVTOOLS_EVENTS) {
+      devtoolsEvents.splice(0, devtoolsEvents.length - MAX_DEVTOOLS_EVENTS);
+    }
+  }
+  function handleDevtoolsEvent(m) {
+    const p = m.params ?? {};
+    if (m.method === 'Runtime.consoleAPICalled') {
+      if (p.type === 'error' || p.type === 'warning') {
+        pushDevtoolsEvent({
+          kind: 'console',
+          level: p.type,
+          text: (p.args ?? []).map((a) => a?.value ?? a?.description ?? '').join(' ').slice(0, 400),
+          url: p.stackTrace?.callFrames?.[0]?.url,
+          line: p.stackTrace?.callFrames?.[0]?.lineNumber,
+        });
+      }
+    } else if (m.method === 'Runtime.exceptionThrown') {
+      const d = p.exceptionDetails ?? {};
+      pushDevtoolsEvent({
+        kind: 'exception',
+        level: 'error',
+        text: String(d.exception?.description || d.text || '').slice(0, 500),
+        url: d.url,
+        line: d.lineNumber,
+      });
+    } else if (m.method === 'Log.entryAdded') {
+      const e = p.entry ?? {};
+      if (e.level === 'error' || e.level === 'warning') {
+        pushDevtoolsEvent({ kind: 'log', level: e.level, text: String(e.text ?? '').slice(0, 400), url: e.url });
+      }
+    } else if (m.method === 'Network.responseReceived') {
+      const r = p.response ?? {};
+      if (Number(r.status) >= 400) {
+        pushDevtoolsEvent({
+          kind: 'network',
+          level: 'error',
+          status: Number(r.status),
+          url: r.url,
+          method: r.requestHeaders?.[':method'] || '',
+        });
+      }
+    } else if (m.method === 'Network.loadingFailed') {
+      if (!p.canceled) {
+        pushDevtoolsEvent({ kind: 'network_fail', level: 'error', errorText: p.errorText, type: p.type });
+      }
+    }
+  }
 
   const targetsUrl = () => `${cdpBase(portOf())}/json/list`;
   const drop = () => {
     const old = socket; socket = null; connectedTarget = null;
+    devtoolsEvents = []; devtoolsEnabled = false;
     for (const p of pending.values()) p.reject(Object.assign(new Error('CDP bridge closed'), { name: 'AbortError' }));
     pending = new Map();
     try { old?.close?.(); } catch { /* already gone */ }
@@ -147,7 +199,10 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
       ws.onmessage = (ev) => {
         if (ws !== socket) return;
         let m; try { m = JSON.parse(ev.data); } catch { return; }
-        if (m.id == null) return; // events are not replies
+        if (m.id == null) {
+          if (m.method) handleDevtoolsEvent(m);
+          return; // events are not replies
+        }
         const p = pending.get(m.id);
         if (!p) return;
         pending.delete(m.id);
@@ -494,6 +549,28 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     return { ok: true, id: tab.id, title: tab.title, url: tab.url };
   }
 
+  async function enableDevtools() {
+    if (devtoolsEnabled) return true;
+    await Promise.all([
+      send('Runtime.enable').catch(() => null),
+      send('Log.enable').catch(() => null),
+      send('Network.enable').catch(() => null),
+    ]);
+    devtoolsEnabled = true;
+    return true;
+  }
+
+  async function inspectErrors({ limit = 25, includeWarnings = false, clear = false } = {}) {
+    if (!(await ensure())) return null;
+    await enableDevtools();
+    const tab = { title: connectedTarget?.title ?? '', url: connectedTarget?.url ?? '' };
+    const cap = Math.min(Math.max(1, Number(limit) || 25), MAX_DEVTOOLS_EVENTS);
+    const filtered = includeWarnings ? devtoolsEvents : devtoolsEvents.filter((e) => e.level !== 'warning');
+    const errors = filtered.slice(-cap);
+    if (clear === true) devtoolsEvents = [];
+    return { ok: true, tab, count: errors.length, errors };
+  }
+
   // A stalled/closed socket rejects in-flight CDP calls; public methods stay null-returning so list_marks and
   // act_on_mark can fall back to UIA/OCR without special-casing a transport error.
   const guarded = (fn) => async (...args) => { try { return await fn(...args); } catch { return null; } };
@@ -501,6 +578,7 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     port: portOf, targets, interactive: guarded(interactive), click: guarded(click), focus: guarded(focus),
     type: guarded(type), fill: guarded(fill), choose: guarded(choose),
     readPage: guarded(readPage), scroll: guarded(scroll), listTabs: guarded(listTabs), switchTab: guarded(switchTab), closeTab: guarded(closeTab),
+    inspectErrors: guarded(inspectErrors),
     close,
     /** Drop the socket and use the (possibly changed) port again, without retiring the bridge. */
     reset: () => { drop(); closed = false; disposed = false; selectorsById = new Map(); },

@@ -342,3 +342,53 @@ console.log('CDP target/URL safety tests: passed');
   bc.close();
 }
 console.log('CDP timeout/close tests: passed');
+
+// Step 2: DevTools error inspector ring buffer (console errors/warnings, exceptions, 5xx network failures).
+{
+  class DevtoolsWS extends FakeWS {
+    emitEvent(method, params) {
+      this.onmessage?.({ data: JSON.stringify({ method, params }) });
+    }
+  }
+  const bd = createBrowserBridge({ port: 9222, fetchImpl: mockFetch(TARGETS), WebSocketImpl: DevtoolsWS });
+  const initial = await bd.inspectErrors();
+  assert.equal(initial.ok, true);
+  assert.equal(initial.tab.url, 'https://example.org/cards');
+  assert.equal(initial.count, 0);
+
+  const ws = sockets.at(-1);
+  const enabled = ws.sent.map((m) => m.method);
+  assert.ok(enabled.includes('Runtime.enable') && enabled.includes('Log.enable') && enabled.includes('Network.enable'), 'inspectErrors enables Runtime/Log/Network');
+
+  ws.emitEvent('Runtime.consoleAPICalled', {
+    type: 'warning',
+    args: [{ value: 'Deprecated API' }],
+    stackTrace: { callFrames: [{ url: 'https://example.org/app.js', lineNumber: 12 }] },
+  });
+  ws.emitEvent('Runtime.consoleAPICalled', {
+    type: 'error',
+    args: [{ value: 'Uncaught' }, { description: 'TypeError: boom' }],
+    stackTrace: { callFrames: [{ url: 'https://example.org/app.js', lineNumber: 42 }] },
+  });
+  ws.emitEvent('Runtime.exceptionThrown', {
+    exceptionDetails: { text: 'ReferenceError', exception: { description: 'ReferenceError: x is not defined' }, url: 'https://example.org/app.js', lineNumber: 99 },
+  });
+  ws.emitEvent('Network.responseReceived', {
+    response: { status: 500, url: 'https://example.org/api/save', requestHeaders: { ':method': 'POST' } },
+  });
+
+  const errorsOnly = await bd.inspectErrors();
+  assert.equal(errorsOnly.count, 3, 'warnings excluded by default');
+  assert.deepEqual(errorsOnly.errors.map((e) => e.kind), ['console', 'exception', 'network']);
+  assert.equal(errorsOnly.errors[2].status, 500);
+  assert.equal(errorsOnly.errors[2].method, 'POST');
+
+  const withWarnings = await bd.inspectErrors({ includeWarnings: true, clear: true });
+  assert.equal(withWarnings.count, 4, 'warnings included when includeWarnings: true');
+  assert.equal(withWarnings.errors[0].level, 'warning');
+
+  const afterClear = await bd.inspectErrors({ includeWarnings: true });
+  assert.equal(afterClear.count, 0, 'clear: true empties the ring buffer');
+  bd.close();
+}
+console.log('CDP DevTools error inspector tests: passed');

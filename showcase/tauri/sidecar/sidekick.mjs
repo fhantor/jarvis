@@ -1859,6 +1859,7 @@ const pushVisionWindowNote = async (reason = '') => {
 };
 const LIVE_CORE_TOOLS = new Set([
   'take_screenshot', 'list_windows', 'read_window', 'read_browser_page',
+  'read_youtube', 'read_reddit', 'inspect_browser_errors', 'diagnose_system', 'rollback_fix',
   'list_marks', 'act_on_mark', 'context_at_cursor',
   'focus_app', 'open', 'act_in_app',
   'web_search', 'web_fetch',
