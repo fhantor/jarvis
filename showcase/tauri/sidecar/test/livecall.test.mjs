@@ -450,8 +450,9 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   // Live mode starts the helper even with Classic talking off (macOS: the only helper with a Live mic).
   assert.match(src, /const liveTalk = \(\) => VOICE_OK && voiceModeOf\(config\) === 'live';/);
   assert.match(src, /type: 'voice_config', enabled: VOICE_OK && \(liveTalk\(\) \|\| \(config\.voice && \(voiceReady\(\) \|\| cloudStt\)\)\),/);
-  // One source for the helper's live mode: voice_config. A restarted helper is sent the whole config again.
-  assert.match(src, /m\.type === 'voice_ready'\) \{[^\n]*voiceConfig\(\);/);
+  // One source for the helper's live mode: voice_config. A restarted helper is sent the whole config again (its
+  // ready frame may now be multi-line because it also carries audio capabilities).
+  assert.match(src, /m\.type === 'voice_ready'\) \{[\s\S]{0,300}voiceConfig\(\);/);
   assert.doesNotMatch(src, /type: 'live_mode'/);
   const rust = fs.readFileSync(new URL('../../src-tauri/src/main.rs', import.meta.url), 'utf8');
   assert.doesNotMatch(rust, /Some\("live_mode"\)/, 'Rust has no separate live_mode message');

@@ -12,16 +12,28 @@ const usageOf = (usage = {}) => ({
   cacheReadTokens: Number(usage.cacheRead ?? usage.cacheReadTokens ?? usage.prompt_cache_hit_tokens) || 0,
   cacheWriteTokens: Number(usage.cacheWrite ?? usage.cacheWriteTokens ?? usage.prompt_cache_miss_tokens) || 0,
 });
-// DeepSeek reports prompt-cache numbers in snake_case; our own providers report camelCase. Normalise both here so the
-// cost telemetry (and the 50x cache-hit discount) is visible no matter which provider served the turn.
+// DeepSeek reports prompt-cache numbers in snake_case with prompt_tokens INCLUSIVE of cached tokens; Anthropic and
+// gg-agent report camelCase with inputTokens EXCLUSIVE of cacheRead/cacheWrite. Normalise both, clamp the hit rate to
+// [0,1] (the exclusive form used to divide hit by uncached input and report 900%), and carry output tokens through.
 export function extractCacheMetrics(usage = {}) {
-  const hit = Number(usage.prompt_cache_hit_tokens ?? usage.cacheRead ?? 0);
-  const miss = Number(usage.prompt_cache_miss_tokens ?? usage.cacheWrite ?? 0);
-  const totalPrompt = Number(usage.prompt_tokens ?? usage.input ?? usage.inputTokens ?? (hit + miss));
-  const hitRate = totalPrompt > 0 ? Number((hit / totalPrompt).toFixed(3)) : 0;
-  return { hit, miss, totalPrompt, hitRate };
+  const hit = Math.max(0, Number(usage.prompt_cache_hit_tokens ?? usage.cacheRead ?? 0) || 0);
+  const miss = Math.max(0, Number(usage.prompt_cache_miss_tokens ?? usage.cacheWrite ?? 0) || 0);
+  const out = Math.max(0, Number(usage.completion_tokens ?? usage.output ?? usage.outputTokens ?? 0) || 0);
+
+  let totalPrompt;
+  if (usage.prompt_tokens != null) {
+    totalPrompt = Math.max(0, Number(usage.prompt_tokens) || 0);
+  } else {
+    const rawIn = Math.max(0, Number(usage.input ?? usage.inputTokens ?? 0) || 0);
+    totalPrompt = Math.max(rawIn + hit + miss, hit + miss);
+  }
+
+  const uncachedIn = Math.max(0, totalPrompt - hit - miss);
+  const rawRate = totalPrompt > 0 ? hit / totalPrompt : 0;
+  const hitRate = Number(Math.min(1, Math.max(0, rawRate)).toFixed(3));
+  return { hit, miss, uncachedIn, totalPrompt, outputTokens: out, hitRate };
 }
-const EMPTY_CACHE_METRICS = Object.freeze({ hit: 0, miss: 0, totalPrompt: 0, hitRate: 0 });
+const EMPTY_CACHE_METRICS = Object.freeze({ hit: 0, miss: 0, uncachedIn: 0, totalPrompt: 0, outputTokens: 0, hitRate: 0 });
 // Deterministic tool order is part of the cacheable prefix: a reordered tools array would bust the provider prompt
 // cache even with an identical system message. Sorted defensively here so no caller can drift.
 const canonicalTools = (tools) => (Array.isArray(tools) ? [...tools] : [])
@@ -60,7 +72,7 @@ export function createCortexAdapter({
     return metrics;
   };
   const logCacheTurn = (metrics) => {
-    log('cortex_cache', { ...metrics, sessionHitRate: cacheStats().hitRate });
+    log('cortex_cache', { hit: metrics.hit, miss: metrics.miss, uncachedIn: metrics.uncachedIn, totalPrompt: metrics.totalPrompt, outputTokens: metrics.outputTokens, hitRate: metrics.hitRate, sessionHitRate: cacheStats().hitRate });
     return metrics;
   };
 

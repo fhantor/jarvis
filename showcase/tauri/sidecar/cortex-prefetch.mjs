@@ -45,6 +45,21 @@ function isTopicShift(prev, next) {
   return overlap === 0 && nWords.length >= 3;
 }
 
+// Tool results come in several shapes (plain string, gg-agent {content:[...]} parts, {text}, or arbitrary objects).
+// String(data) turned the parts form into "[object Object]", so extract the readable text before caching it.
+function extractToolText(data) {
+  if (data == null) return '';
+  if (typeof data === 'string') return data;
+  if (Array.isArray(data?.content)) {
+    return data.content
+      .map((p) => (typeof p === 'string' ? p : p?.text ?? ''))
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (typeof data?.text === 'string') return data.text;
+  try { return JSON.stringify(data); } catch { return String(data); }
+}
+
 export function createHeartbeatPrefetch({
   execReadOnlyTool,
   debounceMs = 350,
@@ -65,7 +80,8 @@ export function createHeartbeatPrefetch({
   function onInterimTranscript(text) {
     const clean = String(text || '').trim();
     if (!clean || clean === lastTranscript) return;
-    if (isTopicShift(lastTranscript, clean)) cancelPending();
+    // A subject change makes the cached evidence stale, not just the in-flight read: drop the whole cache too.
+    if (isTopicShift(lastTranscript, clean)) { cancelPending(); ragCache.clear(); }
     lastTranscript = clean;
 
     const plan = inferReadOnlyPlan(clean);
@@ -85,8 +101,9 @@ export function createHeartbeatPrefetch({
         if (existing && Date.now() - existing.at < ttlMs) continue;
         try {
           const data = await execReadOnlyTool(step.tool, step.args, { signal: ac.signal });
-          if (!ac.signal.aborted && data != null) {
-            ragCache.set(key, { data: String(data).slice(0, 2500), at: Date.now() });
+          const text = extractToolText(data);
+          if (!ac.signal.aborted && text) {
+            ragCache.set(key, { data: text.slice(0, 2500), at: Date.now() });
             if (ragCache.size > maxCacheEntries) {
               const oldestKey = ragCache.keys().next().value;
               ragCache.delete(oldestKey);
@@ -96,6 +113,7 @@ export function createHeartbeatPrefetch({
       }
       if (activeAbort === ac) activeAbort = null;
     }, Math.max(0, Number(debounceMs) || 0));
+    timer.unref?.();
   }
 
   function consumeFreshContext() {

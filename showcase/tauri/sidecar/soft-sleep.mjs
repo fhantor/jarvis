@@ -101,7 +101,9 @@ export function createSoftSleep({
     let maySleep = true;
     try { maySleep = !!canSleep(); } catch { maySleep = false; }
     if (!maySleep) {
-      arm();
+      // Sleep blocked: retry on a bounded, unref'd timer; the normal remaining-idle delay would be 0 ms once the call
+      // is older than idleMs and would spin the event loop.
+      arm(Math.max(1, Math.min(idle, 250)));
       return false;
     }
     clearTimer();

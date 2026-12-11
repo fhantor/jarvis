@@ -452,16 +452,17 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     /** Wake a Soft Sleep call in place (true when it was asleep); never hangs up. */
     wake() { return wake(); },
     /**
-     * Their turn ended (local hybrid VAD / Smart Turn): wake a sleeping call and ask Gemini to start answering now.
-     * Debounced to at most one control frame per ~300 ms so VAD transitions cannot flood the socket. True when sent.
+     * Their turn ended (local VAD / Smart Turn): ask Gemini to start answering now. Guarded so only a user actually
+     * speaking in an ACTIVE call can end its audio stream — a muted call, a tool turn (Acting), Jarvis speaking
+     * (`speechId`), or a Soft Sleep call must never be woken by room noise. Debounced to one frame per ~300 ms.
+     * Returns the brain's Boolean answer (`false` while the brain has no stream-end support).
      */
-    turnEnd() {
-      if (!brain) return false;
-      if (softSleep.isSleeping) wake('turn_end');
+    turnEnd({ source = 'silero_vad', score = null, silenceMs = 0 } = {}) {
+      if (!brain || micMuted || callState !== CALL_STATES.ACTIVE || speechId) return false;
+      if (softSleep.isSleeping) return false;
       if (now() - lastStreamEndAt < 300) return false;
-      if (typeof brain.sendAudioStreamEnd !== 'function') return false;
       lastStreamEndAt = now();
-      try { brain.sendAudioStreamEnd(); return true; } catch (err) {
+      try { return Boolean(brain.sendAudioStreamEnd?.({ source, score, silenceMs })); } catch (err) {
         log('live_stream_end', { error: String(err?.message ?? err).slice(0, 120) });
         return false;
       }

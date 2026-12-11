@@ -10,12 +10,11 @@ const BD_OFFSET_MS = 6 * 3600_000; // Bangladesh is UTC+6 year-round (no DST)
 export function isBangladeshOffPeak(date = new Date()) {
   const d = date instanceof Date ? date : new Date(date);
   if (!Number.isFinite(d.getTime())) return false;
-  // Same arithmetic as the work order: normalise the host timezone, then read the UTC+6 wall clock.
-  const utcMs = d.getTime() + d.getTimezoneOffset() * 60_000;
-  const bd = new Date(utcMs + BD_OFFSET_MS);
-  const day = bd.getDay(); // 0 = Sun, 6 = Sat
+  // Pure UTC arithmetic: Bangladesh is UTC+6 with no DST, so host timezone/DST changes can never shift the window.
+  const bd = new Date(d.getTime() + BD_OFFSET_MS);
+  const day = bd.getUTCDay(); // 0 = Sun, 6 = Sat
   if (day === 0 || day === 6) return true;
-  const hour = bd.getHours();
+  const hour = bd.getUTCHours();
   return hour >= 16 || hour < 7 || (hour >= 10 && hour < 12);
 }
 

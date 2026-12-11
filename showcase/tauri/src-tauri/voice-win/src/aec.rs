@@ -437,3 +437,120 @@ mod tests {
         assert!(rms(&soft_out) > rms(&soft) * 0.4, "soft speech must remain audible after loud speech: {}", rms(&soft_out));
     }
 }
+
+// --------------------------------------------------------------------------------------------------------------
+// Phase 1B capability layer: which echo-cancellation mode a call reports, plus headphone detection. The shipped
+// cancellation is still the pure-Rust pipeline above (no AEC3 crate is added: none is cross-platform/useful here).
+// --------------------------------------------------------------------------------------------------------------
+
+/// One 10 ms frame at 16 kHz, the unit the full-duplex audio path works in.
+#[allow(dead_code)] // scaffolding: the full-duplex capture loop reads it once the AEC3 path lands
+pub const FRAME_SAMPLES_16K: usize = 160;
+
+/// The echo-cancellation signal path a call asked for. `Aec3` is a capability flag, not a linked crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AecMode {
+    Aec3,
+    EchoGate,
+}
+
+/// Chooses the echo-cancellation mode for one call and passes 10 ms mic frames through. This is the thin capability
+/// layer the audio-caps line is built from; the actual filtering happens in [`DspPipeline`].
+#[allow(dead_code)] // scaffolding: the caps line and the future AEC3 signal path read this
+pub struct AecProcessor {
+    mode: AecMode,
+    headphone_active: bool,
+}
+
+#[allow(dead_code)]
+impl AecProcessor {
+    /// AEC3 only when the `aec3` feature is compiled in AND the call asked for it; every other build/call falls back
+    /// to the echo gate (the pre-Phase-1B behaviour), so a default build can never change its signal path.
+    pub fn new(prefer_aec3: bool) -> Self {
+        let mode = if cfg!(feature = "aec3") && prefer_aec3 { AecMode::Aec3 } else { AecMode::EchoGate };
+        Self { mode, headphone_active: false }
+    }
+
+    pub fn mode(&self) -> AecMode {
+        self.mode
+    }
+
+    /// Headphones mean there is no acoustic echo path to cancel: loopback can idle and the mic is passed through raw.
+    pub fn set_headphone_active(&mut self, active: bool) {
+        self.headphone_active = active;
+    }
+
+    pub fn headphone_active(&self) -> bool {
+        self.headphone_active
+    }
+
+    /// One frame in, one out. With headphones, in EchoGate mode, or when the far-end reference is shorter than the mic
+    /// frame there is nothing trustworthy to subtract, so the mic is copied through unchanged.
+    pub fn process_frame(&self, render_ref: &[f32], mic_in: &[f32], out: &mut [f32]) {
+        let n = mic_in.len().min(out.len());
+        if self.headphone_active || self.mode == AecMode::EchoGate || render_ref.len() < n {
+            out[..n].copy_from_slice(&mic_in[..n]);
+            return;
+        }
+        // AEC3 crate hook lives here. No AEC3 crate is linked (none is cross-platform/useful here): the shipped echo
+        // cancellation remains the pure-Rust DspPipeline in this module, so this path still passes the frame through.
+        out[..n].copy_from_slice(&mic_in[..n]);
+    }
+}
+
+/// Case-insensitive speaker-name heuristic: with these on, the loopback reference is an echo of nothing and AEC can
+/// idle. Deliberately simple: no device enumeration is added for this (that would need more platform code).
+#[allow(dead_code)] // headphone auto-detection hook (see set_duplex's TODO)
+pub fn looks_like_headphones(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["headphone", "headset", "airpods", "buds"].iter().any(|word| n.contains(word))
+}
+
+#[cfg(test)]
+mod processor_tests {
+    use super::*;
+
+    #[test]
+    fn aec_processor_without_preferring_aec3_falls_back_to_echo_gate_and_passes_frames_through() {
+        let processor = AecProcessor::new(false);
+        assert_eq!(processor.mode(), AecMode::EchoGate, "no preference always falls back to the echo gate");
+        let mic: Vec<f32> = (0..FRAME_SAMPLES_16K).map(|i| (i as f32 * 0.01).sin() * 0.4).collect();
+        let render: Vec<f32> = (0..FRAME_SAMPLES_16K).map(|i| (i as f32 * 0.02).cos() * 0.5).collect();
+        let mut out = vec![0.0; FRAME_SAMPLES_16K];
+        processor.process_frame(&render, &mic, &mut out);
+        assert_eq!(out, mic, "the EchoGate fallback passes the mic through unchanged");
+        // A short/absent far-end reference is not trustworthy either: pass through.
+        out.fill(0.0);
+        processor.process_frame(&[], &mic, &mut out);
+        assert_eq!(out, mic);
+    }
+
+    #[test]
+    fn aec3_mode_needs_the_feature_and_never_changes_the_frame() {
+        let processor = AecProcessor::new(true);
+        let expected = if cfg!(feature = "aec3") { AecMode::Aec3 } else { AecMode::EchoGate };
+        assert_eq!(processor.mode(), expected);
+        let mic = vec![0.25f32; FRAME_SAMPLES_16K];
+        let render = vec![0.5f32; FRAME_SAMPLES_16K];
+        let mut out = vec![0.0; FRAME_SAMPLES_16K];
+        processor.process_frame(&render, &mic, &mut out);
+        assert_eq!(out, mic, "a capability build still passes the frame through (no AEC3 crate is linked)");
+    }
+
+    #[test]
+    fn headphone_names_are_detected_case_insensitively_and_speakers_are_not() {
+        for name in ["Headphones (Realtek)", "WH-1000XM5 HEADSET", "AirPods Pro", "Galaxy Buds2"] {
+            assert!(looks_like_headphones(name), "{name} should count as headphones");
+        }
+        for name in ["Speakers (Realtek)", "MacBook Pro Speakers", "", "Studio Display"] {
+            assert!(!looks_like_headphones(name), "{name} should not count as headphones");
+        }
+        let mut processor = AecProcessor::new(true);
+        processor.set_headphone_active(true);
+        assert!(processor.headphone_active());
+        let mic = vec![0.3f32; FRAME_SAMPLES_16K];
+        let mut out = vec![0.0; FRAME_SAMPLES_16K];
+        processor.process_frame(&[], &mic, &mut out);
+        assert_eq!(out, mic);
+    }
+}

@@ -290,7 +290,13 @@ fn live_line(msg: &Value) -> Option<Value> {
         // Full-duplex DSP capabilities, VAD transitions and the key-swallowing hotkey slots go straight to the
         // sidecar, which owns the echo gate, the VAD badge and emergency abort.
         Some("audio_caps") => Some(json!({
-            "type": "audio_caps", "aec": msg.get("aec"), "loopback": msg.get("loopback"), "vad": msg.get("vad")
+            "type": "audio_caps", "aec": msg.get("aec"), "loopback": msg.get("loopback"), "vad": msg.get("vad"),
+            "aec3": msg.get("aec3"), "dfn3": msg.get("dfn3"), "smart_turn": msg.get("smart_turn")
+        })),
+        // Phase 1B hybrid VAD: the helper says the user's turn ended (Pipecat Smart Turn / a debounced Silero
+        // fallback); the sidecar decides whether to send audioStreamEnd.
+        Some("turn_end") => Some(json!({
+            "type": "turn_end", "source": msg.get("source"), "score": msg.get("score"), "silenceMs": msg.get("silenceMs")
         })),
         Some("vad") => Some(json!({ "type": "vad", "speech": msg.get("speech"), "prob": msg.get("prob") })),
         Some("hotkey") => Some(json!({ "type": "hotkey", "slot": msg.get("slot"), "pressed": msg.get("pressed") })),
@@ -344,8 +350,14 @@ fn handle_voice(app: &AppHandle, msg: Value) {
     }
     if msg.get("type").and_then(Value::as_str) == Some("ready") {
         app.state::<Voice>().1.store(0, Ordering::Relaxed);
-        // A started (or restarted) helper doesn't know the picked mic yet: the sidecar sends it again.
-        to_sidecar(app, &json!({ "type": "voice_ready" }));
+        // A started (or restarted) helper doesn't know the picked mic yet: the sidecar sends it again. The helper's
+        // optional phase-1B capability object (aec3 / dfn3 / smartTurn) rides along when it is there; older helpers
+        // that send no caps keep exactly the old `voice_ready` shape.
+        let mut ready = json!({ "type": "voice_ready" });
+        if let Some(caps) = msg.get("caps") {
+            ready["caps"] = caps.clone();
+        }
+        to_sidecar(app, &ready);
         return;
     }
     // Windows: the pen trail while circling something (voice-win/src/ink.rs); the overlays draw it, also during setup.
@@ -463,7 +475,28 @@ mod tests {
     fn audio_capabilities_go_to_the_sidecar() {
         assert_eq!(
             live_line(&json!({ "type": "audio_caps", "aec": true, "loopback": false, "vad": true })),
-            Some(json!({ "type": "audio_caps", "aec": true, "loopback": false, "vad": true }))
+            Some(json!({
+                "type": "audio_caps", "aec": true, "loopback": false, "vad": true,
+                "aec3": null, "dfn3": null, "smart_turn": null
+            }))
+        );
+        assert_eq!(
+            live_line(&json!({
+                "type": "audio_caps", "aec": true, "loopback": true, "vad": true, "vad_onnx": true,
+                "aec3": false, "dfn3": false, "smart_turn": false
+            })),
+            Some(json!({
+                "type": "audio_caps", "aec": true, "loopback": true, "vad": true,
+                "aec3": false, "dfn3": false, "smart_turn": false
+            }))
+        );
+    }
+
+    #[test]
+    fn smart_turn_end_of_speech_goes_to_the_sidecar() {
+        assert_eq!(
+            live_line(&json!({ "type": "turn_end", "source": "smart_turn", "score": 0.62, "silenceMs": 420 })),
+            Some(json!({ "type": "turn_end", "source": "smart_turn", "score": 0.62, "silenceMs": 420 }))
         );
     }
 

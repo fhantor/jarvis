@@ -889,6 +889,11 @@
           showCustomLive ? customLiveRow() : null,
           picks('Live brain', [['dual_brain', 'Dual brain'], ['direct_live', 'Direct Live']], state.cortexMode ?? 'dual_brain', (x) => act(`cortexmode_${x}`), 'cortexmode',
             { dual_brain: 'Perception and intent gates feed your selected GG-Agent model, then Gemini speaks the verified answer.', direct_live: 'Gemini uses its own tools directly for the lowest-latency native call.' }),
+          // Static-prefix prompt-cache hit rate: only meaningful for the dual-brain Cortex, and only once a turn has
+          // reported usage. 0% is a real value (a cold cache), missing is not shown.
+          state.cortexMode !== 'direct_live' && state.cortexCacheHitRate != null && Number.isFinite(Number(state.cortexCacheHitRate))
+            ? el('p', { className: 'sub', 'data-k': 'cortex-cache', textContent: `Prompt cache: ${Math.round(Math.min(1, Math.max(0, Number(state.cortexCacheHitRate))) * 100)}% hit` })
+            : null,
         ) : null),
       live ? group('Live voice & key', 'The Gemini voice used during Live calls.', null,
         state.geminiVoices?.length ? el('div', { className: 'reveal', 'data-anim': 'live-voice' },

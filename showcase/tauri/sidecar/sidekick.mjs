@@ -1074,7 +1074,11 @@ const execPrefetchTool = async (name, args = {}, { signal } = {}) => {
   }
   const tool = tools.find((t) => t.name === name);
   if (!tool) return null;
-  return await tool.execute(args, { signal, toolCallId: 'prefetch' });
+  // Validate through the tool's own Zod schema: wrapped tools expect parsed args, and the loopguard bypass for
+  // toolCallId 'prefetch' keeps these speculative reads from blocking the real Cortex turn.
+  let parsed = args;
+  try { parsed = tool.parameters?.parse?.(args) ?? args; } catch { return null; }
+  return await tool.execute(parsed, { signal, toolCallId: 'prefetch' });
 };
 const heartbeatPrefetch = createHeartbeatPrefetch({ execReadOnlyTool: execPrefetchTool });
 let requestNo = 0; // the request being answered (nextTurn), for holdAfterLaunch
@@ -1953,9 +1957,23 @@ async function refreshCursorContext() {
 }
 // Always-on voice: what the audio helper reports, and the live echo gate. AEC (the helper's own cancellation)
 // means her own voice can reach Gemini for barge-in, so the local zero-fill gate is off; without AEC it is on.
-let voiceCaps = { aec: null, loopback: null, vad: null, vadOnnx: null };
+let voiceCaps = { aec: null, loopback: null, vad: null, vadOnnx: null, aec3: null, dfn3: null, smartTurn: false };
 let vadInfo = { speech: false, prob: 0 };
-let lastVoicedAt = 0; // last helper VAD speech frame, for the hybrid speech->silence turn_end signal
+let lastVoicedAt = 0; // last helper VAD speech frame, for the debounced hybrid turn_end signal
+let vadTurnEndTimer = null;
+// Parse the helper's capabilities from either a flat audio_caps frame or the `caps` object in its ready forward.
+// Keys are accepted in snake_case (Rust JSON) and camelCase; smartTurn defaults to FALSE so the debounced Silero
+// fallback stays active until the helper explicitly advertises a working Smart Turn model.
+function parseVoiceCaps(source = {}) {
+  const caps = source?.caps && typeof source.caps === 'object' ? source.caps : source;
+  const bool = (value) => (value == null ? null : !!value);
+  const smartTurn = caps.smart_turn ?? caps.smartTurn;
+  return {
+    aec: bool(caps.aec), loopback: bool(caps.loopback), vad: bool(caps.vad), vadOnnx: bool(caps.vad_onnx ?? caps.vadOnnx),
+    aec3: bool(caps.aec3), dfn3: bool(caps.dfn3),
+    smartTurn: smartTurn == null ? false : !!smartTurn,
+  };
+}
 const echoGateActive = () => {
   const mode = ['auto', 'on', 'off'].includes(config.echoGateMode) ? config.echoGateMode : 'auto';
   if (mode === 'on') return true;
@@ -2065,8 +2083,12 @@ const cortexAdapter = createCortexAdapter({
   credsFor,
   claudeCodeRoute,
   log: logLine,
-  // Cache telemetry per Cortex turn: the hit/miss split (and the 50x hit discount) lands in usage.jsonl.
-  onCacheMetrics: (m) => logUsage({ t: Date.now(), model: config.model, calls: 1, in: m.totalPrompt, cacheRead: m.hit, cacheWrite: m.miss, out: 0, cacheHitRate: m.hitRate }),
+  // Cache telemetry per Cortex turn: uncached prompt in + cache misses make the billed total without double-counting
+  // cacheWrite on DeepSeek; output tokens are always kept, and empty/error turns never count as a request.
+  onCacheMetrics: (m) => {
+    if (!m || (m.totalPrompt <= 0 && m.outputTokens <= 0)) return;
+    logUsage({ t: Date.now(), model: config.model, calls: 1, in: m.uncachedIn, cacheRead: m.hit, cacheWrite: m.miss, out: m.outputTokens, cacheHitRate: m.hitRate });
+  },
 });
 let lastCortexMode = 'auto';
 const emitCortexStatus = (status) => {
@@ -2212,6 +2234,8 @@ const liveCall = createLiveCall({
   echoGate: () => echoGateActive(),
   // A hung-up call gets the memory pass a Classic conversation gets when it ends (logged as memory, why live_<how>).
   onEnd: (messages, why) => {
+    clearVadTurnEndTimer();
+    heartbeatPrefetch.cancelPending();
     liveCall.setActing?.(false);
     const finalLedger = liveLedger.reset();
     activeLiveBrain = null;
@@ -3360,25 +3384,38 @@ const micPick = () => send({ type: 'voice_mic', id: config.mic ?? '' });
 
 // ---- always-on voice events from the shell/voice helper ----
 function onAudioCaps(m) {
-  voiceCaps = {
-    aec: m.aec == null ? null : !!m.aec,
-    loopback: m.loopback == null ? null : !!m.loopback,
-    vad: m.vad == null ? null : !!m.vad,
-    vadOnnx: m.vad_onnx == null ? null : !!m.vad_onnx,
-  };
+  voiceCaps = parseVoiceCaps(m);
   logLine('audio_caps', voiceCaps);
   if (config.echoGateMode === 'on' && voiceCaps.aec) sendDuplex();
   panel(); // the AEC/VAD badge on the Listening page follows the helper
+}
+function clearVadTurnEndTimer() {
+  if (vadTurnEndTimer) {
+    clearTimeout(vadTurnEndTimer);
+    vadTurnEndTimer = null;
+  }
+}
+// Without a working Smart Turn, raw Silero silence is too eager for Bengali/Banglish natural 400–600 ms thinking
+// pauses: wait 900 ms of real silence (cancelled the moment speech returns) before asking Live to answer.
+function scheduleFallbackTurnEnd() {
+  clearVadTurnEndTimer();
+  vadTurnEndTimer = setTimeout(() => {
+    vadTurnEndTimer = null;
+    try { liveCall?.turnEnd?.({ source: 'silero_vad_debounced', silenceMs: 900 }); } catch {}
+  }, 900);
+  vadTurnEndTimer.unref?.();
 }
 function onVad(m) {
   const was = vadInfo.speech;
   vadInfo = { speech: !!m.speech, prob: Number.isFinite(Number(m.prob)) ? Number(m.prob) : 0 };
   liveCall.vadEvent(vadInfo.speech, vadInfo.prob);
-  if (vadInfo.speech) lastVoicedAt = Date.now();
-  // Hybrid VAD (Track 1B.2): only the real speech→silence transition asks Live to end the audio stream, so Gemini can
-  // answer immediately instead of waiting out the model's own silence timer. livecall rate-limits the signal.
-  else if (was && lastVoicedAt && liveCall.open && voiceCaps.vad !== false) {
-    try { liveCall.turnEnd?.({ silenceMs: Math.max(0, Date.now() - lastVoicedAt), source: 'silero_vad' }); } catch {}
+  if (vadInfo.speech) {
+    lastVoicedAt = Date.now();
+    clearVadTurnEndTimer();
+  } else if (was && lastVoicedAt && liveCall.open && voiceCaps.vad !== false) {
+    // Smart Turn owns end-of-speech when the helper really advertises it (its turn_end event drives turnEnd); only
+    // the fallback debounce asks Gemini to answer here.
+    if (!voiceCaps.smartTurn) scheduleFallbackTurnEnd();
   }
   if (was !== vadInfo.speech) panel(); // a badge change, not every frame
 }
@@ -3417,6 +3454,8 @@ function emergencyAbort() {
   quiet = true;
   controller?.abort(); // the model's turn, and every tool call on its signal
   cortexBrain.abortActive('Emergency abort.');
+  clearVadTurnEndTimer();
+  heartbeatPrefetch.cancelPending();
   speech.stop(); // cancels the TTS request
   ui({ kind: 'speech', stop: true, fadeMs: 45 }); // the 45 ms ramp in voice-out.js (no click)
   liveCall.hangUp('abort');
@@ -3454,7 +3493,11 @@ function onVoice(m) {
     });
   }
   else if (m.type === 'voice_state' && m.state === 'idle' && snap?.waitingVoice) snap.waitingVoice = false;
-  else if (m.type === 'voice_ready') { micPick(); liveCall.hangUp('helper'); voiceConfig(); sendHotkeys(); sendDuplex(); } // a restarted helper has no call mic and none of the settings (the live mode among them)
+  else if (m.type === 'voice_ready') {
+    // A restarted helper forwards its audio capabilities in the ready frame; keep the flat audio_caps path too.
+    if (m.caps && typeof m.caps === 'object') { voiceCaps = parseVoiceCaps(m.caps); logLine('audio_caps', voiceCaps); panel(); }
+    micPick(); liveCall.hangUp('helper'); voiceConfig(); sendHotkeys(); sendDuplex(); // a restarted helper has no call mic and none of the settings (the live mode among them)
+  }
   else if (m.type === 'voice_mics') { mics = cleanMics(m); panel(); }
   else if (m.type === 'voice_lang') { langInfo = { id: String(m.id ?? ''), engine: String(m.engine ?? ''), online: !!m.online }; logLine('speech_lang', langInfo); panel(); }
   else if (m.type === 'voice_error') {
@@ -4204,6 +4247,8 @@ function shutdown(why = 'quit') {
   try {
     if (busy) syncSession();
     cortexBrain.abortActive('Jarvis is quitting.');
+    clearVadTurnEndTimer();
+    heartbeatPrefetch.cancelPending();
     liveCall.hangUp('quit');
     stopWindowWatch();
     if (backfillTimer) {
@@ -4289,7 +4334,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'vad') onVad(m);
   // The helper does not forward end-of-speech today (the hybrid VAD signal comes from onVad); when it starts to, route
   // it through the same debounced turnEnd so Gemini answers immediately instead of waiting out its own silence timer.
-  else if (m.type === 'turn_end') { try { liveCall.turnEnd?.({ silenceMs: Number(m.silenceMs) || 0, source: String(m.source || 'helper') }); } catch {} }
+  else if (m.type === 'turn_end') {
+    try { liveCall.turnEnd?.({ source: String(m.source || 'smart_turn'), score: typeof m.score === 'number' ? m.score : null, silenceMs: Number(m.silenceMs) || 0 }); } catch {}
+  }
   else if (m.type === 'hotkey') onHotkey(m);
   else if (m.type === 'abort') emergencyAbort();
   else if (m.type?.startsWith('voice')) onVoice(m);

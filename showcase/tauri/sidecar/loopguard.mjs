@@ -105,6 +105,9 @@ export function guardTools(tools, { log = () => {}, request = () => 0, goals = f
     const run = t.execute;
     if (typeof run !== 'function' || run.guarded) continue;
     t.execute = async function execute(args, ctx) {
+      // Speculative read-only prefetch reads (toolCallId 'prefetch') run beside the live turn and must never touch the
+      // loop counters: they are not the user's action, so they can neither loop-block nor reset it for the real turn.
+      if (ctx?.toolCallId === 'prefetch') return run.call(this, args, ctx);
       const key = actionKey(t.name, args), id = ctx?.toolCallId, t0 = Date.now(), req = request();
       if (last && last.req !== req) last = null;
       if (last?.key === key && last.same >= LOOP_LIMIT && !LOOKS.has(t.name)) {
