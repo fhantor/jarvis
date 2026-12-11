@@ -9,6 +9,7 @@
 // The helper hears {type:'live_capture', on} (through send) to start and stop the call's mic.
 import { toolLog } from './safety.mjs';
 import { statusLabelForTool } from './hud.mjs';
+import { createSoftSleep } from './soft-sleep.mjs';
 
 const ERRORS = {
   key: 'Live mode needs a Gemini key. Add one on the Speaking page in Settings, or switch to Classic.',
@@ -71,6 +72,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   let micMuted = false; // Quick Mute: keep the call up but stop sending mic frames
   let currentEffort = null;
   let vadInfo = { speech: null, prob: 0 }; // optional VAD metadata from the helper (vadEvent / vad gate)
+  let lastStreamEndAt = -Infinity; // when sendAudioStreamEnd last went out, so hybrid-VAD turn ends are debounced
   const vadAllows = () => {
     if (typeof vad === 'function') return !!vad(vadInfo);
     if (vad && typeof vad.enabled === 'function') return !!vad.enabled(vadInfo);
@@ -80,46 +82,80 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   // ---- call state: Standby → Active Call → Soft Sleep → Acting ----
   // `state` on the overlay stays connecting/listening/thinking/closed. `callState` is the call's own life cycle.
   let callState = CALL_STATES.STANDBY, uiState = 'connecting';
-  let idleTimer = null, externalActing = false;
+  let externalActing = false;
   const activeTools = new Set();
-  const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } };
-  const armIdle = () => {
-    clearIdle();
-    if (!softSleepMs || callState !== CALL_STATES.ACTIVE || !brain || activeTools.size || externalActing) return;
-    idleTimer = setTimeout(() => {
-      idleTimer = null;
-      if (callState === CALL_STATES.ACTIVE && brain && !activeTools.size && !externalActing) enterSoftSleep();
-    }, softSleepMs);
-    idleTimer.unref?.(); // a sleeping call must never keep a Node test (or the sidecar) alive
+  // Last ~400 ms of mic PCM while the call is asleep (or waking): replayed on wake, so the first syllable is never
+  // lost. Base64 16 kHz mono s16le: seconds = bytes / 2 / 16000, so 400 ms is 12,800 bytes.
+  const PREROLL_BYTES = Math.round(0.4 * 16000 * 2);
+  let preRoll = [], preRollBytes = 0;
+  const bufferPreRoll = (data) => {
+    let bytes = 0;
+    try { bytes = Buffer.from(String(data ?? ''), 'base64').length; } catch { return; }
+    if (!bytes) return;
+    preRoll.push({ data, bytes });
+    preRollBytes += bytes;
+    while (preRollBytes > PREROLL_BYTES && preRoll.length > 1) preRollBytes -= preRoll.shift().bytes;
   };
-  const noteActivity = () => {
+  function flushPreRoll() {
+    const frames = preRoll;
+    preRoll = []; preRollBytes = 0;
+    if (!brain || !ready || !frames.length) return;
+    for (const frame of frames) brain.pushAudio(frame.data);
+  }
+  // Soft Sleep pauses the upstream PCM stream (0 audio tokens while idle) but keeps the socket open. The state machine
+  // lives in soft-sleep.mjs; this is only its wiring to the call's life cycle and its incremental memory checkpoint.
+  // The sleep timer is unref'd there (the same intent as the old idleTimer.unref?.()), so a sleeping call never keeps
+  // a Node test or the sidecar process alive.
+  const softSleep = createSoftSleep({
+    idleMs: Math.max(0, Number(softSleepMs) || 0),
+    now,
+    canSleep: () => !!brain && !activeTools.size && !externalActing,
+    onSleep: () => {
+      const slept = setState(CALL_STATES.SOFT_SLEEP); // the socket stays open: a silent standby, not a hang-up
+      if (slept) checkpoint('sleep');
+    },
+    onWake: () => setState(CALL_STATES.ACTIVE),
+  });
+  softSleep.setEnabled(false); // no call yet: start the timer when the call becomes Active
+  function noteActivity() {
     if (!brain) return;
     // An open call that is ready, listening, or gets any user activity is Active Call (even before its first state
     // event). Only a still-running tool or external acting keeps it in Acting.
+    softSleep.touch();
     if (callState === CALL_STATES.STANDBY || callState === CALL_STATES.SOFT_SLEEP
       || (callState === CALL_STATES.ACTING && !activeTools.size && !externalActing)) setState(CALL_STATES.ACTIVE);
-    else if (callState === CALL_STATES.ACTIVE) armIdle();
-  };
+  }
   function enterSoftSleep() {
     if (!brain || callState === CALL_STATES.STANDBY || activeTools.size || externalActing) return false;
-    const slept = setState(CALL_STATES.SOFT_SLEEP); // the socket stays open: a silent standby, not a hang-up
-    if (slept) checkpoint('sleep');
-    return slept;
+    return softSleep.sleep('manual');
   }
   function setState(next) {
     if (next === callState) return false;
     const prev = callState;
     callState = next;
-    if (next === CALL_STATES.ACTIVE) armIdle(); else clearIdle();
+    if (next === CALL_STATES.STANDBY) { softSleep.setEnabled(false); softSleep.stop(); }
+    else if (next === CALL_STATES.ACTIVE) {
+      // A transition to Active is also a wake if the state machine was asleep; onWake calls setState(ACTIVE) again,
+      // which is a no-op by then, and the pre-roll is sent before any new live frame.
+      if (softSleep.isSleeping) void softSleep.wake('call_state').catch((err) => log('soft_sleep_wake', { error: String(err?.message ?? err).slice(0, 120) }));
+      softSleep.setEnabled(true);
+      softSleep.touch();
+      flushPreRoll();
+    } else if (next === CALL_STATES.ACTING) softSleep.setEnabled(false); // armed again by the transition back to Active
     // Existing UI messages keep their exact shape; a transition adds callState on its own message.
     ui({ kind: 'live', callState: next, state: uiState });
     try { onCallState(next, prev); } catch (err) { log('call_state', { error: String(err?.message ?? err).slice(0, 120) }); }
     try { onStateChange(next, prev); } catch (err) { log('state_change', { error: String(err?.message ?? err).slice(0, 120) }); }
     return true;
   }
-  function wake() {
+  function wake(reason = 'wake') {
     if (!brain) return false;
-    if (callState === CALL_STATES.SOFT_SLEEP) return setState(CALL_STATES.ACTIVE);
+    if (softSleep.state !== 'ACTIVE') {
+      // onWake (setState ACTIVE) runs synchronously first, so this keeps returning a boolean and the call is awake
+      // before the caller's next line; the shared wake promise keeps two frames in one tick from waking twice.
+      void softSleep.wake(reason).catch((err) => log('soft_sleep_wake', { error: String(err?.message ?? err).slice(0, 120) }));
+      return true;
+    }
     noteActivity();
     return false;
   }
@@ -189,7 +225,9 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     flushDraws();
     ready = false; pending = [];
     capture(false);
-    clearIdle(); activeTools.clear(); externalActing = false; userTurnFired = false; turnsSinceLearn = 0;
+    softSleep.setEnabled(false); softSleep.stop();
+    preRoll = []; preRollBytes = 0; lastStreamEndAt = -Infinity;
+    activeTools.clear(); externalActing = false; userTurnFired = false; turnsSinceLearn = 0;
     ui({ kind: 'speech', stop: true });
     endTurn();
     speechId = null;
@@ -319,7 +357,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   }
 
   // A call still being made: dropped before it opens (whatever it makes is stopped), and its crops with it.
-  const dropOpening = () => { opening = false; call++; pending = []; clearIdle(); activeTools.clear(); externalActing = false; uiState = 'closed'; setState(CALL_STATES.STANDBY); ui({ kind: 'live', state: 'closed' }); };
+  const dropOpening = () => { opening = false; call++; pending = []; preRoll = []; preRollBytes = 0; lastStreamEndAt = -Infinity; activeTools.clear(); externalActing = false; uiState = 'closed'; setState(CALL_STATES.STANDBY); ui({ kind: 'live', state: 'closed' }); };
 
   // What each call heard, for the log (no words, only counts and levels): mic seconds and level, Gemini's turns,
   // how many characters it transcribed from him, and how many chunks of her voice came back.
@@ -378,6 +416,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       opening = false;
       brain = b;
       micMuted = false; vadInfo = { speech: null, prob: 0 };
+      preRoll = []; preRollBytes = 0; lastStreamEndAt = -Infinity;
       stats = newStats();
       messages = []; words = { user: { text: '', kept: 0 }, jarvis: { text: '', kept: 0 } };
       userTurnFired = false;
@@ -412,6 +451,26 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     },
     /** Wake a Soft Sleep call in place (true when it was asleep); never hangs up. */
     wake() { return wake(); },
+    /**
+     * Their turn ended (local hybrid VAD / Smart Turn): wake a sleeping call and ask Gemini to start answering now.
+     * Debounced to at most one control frame per ~300 ms so VAD transitions cannot flood the socket. True when sent.
+     */
+    turnEnd() {
+      if (!brain) return false;
+      if (softSleep.isSleeping) wake('turn_end');
+      if (now() - lastStreamEndAt < 300) return false;
+      if (typeof brain.sendAudioStreamEnd !== 'function') return false;
+      lastStreamEndAt = now();
+      try { brain.sendAudioStreamEnd(); return true; } catch (err) {
+        log('live_stream_end', { error: String(err?.message ?? err).slice(0, 120) });
+        return false;
+      }
+    },
+    /** External activity around the call (a Cortex turn, acting in an app): keep it awake, like any other activity. */
+    noteActivity: () => noteActivity(),
+    /** The Soft Sleep state machine's own state: 'ACTIVE' | 'SOFT_SLEEP' | 'WAKING'. */
+    softSleepState: () => softSleep.state,
+    isSoftSleeping: () => softSleep.isSleeping,
     get effort() { return brain?.effort ?? currentEffort; },
     setEffort(level) { currentEffort = level || null; brain?.setEffort?.(currentEffort); return currentEffort; },
     /** Refresh dynamic Live tools/instructions or VAD through the brain's fresh-session path. */
@@ -419,7 +478,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     /** Optional VAD metadata from the helper; never required for pcm(data) to keep working. */
     vadEvent(speech, prob = 0) {
       vadInfo = { speech: !!speech, prob: Number(prob) || 0 };
-      if (speech) wake(); // silence is inactivity: it must not keep resetting the sleep timer
+      if (speech) wake('vad_speech'); // silence is inactivity: it must not keep resetting the sleep timer
       return { ...vadInfo };
     },
     vadState: () => ({ ...vadInfo }),
@@ -427,6 +486,18 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     fail,
     pcm(data) {
       if (!brain || micMuted) return;
+      // Soft Sleep (and the short Waking window): never send mic audio upstream — 0 audio tokens while idle. Keep the
+      // last ~400 ms instead, so a wake can replay it and their first syllable is not lost. A voiced frame wakes the
+      // call locally (unless the helper's VAD says this is silence/noise).
+      if (!softSleep.shouldStreamAudio()) {
+        bufferPreRoll(data);
+        const { rms } = frameLevel(data);
+        if (softSleep.isSleeping && rms > 0.02 && vadInfo.speech !== false) wake('local_speech');
+        return;
+      }
+      // Anything buffered while Waking (a frame between the wake flush and the state machine settling) goes out
+      // before this live frame, so the audio order is exactly what the microphone captured.
+      if (preRoll.length) flushPreRoll();
       const gate = echoGateOn(); // dynamic: a function follows AEC state change to change mid-call
       if (gate && (speechId || now() < playEnd + 450)) {
         const bytes = Buffer.from(String(data ?? ''), 'base64').length;
@@ -434,11 +505,12 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
         loudMs = 0;
         return;
       }
-      // AEC is active (or she isn't talking): send the real mic frames, so a barge-in can be heard by Gemini.
+      // AEC is active (or she isn't talking): send the real mic frames, so a barge-in can be heard by Gemini. The
+      // call stats count only frames really sent (Sleeping/Waking and echo-gated frames are not audio we pay for).
       brain.pushAudio(data);
       const { rms, ms } = frameLevel(data);
       stats.ms += ms; stats.sq += rms * rms * ms; stats.peak = Math.max(stats.peak, rms);
-      if (rms > 0.02 && vadInfo.speech !== false) noteActivity(); // a voiced frame wakes Soft Sleep
+      if (rms > 0.02 && vadInfo.speech !== false) noteActivity(); // a voiced frame keeps the call awake
       const ci = cutInCfg();
       if (!ci || !speechId || !vadAllows()) { loudMs = 0; return; }
       loudMs = rms >= ci.rms ? loudMs + ms : 0;

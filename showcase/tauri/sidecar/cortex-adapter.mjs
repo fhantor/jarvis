@@ -7,11 +7,25 @@ import { createGatewayFetch } from './local.mjs';
 
 const VISION_REJECT = /image|vision|multimodal|content.*type/i;
 const usageOf = (usage = {}) => ({
-  inputTokens: Number(usage.inputTokens) || 0,
-  outputTokens: Number(usage.outputTokens) || 0,
-  cacheReadTokens: Number(usage.cacheRead ?? usage.cacheReadTokens) || 0,
-  cacheWriteTokens: Number(usage.cacheWrite ?? usage.cacheWriteTokens) || 0,
+  inputTokens: Number(usage.inputTokens ?? usage.input ?? usage.prompt_tokens) || 0,
+  outputTokens: Number(usage.outputTokens ?? usage.output ?? usage.completion_tokens) || 0,
+  cacheReadTokens: Number(usage.cacheRead ?? usage.cacheReadTokens ?? usage.prompt_cache_hit_tokens) || 0,
+  cacheWriteTokens: Number(usage.cacheWrite ?? usage.cacheWriteTokens ?? usage.prompt_cache_miss_tokens) || 0,
 });
+// DeepSeek reports prompt-cache numbers in snake_case; our own providers report camelCase. Normalise both here so the
+// cost telemetry (and the 50x cache-hit discount) is visible no matter which provider served the turn.
+export function extractCacheMetrics(usage = {}) {
+  const hit = Number(usage.prompt_cache_hit_tokens ?? usage.cacheRead ?? 0);
+  const miss = Number(usage.prompt_cache_miss_tokens ?? usage.cacheWrite ?? 0);
+  const totalPrompt = Number(usage.prompt_tokens ?? usage.input ?? usage.inputTokens ?? (hit + miss));
+  const hitRate = totalPrompt > 0 ? Number((hit / totalPrompt).toFixed(3)) : 0;
+  return { hit, miss, totalPrompt, hitRate };
+}
+const EMPTY_CACHE_METRICS = Object.freeze({ hit: 0, miss: 0, totalPrompt: 0, hitRate: 0 });
+// Deterministic tool order is part of the cacheable prefix: a reordered tools array would bust the provider prompt
+// cache even with an identical system message. Sorted defensively here so no caller can drift.
+const canonicalTools = (tools) => (Array.isArray(tools) ? [...tools] : [])
+  .sort((a, b) => String(a?.name ?? '').localeCompare(String(b?.name ?? '')));
 const textOnly = (content) => Array.isArray(content)
   ? content.filter((part) => part?.type === 'text').map((part) => part.text).join('\n')
   : String(content ?? '');
@@ -25,19 +39,42 @@ export function createCortexAdapter({
   runTurn = null,
   makeAgent = null,
   toolCeilingMs = 180_000,
+  onCacheMetrics = null,
 } = {}) {
   if (typeof getModelConfig !== 'function') throw new Error('getModelConfig is required.');
   if (typeof credsFor !== 'function') throw new Error('credsFor is required.');
   const secrets = environmentSecrets(process.env);
+  let sessionCacheHits = 0, sessionCacheTotal = 0;
+  const cacheStats = () => ({
+    hits: sessionCacheHits,
+    total: sessionCacheTotal,
+    hitRate: sessionCacheTotal > 0 ? Number((sessionCacheHits / sessionCacheTotal).toFixed(3)) : 0,
+  });
+  // Every real usage updates the rolling session rate; the metric object is also logged and handed to the caller
+  // (sidekick appends it to usage.jsonl).
+  const recordCacheUsage = (usage) => {
+    const metrics = extractCacheMetrics(usage);
+    const prompt = metrics.totalPrompt > 0 ? metrics.totalPrompt : metrics.hit + metrics.miss;
+    if (prompt > 0) { sessionCacheHits += metrics.hit; sessionCacheTotal += prompt; }
+    try { onCacheMetrics?.(metrics); } catch {}
+    return metrics;
+  };
+  const logCacheTurn = (metrics) => {
+    log('cortex_cache', { ...metrics, sessionHitRate: cacheStats().hitRate });
+    return metrics;
+  };
 
   async function completeOnce({ system, history, userContent, tools, maxSteps, timeoutMs, stepStallMs, toolCeilingMs: turnToolCeilingMs, signal, onToolStart, onToolEnd, disableImage = false }) {
+    const sortedTools = canonicalTools(tools);
     if (runTurn) {
-      const out = await runTurn({ system, history, userContent, tools, signal, timeoutMs, maxSteps, disableImage });
+      const out = await runTurn({ system, history, userContent, tools: sortedTools, signal, timeoutMs, maxSteps, disableImage });
+      const cacheMetrics = logCacheTurn(recordCacheUsage(out?.usage));
       return {
         text: String(out?.text ?? ''),
         usage: usageOf(out?.usage),
         toolSteps: Math.max(0, Number(out?.toolSteps) || 0),
         imageFallbackUsed: !!out?.imageFallbackUsed || !!disableImage,
+        cacheMetrics,
       };
     }
     const cfg = getModelConfig();
@@ -69,7 +106,7 @@ export function createCortexAdapter({
     if (!cc && provider !== 'local' && !credentials?.accessToken) throw new Error(`No credentials for ${provider}.`);
     const common = {
       provider, model, system, priorMessages: history,
-      tools: Array.isArray(tools) ? tools : [], maxTurns: Math.max(1, Number(maxSteps) || 12),
+      tools: sortedTools, maxTurns: Math.max(1, Number(maxSteps) || 12),
       thinking: cfg.thinking, signal: turnSignal,
       ...(cfg.modelInfo ? { modelInfo: cfg.modelInfo } : {}),
       ...(disableImage ? { supportsImages: false } : {}),
@@ -91,11 +128,11 @@ export function createCortexAdapter({
       ? await makeAgent({ kind, options, config: cfg })
       : cc ? new ClaudeCodeAgent(options) : new Agent(options);
     if (!agent?.prompt) throw new Error('Cortex agent construction returned no prompt stream.');
-    let text = '', toolSteps = 0, toolDepth = 0, usage = usageOf();
+    let text = '', toolSteps = 0, toolDepth = 0, usage = usageOf(), rawUsage = null;
     // Internal aborts are honest failures, not a user barge-in: the caller must never go silent for them.
     const internalAbort = () => {
       log('cortex_turn_aborted', { reason: internalAbortReason.slice(0, 160) });
-      return { text: '', usage, toolSteps, timedOut: true, error: internalAbortReason, imageFallbackUsed: false };
+      return { text: '', usage, toolSteps, timedOut: true, error: internalAbortReason, imageFallbackUsed: false, cacheMetrics: EMPTY_CACHE_METRICS };
     };
     const watchdog = stallWatch(Math.max(1000, Number(stepStallMs) || 35_000), () => {
       internalAbortReason ||= 'Cortex LLM step stalled';
@@ -130,7 +167,7 @@ export function createCortexAdapter({
             armTimeout(); // the full budget again once the last tool finished
           }
           try { onToolEnd?.(event.result, event.isError); } catch {}
-        } else if (event.type === 'turn_end') usage = usageOf(event.usage);
+        } else if (event.type === 'turn_end') { usage = usageOf(event.usage); rawUsage = event.usage; }
         else if (event.type === 'error') throw event.error;
       }
       if (internalAbortReason) return internalAbort();
@@ -143,11 +180,12 @@ export function createCortexAdapter({
       clearTimeout(toolCeilingTimer);
       toolCeilingTimer = null;
     }
-    return { text, usage, toolSteps, imageFallbackUsed: disableImage };
+    const cacheMetrics = logCacheTurn(recordCacheUsage(rawUsage ?? usage));
+    return { text, usage, toolSteps, imageFallbackUsed: disableImage, cacheMetrics };
   }
 
   async function completeTurn(opts = {}) {
-    if (opts.signal?.aborted) return { text: '', usage: usageOf(), toolSteps: 0, aborted: true, reason: 'user_abort', imageFallbackUsed: false };
+    if (opts.signal?.aborted) return { text: '', usage: usageOf(), toolSteps: 0, aborted: true, reason: 'user_abort', imageFallbackUsed: false, cacheMetrics: EMPTY_CACHE_METRICS };
     const hadImage = Array.isArray(opts.userContent) && opts.userContent.some((part) => part?.type === 'image');
     try {
       return { ...(await completeOnce({ ...opts, disableImage: false })), aborted: false };
@@ -155,7 +193,7 @@ export function createCortexAdapter({
       // Only the caller's own signal means the user cut in (barge-in / emergency abort). Internal timeouts and
       // stalls come back from completeOnce as timedOut with honest error text, never as aborted, so the caller
       // always has something to say instead of going silent.
-      if (opts.signal?.aborted) return { text: '', usage: usageOf(), toolSteps: 0, aborted: true, reason: 'user_abort', imageFallbackUsed: false };
+      if (opts.signal?.aborted) return { text: '', usage: usageOf(), toolSteps: 0, aborted: true, reason: 'user_abort', imageFallbackUsed: false, cacheMetrics: EMPTY_CACHE_METRICS };
       if (hadImage && VISION_REJECT.test(String(error?.message ?? error))) {
         const textContent = textOnly(opts.userContent);
         log('cortex_image_fallback', { reason: String(error?.message ?? error).slice(0, 160) });
@@ -166,13 +204,13 @@ export function createCortexAdapter({
         }
       }
       // A barge-in that landed during the image-fallback retry is still a barge-in, not a fiction to speak.
-      if (opts.signal?.aborted) return { text: '', usage: usageOf(), toolSteps: 0, aborted: true, reason: 'user_abort', imageFallbackUsed: hadImage };
+      if (opts.signal?.aborted) return { text: '', usage: usageOf(), toolSteps: 0, aborted: true, reason: 'user_abort', imageFallbackUsed: hadImage, cacheMetrics: EMPTY_CACHE_METRICS };
       const message = redactText(String(error?.message ?? error), { secrets }).slice(0, 500);
-      return { text: `I couldn't finish that Cortex turn: ${message || 'provider error'}`, usage: usageOf(), toolSteps: 0, aborted: false, imageFallbackUsed: hadImage, error: message };
+      return { text: `I couldn't finish that Cortex turn: ${message || 'provider error'}`, usage: usageOf(), toolSteps: 0, aborted: false, imageFallbackUsed: hadImage, error: message, cacheMetrics: EMPTY_CACHE_METRICS };
     }
   }
 
-  return { completeTurn };
+  return { completeTurn, cacheStats, extractCacheMetrics };
 }
 
 export default createCortexAdapter;

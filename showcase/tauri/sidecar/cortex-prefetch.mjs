@@ -1,0 +1,123 @@
+// Phase 1: strictly read-only speculative prefetch + tiny in-memory VoiceAgentRAG cache. While the user is still
+// talking, the heartbeat guesses which read-only evidence the next turn will need (active browser page, window list,
+// problem log) and fetches it, so Cortex starts its turn with fresh context instead of paying 600–1500 ms of latency.
+// Safety is enforced twice: plan inference only ever emits the allow-listed read-only tools, and every execution is
+// re-checked against the allow-list immediately before the injected executor runs. Nothing here can mutate state.
+const ALLOWED_PREFETCH_TOOLS = new Set([
+  'read_browser_page',
+  'list_windows',
+  'read_file',
+  'search_files',
+  'list_commitments',
+  'problem_log', // only ever with {action:'read'} (see isAllowedPrefetchCall)
+]);
+
+/** A call is prefetchable only when it is one of the real read-only tools and problem_log is a read. */
+export function isAllowedPrefetchCall(tool, args = {}) {
+  const name = String(tool ?? '');
+  if (!ALLOWED_PREFETCH_TOOLS.has(name)) return false;
+  if (name === 'problem_log') return String(args?.action ?? '') === 'read';
+  return true;
+}
+
+function inferReadOnlyPlan(interimText) {
+  const t = String(interimText || '').trim();
+  if (t.length < 12) return [];
+  const plan = [];
+  if (/\b(?:page|tab|browser|site|article|notepad|screen)\b|(?:পেজ|ট্যাব|ব্রাউজার|নোটপ্যাড|স্ক্রিন)/i.test(t)) {
+    plan.push({ tool: 'read_browser_page', args: {} });
+  }
+  if (/\b(?:problem log|issue log|logged)\b|(?:প্রবলেম লগ)/i.test(t)) {
+    plan.push({ tool: 'problem_log', args: { action: 'read' } });
+  }
+  if (/\b(?:window|app|open apps)\b|(?:উইন্ডো|অ্যাপ)/i.test(t)) {
+    plan.push({ tool: 'list_windows', args: {} });
+  }
+  return plan.filter((step) => isAllowedPrefetchCall(step.tool, step.args));
+}
+
+function isTopicShift(prev, next) {
+  if (!prev) return false;
+  const pWords = new Set(prev.toLowerCase().split(/\s+/).filter((w) => w.length > 3));
+  const nWords = String(next ?? '').toLowerCase().split(/\s+/).filter((w) => w.length > 3);
+  if (!pWords.size || !nWords.length) return false;
+  const overlap = nWords.filter((w) => pWords.has(w)).length;
+  return overlap === 0 && nWords.length >= 3;
+}
+
+export function createHeartbeatPrefetch({
+  execReadOnlyTool,
+  debounceMs = 350,
+  ttlMs = 15_000,
+  maxCacheEntries = 24,
+} = {}) {
+  if (typeof execReadOnlyTool !== 'function') throw new Error('createHeartbeatPrefetch needs execReadOnlyTool.');
+  let timer = null;
+  let activeAbort = null;
+  let lastTranscript = '';
+  const ragCache = new Map(); // key -> { data, at }
+
+  function cancelPending() {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (activeAbort) { try { activeAbort.abort(); } catch {} activeAbort = null; }
+  }
+
+  function onInterimTranscript(text) {
+    const clean = String(text || '').trim();
+    if (!clean || clean === lastTranscript) return;
+    if (isTopicShift(lastTranscript, clean)) cancelPending();
+    lastTranscript = clean;
+
+    const plan = inferReadOnlyPlan(clean);
+    if (!plan.length) return;
+
+    cancelPending();
+    timer = setTimeout(async () => {
+      timer = null;
+      const ac = new AbortController();
+      activeAbort = ac;
+      for (const step of plan) {
+        if (ac.signal.aborted) break;
+        // Defence in depth: never execute a call that is not provably read-only, even if a plan was tampered with.
+        if (!isAllowedPrefetchCall(step.tool, step.args)) continue;
+        const key = `${step.tool}:${JSON.stringify(step.args)}`;
+        const existing = ragCache.get(key);
+        if (existing && Date.now() - existing.at < ttlMs) continue;
+        try {
+          const data = await execReadOnlyTool(step.tool, step.args, { signal: ac.signal });
+          if (!ac.signal.aborted && data != null) {
+            ragCache.set(key, { data: String(data).slice(0, 2500), at: Date.now() });
+            if (ragCache.size > maxCacheEntries) {
+              const oldestKey = ragCache.keys().next().value;
+              ragCache.delete(oldestKey);
+            }
+          }
+        } catch {}
+      }
+      if (activeAbort === ac) activeAbort = null;
+    }, Math.max(0, Number(debounceMs) || 0));
+  }
+
+  function consumeFreshContext() {
+    cancelPending();
+    const now = Date.now();
+    const out = [];
+    for (const [key, entry] of ragCache.entries()) {
+      if (now - entry.at <= ttlMs) out.push(`[prefetched ${key}]: ${entry.data}`);
+      else ragCache.delete(key);
+    }
+    return out.join('\n');
+  }
+
+  return {
+    onInterimTranscript,
+    consumeFreshContext,
+    cancelPending,
+    get cacheSize() { return ragCache.size; },
+    ALLOWED_PREFETCH_TOOLS,
+  };
+}
+
+export { ALLOWED_PREFETCH_TOOLS, isTopicShift, inferReadOnlyPlan };
+
+export default createHeartbeatPrefetch;

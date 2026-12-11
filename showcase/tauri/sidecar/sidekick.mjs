@@ -88,7 +88,8 @@ import { createLiveVision } from './livevision.mjs';
 import { createPlaybook } from './playbook.mjs';
 import { createCortexPerception } from './cortex-perception.mjs';
 import { createCortexAdapter } from './cortex-adapter.mjs';
-import { createConsultCortexTool, createCortexBrain } from './cortex-brain.mjs';
+import { createConsultCortexTool, createCortexBrain, classifyToolCall } from './cortex-brain.mjs';
+import { createHeartbeatPrefetch } from './cortex-prefetch.mjs';
 import { transcribeWithGemini } from './cloudstt.mjs';
 import { guardTools } from './loopguard.mjs';
 import { deleteSkill, listSkills, readSkill, saveSkill, setExtraSkillsDir, skillIndex } from './skills.mjs';
@@ -1063,6 +1064,19 @@ tools.push(...createMcpTools({
   allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow,
   keyStore: MAC ? 'Keychain' : LINUX ? 'keyring' : 'Windows key store',
 }));
+// Read-only heartbeat prefetch: while the user is still talking, fetch the evidence the next turn is likely to need
+// (active browser page, window list, problem log). Safety is enforced twice: the module only plans allow-listed
+// read-only tools, and this executor re-checks the allow-list + classification right before any real tool call.
+const PREFETCH_TOOLS = new Set(['read_browser_page', 'list_windows', 'read_file', 'search_files', 'list_commitments', 'problem_log']);
+const execPrefetchTool = async (name, args = {}, { signal } = {}) => {
+  if (!PREFETCH_TOOLS.has(name) || (name === 'problem_log' && String(args?.action ?? '') !== 'read') || classifyToolCall(name, args) !== 'read_only') {
+    throw Object.assign(new Error(`Prefetch refused ${name}: not a read-only tool`), { code: 'prefetch_blocked' });
+  }
+  const tool = tools.find((t) => t.name === name);
+  if (!tool) return null;
+  return await tool.execute(args, { signal, toolCallId: 'prefetch' });
+};
+const heartbeatPrefetch = createHeartbeatPrefetch({ execReadOnlyTool: execPrefetchTool });
 let requestNo = 0; // the request being answered (nextTurn), for holdAfterLaunch
 holdAfterLaunch(tools, () => requestNo);
 // Every call's outcome in the log and a stop for loops (loopguard.mjs), for Classic and Live alike.
@@ -1941,6 +1955,7 @@ async function refreshCursorContext() {
 // means her own voice can reach Gemini for barge-in, so the local zero-fill gate is off; without AEC it is on.
 let voiceCaps = { aec: null, loopback: null, vad: null, vadOnnx: null };
 let vadInfo = { speech: false, prob: 0 };
+let lastVoicedAt = 0; // last helper VAD speech frame, for the hybrid speech->silence turn_end signal
 const echoGateActive = () => {
   const mode = ['auto', 'on', 'off'].includes(config.echoGateMode) ? config.echoGateMode : 'auto';
   if (mode === 'on') return true;
@@ -2050,10 +2065,14 @@ const cortexAdapter = createCortexAdapter({
   credsFor,
   claudeCodeRoute,
   log: logLine,
+  // Cache telemetry per Cortex turn: the hit/miss split (and the 50x hit discount) lands in usage.jsonl.
+  onCacheMetrics: (m) => logUsage({ t: Date.now(), model: config.model, calls: 1, in: m.totalPrompt, cacheRead: m.hit, cacheWrite: m.miss, out: 0, cacheHitRate: m.hitRate }),
 });
 let lastCortexMode = 'auto';
 const emitCortexStatus = (status) => {
   emitIpc('cortex_status', { status });
+  // An active Cortex turn is activity: soft sleep must never trigger while the brain is classifying/thinking/acting.
+  if (status?.state === 'active') { try { liveCall.noteActivity?.(); } catch {} }
   if (status?.mode && status.mode !== lastCortexMode) {
     lastCortexMode = status.mode;
     if (panelOpen) panel();
@@ -2089,6 +2108,8 @@ const cortexBrain = createCortexBrain({
   playbook,
   capturePerception: cortexPerception.capturePerception,
   getRuntimeContext: cortexRuntimeContext,
+  // Speculative read-only evidence gathered from the user's interim words: dynamic user content, never the prefix.
+  getPrefetchedContext: () => heartbeatPrefetch.consumeFreshContext(),
   onToolDone: recordCortexTool,
   decisionLayer,
   ledger: liveLedger,
@@ -2159,6 +2180,8 @@ const liveCall = createLiveCall({
       effort: null, reconnectOnEffort: false, suppressMidCallContext: true,
       restoreContext, retryNoHandle: true, reconnectDelayMs: ({ tries }) => Math.min(2000, 150 * 2 ** (tries - 1)),
       onTurn: (role, text) => liveLedger.recordTurn(role, text),
+      // Interim user words drive the read-only heartbeat prefetch, so the evidence is ready before the turn ends.
+      onInterimText: (text) => heartbeatPrefetch.onInterimTranscript(text),
       onTool: ({ name, ok, output }) => {
         liveLedger.recordAction(`${name}${ok ? '' : ' failed'}: ${String(output ?? '').slice(0, 240)}`);
         if (ok && ['web_search', 'web_fetch', 'read_browser_page', 'read_youtube', 'read_reddit'].includes(name) && output.trim()) {
@@ -3227,7 +3250,7 @@ function panelState() {
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
-    voiceMode: voiceModeOf(config), cortexMode: cortexModeOf(config), cortexWorkingMode: cortexBrain.getWorkingMode(), cortexVision: config.cortexVision ?? 'auto', liveModel: liveModelOf(config), liveModels: LIVE_MODELS, liveVoice: liveVoiceOf(config, geminiVoice()), liveMuted: !!liveCall.isMuted?.(), liveOpen: !!liveCall.open, liveVision: config.liveVision !== false, presenceMode: isDockOn() ? 'dock' : (notchMode() !== 'off' ? notchMode() : 'cursor'), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
+    voiceMode: voiceModeOf(config), cortexMode: cortexModeOf(config), cortexWorkingMode: cortexBrain.getWorkingMode(), cortexVision: config.cortexVision ?? 'auto', cortexCacheHitRate: cortexAdapter.cacheStats().hitRate, softSleepState: liveCall.softSleepState?.() ?? null, liveModel: liveModelOf(config), liveModels: LIVE_MODELS, liveVoice: liveVoiceOf(config, geminiVoice()), liveMuted: !!liveCall.isMuted?.(), liveOpen: !!liveCall.open, liveVision: config.liveVision !== false, presenceMode: isDockOn() ? 'dock' : (notchMode() !== 'off' ? notchMode() : 'cursor'), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     // Always-on voice: the echo-gate mode, the helper's audio caps/VAD badge, ambient gating and the five slots.
     echoGateMode: ['auto', 'on', 'off'].includes(config.echoGateMode) ? config.echoGateMode : 'auto',
     ambientGating: !!config.ambientGating,
@@ -3351,6 +3374,12 @@ function onVad(m) {
   const was = vadInfo.speech;
   vadInfo = { speech: !!m.speech, prob: Number.isFinite(Number(m.prob)) ? Number(m.prob) : 0 };
   liveCall.vadEvent(vadInfo.speech, vadInfo.prob);
+  if (vadInfo.speech) lastVoicedAt = Date.now();
+  // Hybrid VAD (Track 1B.2): only the real speech→silence transition asks Live to end the audio stream, so Gemini can
+  // answer immediately instead of waiting out the model's own silence timer. livecall rate-limits the signal.
+  else if (was && lastVoicedAt && liveCall.open && voiceCaps.vad !== false) {
+    try { liveCall.turnEnd?.({ silenceMs: Math.max(0, Date.now() - lastVoicedAt), source: 'silero_vad' }); } catch {}
+  }
   if (was !== vadInfo.speech) panel(); // a badge change, not every frame
 }
 // One place for the talk key, the panel and the voice helper's live_toggle slot to open/hang up a call.
@@ -4258,6 +4287,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'front_changed') windowWatcher?.notifyFront?.(m); // the shell's event-driven window context
   else if (m.type === 'audio_caps') onAudioCaps(m);
   else if (m.type === 'vad') onVad(m);
+  // The helper does not forward end-of-speech today (the hybrid VAD signal comes from onVad); when it starts to, route
+  // it through the same debounced turnEnd so Gemini answers immediately instead of waiting out its own silence timer.
+  else if (m.type === 'turn_end') { try { liveCall.turnEnd?.({ silenceMs: Number(m.silenceMs) || 0, source: String(m.source || 'helper') }); } catch {} }
   else if (m.type === 'hotkey') onHotkey(m);
   else if (m.type === 'abort') emergencyAbort();
   else if (m.type?.startsWith('voice')) onVoice(m);

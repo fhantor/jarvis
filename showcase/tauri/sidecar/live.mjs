@@ -361,6 +361,16 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     },
     /** Mic audio: 16 kHz 16-bit mono PCM, as bytes or base64. */
     pushAudio(pcm) { send('sendRealtimeInput', { audio: { data: b64(pcm), mimeType: `audio/pcm;rate=${LIVE_IN_RATE}` } }); },
+    /**
+     * Hybrid VAD end of speech (the local Smart Turn / silence detector says they finished): ask Gemini Live to start
+     * answering now instead of waiting for its own end-of-speech timer. One realtimeInput control frame; returns false
+     * when no session is open.
+     */
+    sendAudioStreamEnd() {
+      if (!session || stopped) return false;
+      send('sendRealtimeInput', { audioStreamEnd: true });
+      return true;
+    },
     /** One picture (a screenshot or a crop) into the call. */
     pushImage(data, mimeType = 'image/png') { send('sendRealtimeInput', { video: { data: b64(data), mimeType } }); },
     /**

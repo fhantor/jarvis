@@ -192,7 +192,7 @@ export async function classifyTurnIntent({
 export function buildCortexUserMessage({
   utterance, workingMode = 'auto', activeWindow = '', xraySummary = '', ledgerSummary = '', playbookText = '',
   userTone = '', screen = null, now = '', workspace = '', allowActions = null, skipAllow = null,
-  memorySummary = '', commitments = '',
+  memorySummary = '', commitments = '', prefetchedContext = '',
 } = {}) {
   // Runtime facts are per-turn and must stay out of the cacheable system prefix: the real clock, workspace,
   // permission state, memory and commitments ride only in the newest user message.
@@ -212,6 +212,9 @@ export function buildCortexUserMessage({
     xraySummary ? `[SCREEN X-RAY]\n${xraySummary}` : '',
     ledgerSummary ? `[RECENT LEDGER]\n${ledgerSummary}` : '',
     playbookText && playbookText !== 'None yet.' ? `[LEARNED PLAYBOOK RULES]\n${playbookText}` : '',
+    // Speculative, read-only context gathered from the user's interim words: dynamic user content only (the system
+    // prefix must stay byte-identical for the provider prompt cache). Capped so it can never crowd out the utterance.
+    prefetchedContext ? `[PREFETCHED CONTEXT]\n<prefetched-context>\n${String(prefetchedContext).slice(0, 4000)}\n</prefetched-context>` : '',
     `[USER SAID]\n${utterance}`,
   ].filter(Boolean).join('\n\n');
   const bounded = context.slice(0, 12_000);
@@ -287,7 +290,7 @@ export function createConsultCortexTool({ cortexBrain, isActive = () => true } =
   };
 }
 
-export function createCortexBrain({ getTools, adapter, playbook, capturePerception, decisionLayer = null, ledger = null, allowActions = () => true, onStatus = () => {}, onLessonSaved = () => {}, log = () => {}, maxSteps = 12, getRuntimeContext = null, onToolDone = null } = {}) {
+export function createCortexBrain({ getTools, adapter, playbook, capturePerception, decisionLayer = null, ledger = null, allowActions = () => true, onStatus = () => {}, onLessonSaved = () => {}, log = () => {}, maxSteps = 12, getRuntimeContext = null, getPrefetchedContext = null, onToolDone = null } = {}) {
   let workingMode = 'auto', activeController = null;
   const history = [];
   const secrets = environmentSecrets(process.env);
@@ -318,11 +321,12 @@ export function createCortexBrain({ getTools, adapter, playbook, capturePercepti
       status({ state: 'active', phase, label: 'Gathering context…', mode: workingMode });
       const perception = capturePerception ? await capturePerception({ needScreen, signal: turnSignal }) : { text: '', image: null, activeWindow: '' };
       const runtime = typeof getRuntimeContext === 'function' ? (getRuntimeContext() || {}) : {};
+      const prefetchedContext = typeof getPrefetchedContext === 'function' ? String(getPrefetchedContext() || '') : '';
       const userMessage = buildCortexUserMessage({
         utterance: text, workingMode, activeWindow: perception.activeWindow, xraySummary: perception.text,
         ledgerSummary: ledgerText(), playbookText: playbook?.formatForPrompt?.(12) ?? '', userTone, screen: perception.image,
         now: runtime.now, workspace: runtime.workspace, allowActions: runtime.allowActions, skipAllow: runtime.skipAllow,
-        memorySummary: runtime.memorySummary, commitments: runtime.commitments,
+        memorySummary: runtime.memorySummary, commitments: runtime.commitments, prefetchedContext,
       });
       const retryState = { used: 0 };
       const gated = wrapGatedTools(getTools?.() ?? [], { turnIntent: intent.intent, workingMode, allowActions, retryState, onStatus: status, onToolDone });

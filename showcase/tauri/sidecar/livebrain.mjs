@@ -61,7 +61,7 @@ export const langLine = (code) => {
  * instruction (the Live API guide), so it isn't sent as speechConfig.languageCode. onToolCancel: called with
  * { ids, names } when Gemini drops running calls (the user cut in), so their status can end instead of hanging.
  */
-export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFilter = null, useDefaultGuidance = true, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, watchdogMs = 4500, onTurn = null, onTool = null, onToolCancel = null, onSessionHandle = null, onGoAway = null, ...liveOpts }) {
+export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFilter = null, useDefaultGuidance = true, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, watchdogMs = 4500, onTurn = null, onTool = null, onToolCancel = null, onSessionHandle = null, onGoAway = null, onInterimText = null, ...liveOpts }) {
   const running = new Map(); // call id → { ac, name }
   const held = []; // agent news waiting for a quiet moment
   let watchdog = null, watchdogFired = false, speaking = false, pendingToolFollowup = false;
@@ -166,7 +166,11 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
       if (e.type === 'toolCancel') return cancelRunning(e.ids);
       emit(e);
       if (e.type === 'turn') { clearWatchdog(); watchdogFired = false; flushLedger(); }
-      if (e.type === 'caption' && e.who === 'user' && !e.done) { clearWatchdog(); }
+      if (e.type === 'caption' && e.who === 'user' && !e.done) {
+        clearWatchdog();
+        // Interim words are the speculative-prefetch trigger: the brain can start reading while they finish talking.
+        try { onInterimText?.(e.text); } catch {}
+      }
       if (e.type === 'userTurn') { watchdogFired = false; armWatchdog('userTurn'); }
       if (e.type === 'audio' || e.type === 'interrupted') { clearWatchdog(); watchdogFired = true; if (e.type === 'interrupted' || !speaking) pendingToolFollowup = false; }
       if (e.type === 'caption' && e.who === 'jarvis') { clearWatchdog(); watchdogFired = true; if (!speaking) pendingToolFollowup = false; }
@@ -309,5 +313,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
     news(text) { held.push(String(text)); flush(); },
     pushAudio: (pcm) => live.pushAudio(pcm),
     pushImage: (data, mimeType) => live.pushImage(data, mimeType),
+    // Hybrid VAD: livecall.turnEnd asks the brain to end the audio stream so Gemini starts answering immediately.
+    sendAudioStreamEnd: () => live.sendAudioStreamEnd(),
   };
 }
