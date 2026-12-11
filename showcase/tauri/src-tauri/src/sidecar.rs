@@ -69,18 +69,39 @@ fn clear_generation(current: Option<usize>, exiting: usize) -> bool {
     current == Some(exiting)
 }
 
-pub(crate) fn stop_sidecar(app: &AppHandle, wait_ms: u64) {
+/// Bounded stop for one pid: most of `timeout_ms` is given to a graceful exit (the caller has already closed the
+/// sidecar's stdin so it flushes and leaves), then the process tree is force-terminated and the remaining budget is
+/// spent waiting for the pid to disappear. Returns true when the pid is gone. Used by the transactional stop below
+/// and by the unit test, so the exact bounded sequence is the one the app runs.
+fn stop_pid(pid: u32, timeout_ms: u64) -> bool {
+    if !process_alive(pid) {
+        return true;
+    }
+    let started = Instant::now();
+    let remaining = || timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+    // Keep a slice of the budget for the force-kill and its wait, so the whole stop stays inside timeout_ms.
+    if wait_for_exit(pid, remaining().saturating_sub(500).max(50)) {
+        return true;
+    }
+    force_terminate(pid);
+    wait_for_exit(pid, remaining().max(50))
+}
+
+/// The one transactional stop: stdin is dropped so `sidekick.mjs` sees EOF, flushes and exits; if it outlives the
+/// budget its process tree is force-terminated; finally the bridge port is waited on (bounded) so the next sidecar
+/// cannot race the old one. Idempotent (the handle is taken out of the slot, so a second call is a no-op) and
+/// generation-safe: GENERATION is bumped first, so a stale stdout reader thread can never clear a newer handle.
+pub(crate) fn stop_sidecar_transactional(app: &AppHandle, timeout_ms: u64) {
+    let started = Instant::now();
+    let remaining = || timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
     GENERATION.fetch_add(1, Ordering::SeqCst);
     let old = app.state::<Sidecar>().0.lock().unwrap().take();
     let Some(SidecarHandle { stdin, pid, .. }) = old else {
         return;
     };
-    drop(stdin);
-    if !wait_for_exit(pid, wait_ms) {
-        force_terminate(pid);
-        let _ = wait_for_exit(pid, 500);
-    }
-    let _ = wait_for_port_release(500);
+    drop(stdin); // EOF: the sidecar flushes state and closes the bridge itself.
+    let _ = stop_pid(pid, remaining().saturating_sub(200)); // leave a little budget for the port check
+    let _ = wait_for_port_release(remaining().min(600));
 }
 
 pub(crate) fn restart_sidecar(app: &AppHandle) {
@@ -89,7 +110,7 @@ pub(crate) fn restart_sidecar(app: &AppHandle) {
     }
     let app = app.clone();
     thread::spawn(move || {
-        stop_sidecar(&app, 1500);
+        stop_sidecar_transactional(&app, 2000);
         if QUITTING.load(Ordering::SeqCst) {
             RESTARTING.store(false, Ordering::SeqCst);
             return;
@@ -105,9 +126,10 @@ pub(crate) fn restart_sidecar(app: &AppHandle) {
 }
 
 pub(crate) fn spawn_sidecar(app: &AppHandle) {
+    // Transactional start: never spawn a new jarvis-node.exe while an old one can still be alive. A manual spawn
+    // while a handle exists stops it within 2000 ms instead of leaving two sidecars to race for the bridge port.
     if app.state::<Sidecar>().0.lock().unwrap().is_some() {
-        fallback_menu(app, "Jarvis is already running a sidecar; restart it instead");
-        return;
+        stop_sidecar_transactional(app, 2000);
     }
     let Some(node) = find_node() else {
         fallback_menu(app, "Jarvis is missing a part; reinstall it");
@@ -137,6 +159,11 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) {
         cmd.current_dir(dir);
     }
     own_group(&mut cmd);
+    // A leftover sidecar from a previous app run may still be releasing the bridge port. Wait a bounded moment for it
+    // (the extension bridge also retries and reports PORT_OCCUPIED, so continue rather than fail the launch).
+    if !wait_for_port_release(2000) {
+        eprintln!("[sidecar] bridge port {BRIDGE_PORT} is still busy after the stop; starting anyway (the bridge reports it)");
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -405,6 +432,41 @@ mod tests {
         assert!(alive, "only a sidecar killed by a signal has its group ended");
     }
 
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    // A dummy stand-in for the sidecar (a child that ignores stdin) is stopped by the same bounded primitive the app
+    // uses: it is force-terminated within the timeout, the pid is really gone (no orphan), and stopping again is a
+    // fast no-op. Portable: `ping` on Windows, `sleep` elsewhere; no admin rights and no network traffic.
+    #[test]
+    fn stop_pid_terminates_a_dummy_child_within_the_budget() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            hide_console(&mut c);
+            c.args(["/C", "ping", "-n", "60", "127.0.0.1"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            // `exec` keeps the dummy to one pid, so the test can never leave a seconds-long `sleep` behind.
+            c.args(["-c", "exec sleep 60"]);
+            c
+        };
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn().expect("spawn the dummy child");
+        let pid = child.id();
+        let started = Instant::now();
+        assert!(stop_pid(pid, 1500), "the dummy child was not gone within the bounded stop");
+        assert!(started.elapsed() < Duration::from_millis(2500), "the bounded stop overran its budget");
+        let _ = child.wait(); // reap our own handle, no zombie left for this process tree
+        assert!(!process_alive(pid), "the dummy child was left running after the stop");
+        assert!(stop_pid(pid, 100), "a repeated stop is a no-op once the pid is gone");
+    }
 }
 
 #[cfg(test)]

@@ -53,9 +53,12 @@ const asExpr = (src) => `(${src.replace(/^const \w+ = /, '').replace(/;\s*$/, ''
   }
   assert.equal((side.match(/updateMemoryScaffolding\(/g) ?? []).length, 3, 'one definition, one fold call and one memoryPassNow call — no duplicate in freshSession');
   assert.ok(!/freshSession\(why\)[\s\S]{0,400}updateMemoryScaffolding/.test(side), 'freshSession leaves the single handoff write to memoryPassNow');
-  // store.test.mjs:53: flushWrites() must stay inside the close handler, and closeMemDb must be awaited after it.
-  const close = side.slice(side.indexOf(".on('close', () => {"));
-  assert.ok(/if \(busy\) syncSession\(\);[\s\S]*flushWrites\(\)/.test(close.slice(0, 900)), 'a running reply is saved before the flush, inside the asserted window');
+  // store.test.mjs: the clean shutdown() saves a running reply before flushing, and closeMemDb is awaited after it.
+  assert.match(side, /\.on\('close', \(\) => shutdown\('stdin_eof'\)\)/, 'stdin EOF runs the clean shutdown');
+  const shutdownAt = side.indexOf('function shutdown(');
+  assert.ok(shutdownAt >= 0, 'the clean shutdown exists');
+  const close = side.slice(shutdownAt, shutdownAt + 1200);
+  assert.ok(/if \(busy\) syncSession\(\);[\s\S]*flushWrites\(\)/.test(close), 'a running reply is saved before the flush, inside the asserted window');
   assert.ok(side.includes('flushWrites().then(() => storeMod.closeMemDb?.())'), 'SQLite close is awaited inside the flush chain');
   assert.ok(side.includes("id === 'memoryrerank'") && side.includes("id === 'memoryconsolidation'"), 'both toggle actions exist');
   assert.ok(side.includes('hybridMemory: {') && side.includes('...memoryStatsSafe()') && side.includes('episodeCount:') && side.includes('handoff: cachedHandoff') && side.includes('lastRerank: { ...lastRerankMeta }'), 'panelState exposes the hybrid memory summary');

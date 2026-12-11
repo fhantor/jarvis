@@ -359,4 +359,103 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   assert.match(errs[0].message, /403/);
 }
 
+// Session resumption handles and goAway are reported; goAway reconnects ahead of the cut-off with the latest handle.
+{
+  const handles = [], goAways = [];
+  const { t, live } = setup({ live: { onSessionHandle: (h) => handles.push(h), onGoAway: (info) => goAways.push(info) } });
+  await live.start();
+  t.calls[0].server({ sessionResumptionUpdate: { resumable: true, newHandle: 'h_123' } });
+  assert.deepEqual(handles, ['h_123'], 'onSessionHandle gets the new resume handle');
+  t.calls[0].server({ goAway: { timeLeft: '10s' } });
+  await tick();
+  assert.deepEqual(goAways, [{ timeLeft: '10s', resumeHandle: 'h_123' }], 'onGoAway reports the time left and handle');
+  assert.equal(t.calls.length, 2);
+  assert.deepEqual(t.calls[1].params.config.sessionResumption, { handle: 'h_123' });
+  live.stop();
+}
+
+// interactionStatus IN_PROGRESS defers a turnComplete; a later IDLE finishes the turn exactly once.
+{
+  const { t, out, live } = setup();
+  await live.start();
+  const s = t.calls[0];
+  s.server(audio('AQID'));
+  assert.equal(live.state, 'speaking');
+  s.server({ serverContent: { interactionStatus: 'IN_PROGRESS', turnComplete: true } });
+  assert.ok(out.some((e) => e.type === 'interactionStatus' && e.status === 'IN_PROGRESS'), 'the status is emitted');
+  assert.equal(live.state, 'speaking', 'a turnComplete while IN_PROGRESS does not end the turn');
+  assert.ok(!out.some((e) => e.type === 'audioEnd'), 'no premature turn end');
+  assert.ok(!out.some((e) => e.type === 'caption' && e.done), 'no premature done captions');
+  s.server({ serverContent: { outputTranscription: { text: 'Still thinking.' } } });
+  assert.equal(live.state, 'speaking', 'her text does not end a deferred turn either');
+  s.server({ serverContent: { interactionStatus: 'IDLE', turnComplete: true } });
+  assert.ok(out.some((e) => e.type === 'audioEnd'), 'IDLE completes the deferred turn');
+  assert.ok(out.some((e) => e.type === 'caption' && e.who === 'jarvis' && e.done), 'the done caption arrives with the deferred end');
+  assert.equal(live.state, 'listening');
+  live.stop();
+}
+{
+  // An IDLE status without turnComplete also closes a deferred turn (the server may split the frames).
+  const { t, out, live } = setup();
+  await live.start();
+  t.calls[0].server(audio('AQID'));
+  t.calls[0].server({ serverContent: { interactionStatus: 'IN_PROGRESS', turnComplete: true } });
+  assert.ok(!out.some((e) => e.type === 'audioEnd'));
+  t.calls[0].server({ serverContent: { interactionStatus: 'IDLE' } });
+  assert.ok(out.some((e) => e.type === 'audioEnd'), 'IDLE alone ends the deferred turn');
+  assert.equal(live.state, 'listening');
+  live.stop();
+}
+
+// After two resumptions a third drop falls back to ONE fresh session; another drop then gives up instead of looping.
+{
+  const { t, out, live } = setup();
+  await live.start();
+  t.calls[0].server({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
+  t.calls[0].drop(1011, '');
+  await tick();
+  assert.equal(t.calls.length, 2);
+  t.calls[1].server({ sessionResumptionUpdate: { newHandle: 'h2', resumable: true } });
+  t.calls[1].drop(1011, '');
+  await tick();
+  assert.equal(t.calls.length, 3);
+  t.calls[2].server({ sessionResumptionUpdate: { newHandle: 'h3', resumable: true } });
+  t.calls[2].drop(1011, '');
+  await tick(); await tick();
+  assert.equal(t.calls.length, 4, 'the third drop uses one fresh session');
+  assert.deepEqual(t.calls[3].params.config.sessionResumption, {}, 'the fresh session starts without a handle');
+  assert.ok(out.some((e) => e.type === 'reconnected' && e.fresh), 'the fallback is a silent fresh reconnect');
+  t.calls[3].drop(1011, '');
+  await tick(); await tick();
+  assert.equal(t.calls.length, 4, 'after the fresh fallback it gives up instead of looping');
+  assert.equal(out.find((e) => e.type === 'error')?.reason, 'dropped');
+  assert.equal(live.state, 'closed');
+}
+
+// A fresh fallback that cannot connect fails with the existing honest dropped reason.
+{
+  const t = fakeTransport();
+  let n = 0;
+  const out = [];
+  const connect = async (p) => {
+    n += 1;
+    if (n === 4) throw new Error('socket hang up'); // the fresh fallback attempt fails
+    return t.connect(p);
+  };
+  const live = createLive({ connect, emit: (e) => out.push(e), key: 'k', model: 'm', voice: 'v', systemInstruction: '' });
+  await live.start();
+  t.calls[0].server({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
+  t.calls[0].drop(1011, '');
+  await tick();
+  t.calls[1].server({ sessionResumptionUpdate: { newHandle: 'h2', resumable: true } });
+  t.calls[1].drop(1011, '');
+  await tick();
+  t.calls[2].server({ sessionResumptionUpdate: { newHandle: 'h3', resumable: true } });
+  t.calls[2].drop(1011, '');
+  await tick(); await tick();
+  assert.equal(t.calls.length, 3, 'the failed fresh attempt never produced a session');
+  assert.equal(out.find((e) => e.type === 'error')?.reason, 'dropped');
+  assert.equal(live.state, 'closed');
+}
+
 console.log('live ok');

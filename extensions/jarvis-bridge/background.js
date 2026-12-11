@@ -3,13 +3,15 @@ let token = '';
 let bridgePort = 17373;
 let retryTimer = null;
 let pingTimer = null;
-let backoff = 1000;
+let pongTimer = null;
+let backoff = 500;
 let connected = false;
 let browser = 'Chromium';
-let hubId = null;
-let sidecarPid = null;
+let activeHubId = null;
+let activeHubPid = null;
 let lastPongAt = 0;
-const PONG_TIMEOUT_MS = 45_000;
+const PING_INTERVAL_MS = 10_000;
+const PONG_TIMEOUT_MS = 5_000;
 
 const internal = (url = '') => /^(?:chrome|brave|edge):\/\//i.test(String(url));
 const allowedInternal = /^(?:brave|chrome|edge):\/\/(?:settings|extensions|downloads|history|bookmarks|version|apps|newtab)(?:[/?#]|$)/i;
@@ -46,16 +48,62 @@ async function settings() {
 function scheduleConnect() {
   clearTimeout(retryTimer);
   retryTimer = setTimeout(() => { retryTimer = null; connect(); }, backoff);
-  backoff = Math.min(15_000, Math.max(1000, backoff * 2));
+  backoff = Math.min(5000, Math.max(500, backoff * 2));
+}
+
+function clearHeartbeat() {
+  if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+  if (pongTimer) { clearTimeout(pongTimer); pongTimer = null; }
+}
+
+function resetHub() {
+  connected = false;
+  activeHubId = null;
+  activeHubPid = null;
+}
+
+// One heartbeat per socket: a ping every PING_INTERVAL_MS, and its pong must come back inside PONG_TIMEOUT_MS or the
+// socket is dead (the sidecar was killed or restarted) and we force a reconnect instead of showing a stale Connected.
+function startHeartbeat(ws) {
+  clearHeartbeat();
+  pingTimer = setInterval(() => {
+    if (socket !== ws || !ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+      if (pongTimer) clearTimeout(pongTimer);
+      pongTimer = setTimeout(() => {
+        pongTimer = null;
+        console.warn('[jarvis-bridge] PONG_TIMEOUT_MS exceeded; forcing reconnect');
+        clearHeartbeat();
+        resetHub();
+        try { ws.close(4001, 'pong_timeout'); } catch {}
+      }, PONG_TIMEOUT_MS);
+    } catch {
+      clearHeartbeat();
+      resetHub();
+      try { ws.close(); } catch {}
+    }
+  }, PING_INTERVAL_MS);
+}
+
+// welcome (older sidecars) and hello_ack (current handshake) carry the same hub identity; either one starts the call.
+function acceptHub(ws, message) {
+  if (socket !== ws) return;
+  connected = true;
+  activeHubId = message.hubId ? String(message.hubId) : activeHubId;
+  activeHubPid = message.pid ?? activeHubPid;
+  lastPongAt = Date.now();
+  startHeartbeat(ws);
 }
 
 async function connect() {
   await settings();
   await detectBrowser();
   connected = false;
-  hubId = null;
-  sidecarPid = null;
+  activeHubId = null;
+  activeHubPid = null;
   lastPongAt = 0;
+  clearHeartbeat();
   if (!token) return;
   try { socket?.close(); } catch {}
   let ws;
@@ -65,45 +113,29 @@ async function connect() {
   } catch { return scheduleConnect(); }
   ws.addEventListener('open', () => {
     if (socket !== ws) return;
-    backoff = 1000;
+    backoff = 500;
     ws.send(JSON.stringify({ type: 'hello', browser: browserName(), profileId: 'chromium-default', ua: navigator.userAgent }));
-    clearInterval(pingTimer);
-    lastPongAt = Date.now();
-    pingTimer = setInterval(() => {
-      if (socket !== ws) return;
-      if (lastPongAt && Date.now() - lastPongAt > PONG_TIMEOUT_MS) {
-        connected = false;
-        hubId = null;
-        sidecarPid = null;
-        try { ws.close(); } catch {}
-        return;
-      }
-      try { ws.send(JSON.stringify({ type: 'ping' })); }
-      catch { try { ws.close(); } catch {} }
-    }, 15_000);
   });
   ws.addEventListener('message', async (ev) => {
     if (socket !== ws) return;
     let m; try { m = JSON.parse(ev.data); } catch { return; }
-    if (m.type === 'welcome' && m.hubId) {
-      connected = true;
-      hubId = String(m.hubId);
-      sidecarPid = m.pid ?? null;
-      lastPongAt = Date.now();
+    if ((m.type === 'welcome' || m.type === 'hello_ack') && m.hubId) {
+      acceptHub(ws, m);
       return;
     }
     if (m.type === 'pong') {
-      if (hubId && m.hubId && String(m.hubId) !== hubId) {
-        connected = false;
-        hubId = null;
-        sidecarPid = null;
-        try { ws.close(); } catch {}
+      if (pongTimer) { clearTimeout(pongTimer); pongTimer = null; }
+      // A pong from another hub means the sidecar restarted under us: drop this socket and reconnect cleanly.
+      if (m.hubId && activeHubId && String(m.hubId) !== activeHubId) {
+        clearHeartbeat();
+        resetHub();
+        try { ws.close(4001, 'hub_mismatch'); } catch {}
         return;
       }
       lastPongAt = Date.now();
-      if (m.hubId) hubId = String(m.hubId);
-      if (m.pid) sidecarPid = m.pid;
-      if (hubId || m.hubId) connected = true;
+      if (m.hubId) activeHubId = String(m.hubId);
+      if (m.pid != null) activeHubPid = m.pid;
+      connected = true;
       return;
     }
     if (m.id == null || !m.method) return;
@@ -116,18 +148,16 @@ async function connect() {
   });
   ws.addEventListener('close', () => {
     if (socket !== ws) return;
-    connected = false;
-    hubId = null;
-    sidecarPid = null;
+    clearHeartbeat();
+    resetHub();
     lastPongAt = 0;
-    clearInterval(pingTimer); pingTimer = null;
     scheduleConnect();
   });
   ws.addEventListener('error', () => {
     if (socket !== ws) return;
-    connected = false;
-    hubId = null;
-    sidecarPid = null;
+    clearHeartbeat();
+    resetHub();
+    lastPongAt = 0;
   });
 }
 
@@ -703,11 +733,11 @@ async function rpc(method, params) {
 chrome.alarms.create('jarvis-keepalive', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name !== 'jarvis-keepalive') return;
-  const stale = connected && lastPongAt && Date.now() - lastPongAt > PONG_TIMEOUT_MS;
+  const stale = connected && lastPongAt && Date.now() - lastPongAt > PING_INTERVAL_MS + PONG_TIMEOUT_MS * 2;
   if (!connected || stale) connect();
 });
-chrome.storage.onChanged.addListener((changes, area) => { if (area === 'local' && (changes.token || changes.port)) { backoff = 1000; connect(); } });
-chrome.runtime.onMessage.addListener((m, _sender, respond) => { if (m?.type === 'jarvis-status') respond({ connected, browser: browserName(), port: bridgePort, hubId, pid: sidecarPid, lastPongAt }); });
+chrome.storage.onChanged.addListener((changes, area) => { if (area === 'local' && (changes.token || changes.port)) { backoff = 500; connect(); } });
+chrome.runtime.onMessage.addListener((m, _sender, respond) => { if (m?.type === 'jarvis-status') respond({ connected, browser: browserName(), port: bridgePort, hubId: activeHubId, pid: activeHubPid, lastPongAt }); });
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
 connect();

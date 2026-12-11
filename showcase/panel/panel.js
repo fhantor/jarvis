@@ -352,9 +352,12 @@
   }
 
   // ---------------------------------------------------------------- Home
+  // Home's bridge line: a port conflict must be explicit (another process owns 17373), and a listening-but-not-yet-
+  // connected hub must not read as "Offline". The hub/PID shown here is the same identity the extension popup shows.
   function browserBridgeStatus(d = {}) {
-    if (d.bridgeError === 'EADDRINUSE') return 'Browser bridge: Port 17373 busy (restart Jarvis to reclaim hub)';
-    if (d.browserMode === 'extension') return `Browser bridge: Extension connected · hub ${d.bridgeHubId ?? 'unknown'} (PID ${d.bridgePid ?? 'unknown'})`;
+    if (d.bridgeError === 'EADDRINUSE') return `Browser bridge: PORT_OCCUPIED (${d.bridgePort ?? 17373}) — another process holds the port`;
+    if (d.browserMode === 'extension') return `Browser bridge: Connected · hub ${d.bridgeHubId ?? 'unknown'}${d.bridgePid ? ` (PID ${d.bridgePid})` : ''}`;
+    if (d.bridgeListening) return `Browser bridge: Listening · hub ${d.bridgeHubId ?? 'unknown'} (waiting for the extension)`;
     if (d.browserMode === 'cdp') return `Browser bridge: CDP :${d.cdpPort ?? 9222} fallback`;
     return `Browser bridge: Extension not connected · hub ${d.bridgeHubId ?? 'unknown'} (screen fallback ready)`;
   }

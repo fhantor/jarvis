@@ -442,5 +442,21 @@ console.log('mixed-DPI, allow-cache, freshness and operator tools tests: passed'
     await h.tool('act_in_app').execute({ target: 'front', steps: [{ do: 'type', text: 'hi' }] });
     assert.deepEqual(focusCalls(), ['window:7'], 'the read window is restored after the gate popup');
   }
+  // A window read in an EARLIER turn is stale: it must never override the pre-popup app (same turn-scoped rule as
+  // act_in_app's sameApp). Old code focused window:7 here; the guard now falls back to priorFront.app.
+  reset();
+  {
+    const { tools, nextTurn } = createTools({
+      allowActions: () => true, ui: () => {}, ask: async () => 'yes', openUrl: async () => {}, onCommitments: async () => {},
+      showList: () => {}, fmtWhen: String, commitmentsText: () => '', userName: 'Test', workdir: TMP,
+      skipAllow: () => true, som: fakeSom(marks.map((m) => ({ ...m, turn: 1 }))),
+      decision: decisionOf(layer({ injection: no(0.9), destructive: yes(0.9), exfiltration: no(0.9) })),
+    });
+    await tools.find((t) => t.name === 'read_window').execute({ target: 'front' }); // lastRead.win = 7, at turn 0
+    nextTurn(); // the next request: that read is now from an earlier turn
+    const stale = await tools.find((t) => t.name === 'act_on_mark').execute({ id: 3, do: 'fill', text: 'hello' });
+    assert.match(stale, /Filled mark 3/);
+    assert.deepEqual(focusCalls(), ['app:Chrome'], 'a stale window id never overrides the pre-popup app after a popup');
+  }
   console.log('focus restore after Allow tests: passed');
 }

@@ -167,7 +167,8 @@ for (const [kind, extra, label] of [
   assert.match(extension, /pointerdown[\s\S]*mousedown[\s\S]*pointerup[\s\S]*mouseup[\s\S]*'click'/);
   assert.match(extension, /noChange:/);
   assert.match(extension, /isSensitiveInput/);
-  assert.match(extension, /if \(hubId \|\| m\.hubId\) connected = true;/);
+  assert.match(extension, /const PING_INTERVAL_MS = 10_000/, 'the extension heartbeat pings every 10 s');
+  assert.match(extension, /startHeartbeat\(ws\)/, 'the validated handshake starts the heartbeat');
   // Real writes: the field's own read-back decides the result; a synthetic manual mutation can never fake success.
   assert.match(extension, /readElementText/, 'type/fill verify the field read-back');
   assert.match(extension, /isEditableTarget/, 'only text targets are focused or clicked for typing');

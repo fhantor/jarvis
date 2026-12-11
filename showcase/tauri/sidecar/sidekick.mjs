@@ -5,6 +5,7 @@
 // in:  {type:'menu', id} {type:'answer', id, text} {type:'ui_ready'}
 // out: {type:'menu', items} {type:'ui', msg} {type:'overlays', ids}
 import { CONFIG_PATH, DATA_DIR, JARVIS_DIR } from './datadir.mjs';
+import { acquireSidecarLock } from './sidecar-lock.mjs';
 import { Agent } from '@kenkaiiii/gg-agent';
 import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
@@ -107,6 +108,10 @@ const send = (o) => {
   }
 };
 process.stdout.on('error', (e) => { if (e?.code !== 'EPIPE') console.error('stdout error', e?.message ?? e); });
+// One sidecar per data folder: take the PID lock before anything below touches settings, memory or the bridge. A
+// leftover instance holding it is asked to leave (only after a best-effort name check proves it is ours), so a
+// doubled launch or a crashed app never leaves two sidecars racing for the bridge port. Released on shutdown/exit.
+const releaseSidecarLock = acquireSidecarLock(path.join(DATA_DIR, 'sidecar.pid'));
 // While the setup guide is open, Sidekick talks through it instead of the desktop overlay.
 let onboarding = false;
 let focusBlock = null, focusTimer = null; // focus mode (below)
@@ -4156,6 +4161,38 @@ async function onGuide(m) {
   }
 }
 
+// One clean shutdown for every way the sidecar can be asked to leave: stdin EOF (the shell closed the pipe, the
+// normal path), SIGTERM (the OS, a handing-over second instance, or the PID-lock takeover) and SIGINT. It runs once,
+// releases the single-instance lock, flushes state and exits inside the shell's 1000/1500 ms stop budget.
+let shuttingDown = false;
+function shutdown(why = 'quit') {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logLine('sidecar_shutdown', { why });
+  try {
+    if (busy) syncSession();
+    cortexBrain.abortActive('Jarvis is quitting.');
+    liveCall.hangUp('quit');
+    stopWindowWatch();
+    if (backfillTimer) {
+      clearInterval(backfillTimer);
+      backfillTimer = null;
+    }
+    hands?.stopAll?.();
+    codingDelegate.shutdown();
+    agents.stopAll('quit', { shutdown: true });
+    extBridge.close().catch(() => {});
+    mcp.dispose();
+    closeSpare();
+  } catch (error) {
+    console.error('shutdown', error?.message ?? error);
+  }
+  releaseSidecarLock();
+  // Cap the flush well under the shell's stop budget (sidecar.rs: 1000 ms on quit, 1500 ms on app exit) so a slow disk
+  // can never leave an orphan holding the bridge port.
+  Promise.race([flushWrites().then(() => storeMod.closeMemDb?.()), new Promise((r) => setTimeout(r, 900))]).finally(() => process.exit(0));
+}
+
 // ---------- main ----------
 createInterface({ input: process.stdin }).on('line', (line) => {
   let m;
@@ -4293,23 +4330,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'agent_open') agents.openFile(String(m.id), String(m.path ?? '')).catch((e) => console.error('agent open', e));
   else if (m.type === 'agent_folder') agents.openFolder(String(m.id), { files: m.files === true }).catch((e) => console.error('agent folder', e));
   else if (m.type === 'agent_dismiss') agents.dismiss(String(m.id));
-}).on('close', () => {
-  if (busy) syncSession();
-  cortexBrain.abortActive('Jarvis is quitting.');
-  liveCall.hangUp('quit');
-  stopWindowWatch();
-  if (backfillTimer) {
-    clearInterval(backfillTimer);
-    backfillTimer = null;
-  }
-  hands?.stopAll?.();
-  codingDelegate.shutdown();
-  agents.stopAll('quit', { shutdown: true });
-  extBridge.close().catch(() => {});
-  mcp.dispose();
-  closeSpare();
-  Promise.race([flushWrites().then(() => storeMod.closeMemDb?.()), new Promise((r) => setTimeout(r, 3000))]).finally(() => process.exit(0));
-});
+}).on('close', () => shutdown('stdin_eof'));
+
+// A graceful terminate from the OS or from the new sidecar's PID-lock takeover must flush state and release the lock
+// too, instead of dying abruptly mid-write.
+process.on('SIGTERM', () => shutdown('sigterm'));
+process.on('SIGINT', () => shutdown('sigint'));
 
 // Retired sign-ins (Claude from before Claude Code, the old ChatGPT, Kimi, Grok and Google ones) no longer work:
 // each is removed from auth.json, and said once.

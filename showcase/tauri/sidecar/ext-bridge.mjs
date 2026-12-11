@@ -84,7 +84,7 @@ export function createExtBridge({
   const tokenFile = path.resolve(tokenPath);
   const hubMetadataPath = path.join(path.dirname(tokenFile), 'bridge-hub.json');
   const token = readOrCreateToken(tokenFile);
-  const hubId = randomBytes(4).toString('hex');
+  const hubId = randomBytes(6).toString('hex');
   const sidecarPid = process.pid;
   const startedAt = now();
   const clients = new Map();
@@ -142,7 +142,14 @@ export function createExtBridge({
           return;
         }
         listening = false;
-        bindError = { code: String(error?.code ?? 'EBIND'), message: String(error?.message ?? error) };
+        // A conflicted port needs a message a human can act on; the code stays EADDRINUSE for callers/tests.
+        const code = String(error?.code ?? 'EBIND');
+        bindError = {
+          code,
+          message: code === 'EADDRINUSE'
+            ? `Port ${listeningPort} is already occupied by another process`
+            : String(error?.message ?? error),
+        };
         console.error(`[ext-bridge] failed to bind ${host}:${listeningPort} (${bindError.code}): ${bindError.message}`);
         try { onError(bindError); } catch {}
         announce();
@@ -211,8 +218,13 @@ export function createExtBridge({
         if (m?.type === 'hello') {
           client.browser = String(m.browser || browserFrom(m.ua));
           client.profileId = String(m.profileId ?? '');
+          // The deterministic handshake: answer the extension's hello with the hub identity it must track. The
+          // initial welcome frame stays for older installed extensions that wait for it instead.
+          sendJson(client, { type: 'hello_ack', hubId, pid: sidecarPid, version, tokenValidated: true });
         } else if (m?.type === 'ping') {
-          sendJson(client, { type: 'pong', ts: now(), hubId, pid: sidecarPid });
+          // Echo the extension's timestamp so it can measure the real round trip; fall back to our clock if absent.
+          const ts = Number.isFinite(Number(m.ts)) ? Number(m.ts) : now();
+          sendJson(client, { type: 'pong', ts, hubId, pid: sidecarPid });
         } else if (m?.id != null && ('ok' in m || 'result' in m || 'error' in m)) {
           const p = pending.get(String(m.id));
           if (!p) continue;
@@ -254,6 +266,23 @@ export function createExtBridge({
     get hubMetadataPath() { return hubMetadataPath; },
     getToken: () => token,
     get connected() { return listening && [...clients.values()].some((c) => c.socket?.writable && !c.socket.destroyed); },
+    /** One of STOPPED | PORT_OCCUPIED | CONNECTED | LISTENING, for the panel's bridge indicator. */
+    get status() {
+      if (closed) return 'STOPPED';
+      if (bindError?.code === 'EADDRINUSE') return 'PORT_OCCUPIED';
+      if (api.connected) return 'CONNECTED';
+      return 'LISTENING';
+    },
+    getStatus: () => ({
+      status: api.status,
+      hubId,
+      pid: sidecarPid,
+      port: listeningPort,
+      listening,
+      connected: api.connected,
+      bindError,
+      clients: clients.size,
+    }),
     available: async () => api.connected,
     clients: () => [...clients.values()].map((c) => ({ id: c.id, browser: c.browser, activeTab: c.activeTab })),
     call,
@@ -282,7 +311,11 @@ export function createExtBridge({
       return new Promise((resolve) => server.close(() => resolve()));
     },
   };
-  ready.catch(() => {});
+  ready.catch((error) => {
+    // Not silent on purpose: a stale sidecar holding the port used to look "Offline" with no explanation, while the
+    // extension said Connected. The failure is also surfaced via onError/bindError/panel; this is the local trace.
+    console.error(`[ext-bridge] not listening: ${error?.code ?? 'EBIND'} ${error?.message ?? error}`);
+  });
   // Avoid an unused-state lint for the terminal flag while keeping close idempotent.
   Object.defineProperty(api, 'closed', { get: () => closed });
   return api;

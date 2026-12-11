@@ -420,7 +420,10 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.match(menuBranch, /liveCall\.hangUp\('switch'\)[^]*saveConfig\(\)/, 'hangs up before saving the new mode');
   assert.match(menuBranch, /voiceConfig\(\)/);
   assert.match(src, /m\.type === 'system_sleep'\) liveCall\.hangUp\('sleep'\)/);
-  assert.match(src, /\.on\('close', \(\) => \{[^]{0,200}liveCall\.hangUp\('quit'\)/);
+  // Track 1: stdin EOF now goes through the one clean shutdown(), which hangs up the call and releases the lock.
+  assert.match(src, /\.on\('close', \(\) => shutdown\('stdin_eof'\)\)/, 'stdin EOF runs the clean shutdown');
+  const shutdownBranch = src.slice(src.indexOf('function shutdown('), src.indexOf('function shutdown(') + 600);
+  assert.match(shutdownBranch, /liveCall\.hangUp\('quit'\)/, 'shutdown hangs up the live call');
   assert.match(src, /type: 'voice_config',[^\n]*live: voiceModeOf\(config\) === 'live'/);
   assert.match(src, /m\.type === 'live_toggle'\) \{ if \(voiceModeOf\(config\) === 'live'\)/, 'a tap only calls in Live mode');
   // Memory and route notes are silent context; agent updates and completions still speak.

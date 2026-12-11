@@ -1465,14 +1465,15 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
             const actionWord = kind === 'click' ? 'Clicking' : kind === 'fill' ? 'Filling' : kind === 'type' ? 'Typing' : kind === 'append' ? 'Appending' : 'Choosing';
             highlightTarget(mark.bounds, `Jarvis · ${actionWord} ${words}`, 'point', 1800);
           }
-          // Put the user's window back after any popup, before anything is dispatched. A real target only: the window
-          // or non-generic app from this turn's read first, then the pre-popup front app — never 'front' (after a
-          // popup that is Jarvis itself) and never a browser page title.
+          // Put the user's window back after any popup, before anything is dispatched. A real target only, and only
+          // from THIS turn's read (a stale window id from an earlier request must not override the pre-popup app; the
+          // same rule act_in_app applies via sameApp): this-turn window → this-turn non-generic app → priorFront.app.
+          // Never 'front' (after a popup that is Jarvis itself) and never a browser page title.
           const refocusAfterConfirm = async () => {
             if (!didConfirm || !HANDS) return;
-            const spec = lastRead?.win != null
+            const spec = lastRead?.turn === turn && lastRead?.win != null
               ? `window:${lastRead.win}`
-              : lastRead?.app && !/^(front|browser)$/i.test(lastRead.app)
+              : lastRead?.turn === turn && lastRead?.app && !/^(front|browser)$/i.test(lastRead.app)
                 ? `app:${lastRead.app}`
                 : priorFront?.app ? `app:${priorFront.app}` : null;
             if (!spec) return;

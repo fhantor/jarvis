@@ -61,7 +61,7 @@ export const langLine = (code) => {
  * instruction (the Live API guide), so it isn't sent as speechConfig.languageCode. onToolCancel: called with
  * { ids, names } when Gemini drops running calls (the user cut in), so their status can end instead of hanging.
  */
-export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFilter = null, useDefaultGuidance = true, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, watchdogMs = 4500, onTurn = null, onTool = null, onToolCancel = null, ...liveOpts }) {
+export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFilter = null, useDefaultGuidance = true, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, watchdogMs = 4500, onTurn = null, onTool = null, onToolCancel = null, onSessionHandle = null, onGoAway = null, ...liveOpts }) {
   const running = new Map(); // call id → { ac, name }
   const held = []; // agent news waiting for a quiet moment
   let watchdog = null, watchdogFired = false, speaking = false, pendingToolFollowup = false;
@@ -142,6 +142,13 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
   }
   const live = createLive({
     ...liveOpts,
+    // The caller may persist/observe the resumption handle; the app also wants the goAway as a UI-friendly event, so it
+    // is forwarded to the caller (livecall logs it) while live.mjs itself keeps doing the silent reconnect.
+    onSessionHandle: (nextHandle) => { try { onSessionHandle?.(nextHandle); } catch {} },
+    onGoAway: (info = {}) => {
+      try { onGoAway?.(info); } catch {}
+      emit({ type: 'goAway', timeLeft: info?.timeLeft ?? null, resumeHandle: info?.resumeHandle ?? null });
+    },
     systemInstruction: () => {
       const lang = val(speechLang);
       const includeGuidance = typeof useDefaultGuidance === 'function' ? useDefaultGuidance() : useDefaultGuidance;

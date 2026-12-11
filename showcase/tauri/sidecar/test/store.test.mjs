@@ -47,10 +47,15 @@ assert.equal((await S.loadLatestSession()).id, s.id, 'a conversation quiet for d
   assert.equal((await S.loadLatestSession()).id, s.id, 'the conversation before the chat resumes, not the chat');
   fs.unlinkSync(path.join(dir, 'sessions', `${chat.id}.json`));
 }
-// Regression: a reply still running when the app restarted (an update) wasn't saved.
+// Regression: a reply still running when the app restarted (an update) wasn't saved. Track 1 routes stdin EOF
+// through the one clean shutdown(), so the save-before-flush lives there now.
 {
-  const side = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8'), close = side.slice(side.indexOf(".on('close', () => {"));
-  assert.ok(/if \(busy\) syncSession\(\);[\s\S]*flushWrites\(\)/.test(close.slice(0, 900)), 'closing saves a running reply before flushing');
+  const side = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
+  assert.match(side, /\.on\('close', \(\) => shutdown\('stdin_eof'\)\)/, 'stdin EOF runs the clean shutdown');
+  const shutdownAt = side.indexOf('function shutdown(');
+  assert.ok(shutdownAt >= 0, 'the clean shutdown exists');
+  const shutdownBranch = side.slice(shutdownAt, shutdownAt + 1200);
+  assert.ok(/if \(busy\) syncSession\(\);[\s\S]*flushWrites\(\)/.test(shutdownBranch), 'closing saves a running reply before flushing');
 }
 
 // corrupt newest session → skipped, kept aside, older one still loads

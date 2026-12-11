@@ -27,7 +27,7 @@ use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem,
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
 
-use sidecar::{restart_sidecar, spawn_sidecar, stop_sidecar};
+use sidecar::{restart_sidecar, spawn_sidecar, stop_sidecar_transactional};
 use voice::{init_hotkeys, set_esc, set_hotkey, start_voice, stop_voice, to_voice, voice_binary};
 
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
@@ -1974,7 +1974,7 @@ fn main() {
         .on_menu_event(|app, e| match e.id.as_ref() {
             "quit" => {
                 sidecar::QUITTING.store(true, Ordering::SeqCst);
-                stop_sidecar(app, 1000);
+                stop_sidecar_transactional(app, 1500);
                 app.exit(0);
             }
             "restart" => restart_sidecar(app),
@@ -2032,10 +2032,22 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("failed to run Jarvis")
-        .run(|_, e| {
-            if matches!(e, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+        .run(|app, e| match e {
+            // The last bounded stop. ExitRequested is the right place to block: the event loop is already on its way
+            // out, and the transactional stop closes stdin (sidekick flushes and leaves) before force-killing a stuck
+            // tree, so no jarvis-node.exe survives the app closing.
+            tauri::RunEvent::ExitRequested { .. } => {
                 sidecar::QUITTING.store(true, Ordering::SeqCst);
+                stop_sidecar_transactional(app, 1500);
             }
+            // A path that reaches Exit without ExitRequested still stops a handle; it is a no-op when the slot is gone.
+            tauri::RunEvent::Exit => {
+                sidecar::QUITTING.store(true, Ordering::SeqCst);
+                if app.state::<Sidecar>().0.lock().unwrap().is_some() {
+                    stop_sidecar_transactional(app, 1500);
+                }
+            }
+            _ => {}
         });
 }
 

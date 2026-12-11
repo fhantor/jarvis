@@ -258,6 +258,13 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       case 'reconnected':
         log('live_reconnected', { attempt: e.attempt, resumed: !!e.resumed, fresh: !!e.fresh });
         return;
+      // The server announced the session is about to expire; live.mjs already reconnects with the handle silently.
+      case 'goAway':
+        log('live_go_away', { timeLeft: e.timeLeft ?? null, handle: !!e.resumeHandle });
+        return;
+      // Informational only: live.mjs uses it to defer a premature turnComplete; nothing for the UI to do.
+      case 'interactionStatus':
+        return;
       case 'vadFallback':
         log('live_vad_fallback', { reason: String(e.reason ?? '').slice(0, 180) });
         return;

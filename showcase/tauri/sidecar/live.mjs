@@ -81,7 +81,7 @@ export const val = (x) => (typeof x === 'function' ? x() : x);
  * key, systemInstruction and tools may be values or functions (read again on every connect, so a reconnect gets
  * fresh context). connect defaults to the real Gemini socket for the key.
  */
-export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect, reconnectDelayMs = null, retryNoHandle = false, effort = null, reconnectOnEffort = true, suppressMidCallContext = false, vadConfig = EXTENDED_VAD_CONFIG }) {
+export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect, reconnectDelayMs = null, retryNoHandle = false, effort = null, reconnectOnEffort = true, suppressMidCallContext = false, vadConfig = EXTENDED_VAD_CONFIG, onSessionHandle = null, onGoAway = null }) {
   // Legacy callers keep the one-drop-without-a-handle error. Supplying reconnectDelayMs (0, a number or a function
   // of the attempt) opts into silent reconnect even before a resumption handle arrives.
   const delayOf = reconnectDelayMs == null
@@ -93,6 +93,10 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
   let sessionThinking = null; // the thinkingConfig the current socket was opened with; a resume must reuse it
   let sessionVad = null; // the realtimeInputConfig the current socket was opened with
   let session = null, gen = 0, handle = null, stopped = true, tries = 0;
+  // Consecutive resumptions in a row without hearing anything back; after two, one fresh session is allowed.
+  let resumeAttempts = 0, freshFallbackUsed = false;
+  // interactionStatus tells us when the server is still working; a turnComplete while IN_PROGRESS must be deferred.
+  let interactionStatus = null, deferredTurnComplete = false, endedOnStatus = false;
   let turn = 0, audioOut = false, heard = '', said = '';
   let userTurn = true; // the next words heard start a new turn of theirs
   let userTurnDispatched = false; // the current words have already been sent to the caller as a userTurn
@@ -173,16 +177,41 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
 
   function onMessage(m) {
     tries = 0;
-    if (m.sessionResumptionUpdate?.resumable && m.sessionResumptionUpdate.newHandle) handle = m.sessionResumptionUpdate.newHandle;
-    if (m.goAway) { if (handle || silentReconnect) open(true, { hadHandle: !!handle, fresh: pendingReconfig }); return; }
+    // Real conversation content proves the session is healthy again; control frames alone do not reset the resume
+    // budget (a server that keeps dropping right after a handle update must still hit the fresh fallback).
+    if (m.serverContent || m.toolCall || m.toolCallCancellation) { resumeAttempts = 0; freshFallbackUsed = false; }
+    if (m.sessionResumptionUpdate?.resumable && m.sessionResumptionUpdate.newHandle) {
+      handle = m.sessionResumptionUpdate.newHandle;
+      try { onSessionHandle?.(handle); } catch {}
+    }
+    if (m.goAway) {
+      try { onGoAway?.({ timeLeft: m.goAway?.timeLeft ?? null, resumeHandle: handle }); } catch {}
+      if (handle || silentReconnect) { open(true, { hadHandle: !!handle, fresh: pendingReconfig }); return; }
+      return;
+    }
     const c = m.serverContent;
+    const status = c?.interactionStatus ? String(c.interactionStatus).toUpperCase() : null;
+    if (status) {
+      interactionStatus = status;
+      emit({ type: 'interactionStatus', status });
+      // An IDLE/other final status without a turnComplete in the same frame closes a deferred turn.
+      if (deferredTurnComplete && status !== 'IN_PROGRESS' && !c.turnComplete) {
+        deferredTurnComplete = false;
+        endTurn(); setState('listening'); endedOnStatus = true;
+      }
+    }
     // A cut-in wipes what was half heard: those words must never become the next turn's request.
     if (c?.interrupted) {
       emit({ type: 'interrupted' });
       audioOut = false; heard = ''; said = ''; turn++; userTurn = true; userTurnDispatched = false;
+      interactionStatus = null; deferredTurnComplete = false; endedOnStatus = false;
       setState('listening');
     }
-    if (userTurn && c?.inputTranscription?.text) { userTurn = false; emit({ type: 'turn' }); }
+    if (userTurn && c?.inputTranscription?.text) {
+      userTurn = false;
+      interactionStatus = null; deferredTurnComplete = false; endedOnStatus = false;
+      emit({ type: 'turn' });
+    }
     if (c?.inputTranscription?.text) {
       heard += c.inputTranscription.text;
       emit({ type: 'caption', who: 'user', text: heard, done: false });
@@ -211,7 +240,11 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       said += c.outputTranscription.text;
       emit({ type: 'caption', who: 'jarvis', text: said, done: false });
     }
-    if (c.turnComplete) { endTurn(); setState('listening'); }
+    if (c.turnComplete) {
+      if (endedOnStatus) { endedOnStatus = false; }
+      else if (interactionStatus === 'IN_PROGRESS') deferredTurnComplete = true;
+      else { deferredTurnComplete = false; endTurn(); setState('listening'); }
+    }
   }
 
   async function onClose(e, closedGen = gen) {
@@ -224,13 +257,25 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     const had = !!handle;
     // No handle on a plain close is still the legacy error unless silent retry was explicitly enabled.
     if (!had && !silentReconnect) return fail('dropped', e?.reason || `The Live call closed (code ${e?.code ?? '?'})`);
-    if (tries >= RETRIES) return fail('dropped', 'The Live call kept dropping');
     session = null; // the socket is gone: notes wait here until the silent reconnect opens a new one
+    // Two resumptions in a row without hearing anything back is enough: try one fresh session, then give up rather
+    // than loop forever on an expired handle.
+    let freshFallback = false;
+    if (had && resumeAttempts >= 2) {
+      if (freshFallbackUsed) return fail('dropped', 'The Live call kept dropping');
+      freshFallbackUsed = true;
+      freshFallback = true;
+    } else if (tries >= RETRIES) {
+      return fail('dropped', 'The Live call kept dropping');
+    } else if (had) {
+      resumeAttempts += 1;
+    }
     const ms = silentReconnect ? delayOf({ tries: tries + 1 }) : 0; // legacy handle-reconnects were immediate
     if (ms > 0) await new Promise((r) => setTimeout(r, ms));
     else await Promise.resolve(); // 0 keeps tests synchronous enough to observe with one tick
     if (stopped || closedGen !== gen) return; // a newer call or hang-up replaced the closing one during backoff
-    open(true, { hadHandle: had }); // no 'connecting' or 'closed' state: the reconnect is silent
+    // A fresh fallback is still a silent reconnect: no state flash, pending context/notes go into the new session.
+    open(true, freshFallback ? { hadHandle: false, fresh: true, fallback: true } : { hadHandle: had });
   }
 
   // Opens a connection (a resumption when resuming, unless info.fresh asks for a new session instead); the one
@@ -286,6 +331,7 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     } catch (err) {
       if (g !== gen || stopped) return;
       if (useMinimalVadFallback(err)) return open(!!resuming, { hadHandle: false, fresh: true });
+      if (info.fallback) return fail('dropped', err?.message || 'The Live call could not be restored');
       fail(reasonFor(err?.message, err?.code) ?? 'network', err?.message);
     }
   }
@@ -295,7 +341,9 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     async start() {
       if (!stopped) return;
       stopped = false; handle = null; sessionThinking = null; sessionVad = null; appliedEffort = null; appliedVad = null; pendingReconfig = false;
-      tries = 0; userTurn = true; userTurnDispatched = false;
+      tries = 0; resumeAttempts = 0; freshFallbackUsed = false;
+      interactionStatus = null; deferredTurnComplete = false; endedOnStatus = false;
+      userTurn = true; userTurnDispatched = false;
       pendingNotes.length = 0; pendingContexts.length = 0;
       await open(false);
     },
