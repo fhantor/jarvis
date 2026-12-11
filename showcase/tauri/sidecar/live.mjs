@@ -12,12 +12,32 @@
 //   {type:'interrupted'}           you cut in: stop playback now
 //   {type:'toolCall', calls}       [{id, name, args}]; answer with respond()
 //   {type:'toolCancel', ids}       Gemini dropped those calls (you cut in): abort them
+//   {type:'vadFallback', reason}   the server rejected the extended VAD config; a minimal config is being retried
 //   {type:'error', reason, message}  reason: key | quota | config | network | dropped; the call is over
 import { DEFAULT_LIVE_MODEL } from './voicemode.mjs';
 
 export const LIVE_IN_RATE = 16000;
 export const LIVE_OUT_RATE = 24000;
 const RETRIES = 3; // reconnects in a row with nothing heard back before giving up
+
+// @google/genai 3.6.1 supports these exact strings. A low end sensitivity plus a
+// longer silence window keeps Bengali/Banglish pauses from cutting a sentence short;
+// a high start sensitivity catches the first syllable when the user cuts in.
+export const EXTENDED_VAD_CONFIG = Object.freeze({
+  automaticActivityDetection: Object.freeze({
+    disabled: false,
+    startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+    endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
+    prefixPaddingMs: 250,
+    silenceDurationMs: 1200,
+  }),
+  activityHandling: 'START_OF_ACTIVITY_INTERRUPTS',
+});
+// Some Live models reject the newer sensitivity knobs with WebSocket close 1007.
+// Keep automatic VAD enabled so the call still works, with no extended fields.
+export const MINIMAL_VAD_CONFIG = Object.freeze({
+  automaticActivityDetection: Object.freeze({ disabled: false }),
+});
 
 // The real socket, loaded only when a call is made.
 export const geminiConnect = (key, load = () => import('@google/genai')) => async (params) => {
@@ -60,7 +80,7 @@ export const val = (x) => (typeof x === 'function' ? x() : x);
  * key, systemInstruction and tools may be values or functions (read again on every connect, so a reconnect gets
  * fresh context). connect defaults to the real Gemini socket for the key.
  */
-export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect, reconnectDelayMs = null, retryNoHandle = false, effort = null, reconnectOnEffort = true, suppressMidCallContext = false }) {
+export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect, reconnectDelayMs = null, retryNoHandle = false, effort = null, reconnectOnEffort = true, suppressMidCallContext = false, vadConfig = EXTENDED_VAD_CONFIG }) {
   // Legacy callers keep the one-drop-without-a-handle error. Supplying reconnectDelayMs (0, a number or a function
   // of the attempt) opts into silent reconnect even before a resumption handle arrives.
   const delayOf = reconnectDelayMs == null
@@ -68,7 +88,9 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     : (typeof reconnectDelayMs === 'function' ? reconnectDelayMs : () => Math.max(0, Number(reconnectDelayMs) || 0));
   const silentReconnect = reconnectDelayMs != null || !!retryNoHandle;
   let currentEffort = val(effort) ?? null, appliedEffort = null, pendingReconfig = false;
+  let currentVad = val(vadConfig) ?? EXTENDED_VAD_CONFIG, appliedVad = null, vadFallbackUsed = false;
   let sessionThinking = null; // the thinkingConfig the current socket was opened with; a resume must reuse it
+  let sessionVad = null; // the realtimeInputConfig the current socket was opened with
   let session = null, gen = 0, handle = null, stopped = true, tries = 0;
   let turn = 0, audioOut = false, heard = '', said = '';
   let userTurn = true; // the next words heard start a new turn of theirs
@@ -114,9 +136,26 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
   };
 
   const sameThinking = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  const sameVad = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  const isVadConfigRejection = (error) => {
+    const message = String(error?.message ?? error?.reason ?? error ?? '');
+    const reason = reasonFor(message, error?.code);
+    if (reason === 'key' || reason === 'quota') return false;
+    return (Number(error?.code) === 1007 && reason === 'config')
+      || /(?:realtimeInputConfig|automaticActivityDetection|activityHandling|prefixPaddingMs|silenceDurationMs|speechSensitivity)/i.test(message);
+  };
+  const useMinimalVadFallback = (error) => {
+    if (vadFallbackUsed || sameVad(currentVad, MINIMAL_VAD_CONFIG) || !isVadConfigRejection(error)) return false;
+    vadFallbackUsed = true;
+    currentVad = MINIMAL_VAD_CONFIG;
+    appliedVad = null;
+    emit({ type: 'vadFallback', reason: String(error?.message ?? error ?? 'config rejected').slice(0, 180) });
+    return true;
+  };
   // resume: reuse the thinkingConfig this session was opened with (Gemini refuses a resume that changes it).
   const config = (resume = false) => {
     const thinking = resume ? sessionThinking : thinkingConfigFor(model, val(effort) ?? currentEffort);
+    const realtimeInputConfig = resume && sessionVad ? sessionVad : currentVad;
     return {
       responseModalities: ['AUDIO'],
       ...(voice ? { speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } } : {}),
@@ -127,14 +166,14 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       outputAudioTranscription: {},
       contextWindowCompression: { slidingWindow: {} },
       sessionResumption: handle ? { handle } : {},
-      realtimeInputConfig: { automaticActivityDetection: { disabled: false } },
+      realtimeInputConfig,
     };
   };
 
   function onMessage(m) {
     tries = 0;
     if (m.sessionResumptionUpdate?.resumable && m.sessionResumptionUpdate.newHandle) handle = m.sessionResumptionUpdate.newHandle;
-    if (m.goAway) { if (handle || silentReconnect) open(true, { hadHandle: !!handle }); return; }
+    if (m.goAway) { if (handle || silentReconnect) open(true, { hadHandle: !!handle, fresh: pendingReconfig }); return; }
     const c = m.serverContent;
     // A cut-in wipes what was half heard: those words must never become the next turn's request.
     if (c?.interrupted) {
@@ -175,6 +214,10 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
   }
 
   async function onClose(e, closedGen = gen) {
+    if (stopped || closedGen !== gen) return;
+    if (useMinimalVadFallback(e)) {
+      return open(true, { hadHandle: false, fresh: true });
+    }
     const why = reasonFor(e?.reason, e?.code);
     if (why) return fail(why, e.reason);
     const had = !!handle;
@@ -225,7 +268,9 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       if (g !== gen || stopped) { try { s.close(); } catch {} return; }
       session = s; ready = true;
       sessionThinking = cfg.thinkingConfig ?? null; // exactly what this socket was opened with
+      sessionVad = cfg.realtimeInputConfig ?? null;
       appliedEffort = reqEffort;
+      appliedVad = sessionVad;
       pendingReconfig = false;
       if (!resuming || fresh) tries = 0; // a clean call or a fresh session starts its retry budget over
       // Context and notes held through the drop go into the new session before its reconnected event (no state flash).
@@ -239,6 +284,7 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       setState('listening');
     } catch (err) {
       if (g !== gen || stopped) return;
+      if (useMinimalVadFallback(err)) return open(!!resuming, { hadHandle: false, fresh: true });
       fail(reasonFor(err?.message, err?.code) ?? 'network', err?.message);
     }
   }
@@ -247,7 +293,7 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
   Object.assign(live, {
     async start() {
       if (!stopped) return;
-      stopped = false; handle = null; sessionThinking = null; appliedEffort = null; pendingReconfig = false;
+      stopped = false; handle = null; sessionThinking = null; sessionVad = null; appliedEffort = null; appliedVad = null; pendingReconfig = false;
       tries = 0; userTurn = true; userTurnDispatched = false;
       pendingNotes.length = 0; pendingContexts.length = 0;
       await open(false);
@@ -297,6 +343,22 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       if (live.state === 'listening' && !audioOut) open(true, { hadHandle: false, fresh: true });
       else pendingReconfig = true;
       return currentEffort;
+    },
+    /**
+     * Apply new Live controls (VAD by default) or refresh dynamic system/tool values through
+     * a fresh session. Waiting for a quiet listening boundary avoids cutting off an answer.
+     */
+    reconfigure(nextVad = null, { force = true } = {}) {
+      const wanted = nextVad == null ? currentVad : (val(nextVad) ?? EXTENDED_VAD_CONFIG);
+      const changed = !sameVad(wanted, currentVad);
+      currentVad = wanted;
+      if (!changed && !force) return currentVad;
+      if (changed) emit({ type: 'vad', config: currentVad });
+      if (!session || stopped) return currentVad;
+      handle = null;
+      if (live.state === 'listening' && !audioOut) open(true, { hadHandle: false, fresh: true });
+      else pendingReconfig = true;
+      return currentVad;
     },
     /** Tool results: [{id, name, response}] with the ids from toolCall. */
     respond(functionResponses) { send('sendToolResponse', { functionResponses }); },

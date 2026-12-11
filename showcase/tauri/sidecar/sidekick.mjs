@@ -37,7 +37,7 @@ import { briefNote } from './brief.mjs';
 import { CHECK_MS, DEFAULT_DISTRACTIONS, check as focusCheck, parseDistractions, startBlock } from './focus.mjs';
 import { saveCardImage } from './cardimage.mjs';
 import { cleanWakeName, wakeName } from './wakename.mjs';
-import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, LIVE_MODELS, liveModelOf, liveVoiceOf, setLiveModel, setLiveVoice, setVoiceMode, voiceModeOf } from './voicemode.mjs';
+import { CORTEX_MODES, DEFAULT_CORTEX_MODE, DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, LIVE_MODELS, cortexModeOf, liveModelOf, liveVoiceOf, setCortexMode, setLiveModel, setLiveVoice, setVoiceMode, voiceModeOf } from './voicemode.mjs';
 import { CALL_STATES, CUT_IN, cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
 import { statusLabelForTool } from './hud.mjs';
 import { createEmbedder } from './embed.mjs';
@@ -84,6 +84,10 @@ import { whatsNewOnStart } from './whatsnew.mjs';
 import { createMcp, createMcpTools } from './mcp.mjs';
 import { createLiveBrain, langLine } from './livebrain.mjs';
 import { createLiveVision } from './livevision.mjs';
+import { createPlaybook } from './playbook.mjs';
+import { createCortexPerception } from './cortex-perception.mjs';
+import { createCortexAdapter } from './cortex-adapter.mjs';
+import { createConsultCortexTool, createCortexBrain } from './cortex-brain.mjs';
 import { transcribeWithGemini } from './cloudstt.mjs';
 import { guardTools } from './loopguard.mjs';
 import { deleteSkill, listSkills, readSkill, saveSkill, setExtraSkillsDir, skillIndex } from './skills.mjs';
@@ -199,6 +203,8 @@ const DEFAULTS = {
   cdpPort: 9222, // local Chrome/Edge DevTools port for the browser bridge (JARVIS_CDP_PORT overrides)
   presenceMode: 'dock', // 'dock' keeps Jarvis visible at bottom-right; 'cursor' follows the cursor or uses notch
   liveVision: true, // stream subtle screen changes into an active Live call automatically
+  cortexMode: DEFAULT_CORTEX_MODE, // 'dual_brain' delegates to GG-Agent Cortex; 'direct_live' uses Gemini tools directly
+  cortexVision: 'auto', // Cortex screenshots: auto (only image-capable models), on, or off
   liveAutoDelegate: false, // keep Live turns fast and native without mid-turn background subagent/route races
   searchProvider: 'auto', // 'auto' uses TinyFish when a key is available, 'tinyfish' prefers TinyFish first, 'builtin' uses keyless engines
   tinyfishKeySaved: false, // true when a user-provided TinyFish Search API key was saved in the key store
@@ -264,6 +270,8 @@ let shellInfo = null; // resolves the shell's reply to it: screens, tray, panel,
   // Always-on voice: a config from before these settings, or hand-edited slots, gets validated defaults.
   if (!['auto', 'on', 'off'].includes(config.echoGateMode)) config.echoGateMode = 'auto';
   if (!['dock', 'cursor'].includes(config.presenceMode)) config.presenceMode = 'dock';
+  if (!CORTEX_MODES.includes(config.cortexMode)) config.cortexMode = DEFAULT_CORTEX_MODE;
+  if (!['auto', 'on', 'off'].includes(config.cortexVision)) config.cortexVision = 'auto';
   config.hotkeys = voiceHotkeys(process.platform, config.hotkeys, reservedVoiceKeys());
   // Before voices were per look: the one picked becomes the current look's.
   for (const [one, each] of [['geminiVoice', 'geminiVoices'], ['studioVoice', 'studioVoices']]) {
@@ -1961,21 +1969,23 @@ const LIVE_CORE_TOOLS = new Set([
   'show_visual_board', 'coding_agent',
   'send_agent', 'tell_agent', 'answer_agent', 'agent_report',
 ]);
+const playbook = createPlaybook({ file: path.join(DATA_DIR, 'lessons.json'), log: logLine });
+const captureLiveFrame = async (_reason, { target = 'screen' } = {}) => {
+  if (!HANDS_OK) return null;
+  const file = path.join(os.tmpdir(), `livevision-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.jpg`);
+  try {
+    const activeWindow = await frontData?.().catch(() => null);
+    const res = target === 'front'
+      ? await hands('capture', file, 'front', '1280')
+      : await hands('capture', file, 'screen', '1024');
+    if (!res?.ok) return null;
+    if (process.platform === 'darwin' && !res?.pixels?.length) await fitImage(file).catch(() => {});
+    const data = await fs.readFile(file);
+    return data?.length ? { data, mimeType: 'image/jpeg', activeWindow } : null;
+  } finally { fs.unlink(file).catch(() => {}); }
+};
 const liveVision = createLiveVision({
-  captureFrame: async (_reason, { target = 'screen' } = {}) => {
-    if (!HANDS_OK) return null;
-    const file = path.join(os.tmpdir(), `livevision-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.jpg`);
-    try {
-      const activeWindow = await frontData?.().catch(() => null);
-      const res = target === 'front'
-        ? await hands('capture', file, 'front', '1280')
-        : await hands('capture', file, 'screen', '1024');
-      if (!res?.ok) return null;
-      if (process.platform === 'darwin' && !res?.pixels?.length) await fitImage(file).catch(() => {});
-      const data = await fs.readFile(file);
-      return data?.length ? { data, mimeType: 'image/jpeg', activeWindow } : null;
-    } finally { fs.unlink(file).catch(() => {}); }
-  },
+  captureFrame: captureLiveFrame,
   getActiveWindowBounds: () => frontBounds().catch(() => null),
   getScreenBounds: async () => {
     if (!HANDS_OK) return null;
@@ -1997,6 +2007,68 @@ const liveVision = createLiveVision({
   turnGapMs: 4000,
   log: logLine,
 });
+const liveBaseTools = () => tools.filter((tool) => LIVE_CORE_TOOLS.has(tool.name) && tool.name !== 'consult_cortex');
+const cortexPerception = createCortexPerception({
+  frontData,
+  guiMarks,
+  browserBridge,
+  getLiveVision: () => liveVision,
+  captureLiveFrame,
+  liveLedger,
+  getConfig: () => config,
+  seesImages,
+  log: logLine,
+});
+const cortexAdapter = createCortexAdapter({
+  getModelConfig: () => ({
+    provider: config.provider,
+    model: config.model,
+    cwd: currentWorkspace(),
+    thinking: thinkingFor('default', config.provider, config.model),
+    modelInfo: config.provider === 'local' ? getModel(config.model) : undefined,
+  }),
+  credsFor,
+  claudeCodeRoute,
+  log: logLine,
+});
+let lastCortexMode = 'auto';
+const emitCortexStatus = (status) => {
+  emitIpc('cortex_status', { status });
+  if (status?.mode && status.mode !== lastCortexMode) {
+    lastCortexMode = status.mode;
+    if (panelOpen) panel();
+  }
+};
+const cortexBrain = createCortexBrain({
+  getTools: liveBaseTools,
+  adapter: cortexAdapter,
+  playbook,
+  capturePerception: cortexPerception.capturePerception,
+  decisionLayer,
+  ledger: liveLedger,
+  allowActions: () => !!config.allowActions,
+  onStatus: emitCortexStatus,
+  onLessonSaved: (rule) => {
+    logLine('cortex_lesson_saved', { chars: String(rule ?? '').length });
+    flashCard({ icon: '🧠', title: 'Correction remembered', subtitle: String(rule ?? '').slice(0, 90), durationMs: 3200 });
+  },
+  log: logLine,
+});
+const consultCortexTool = createConsultCortexTool({
+  cortexBrain,
+  isActive: () => !!(liveCall.open && cortexModeOf(config) === 'dual_brain'),
+});
+const dualBrainLiveSystem = () => [
+  'You are Jarvis, the duplex vocal front-end for the user.',
+  'Language: match the user naturally (Bengali, Banglish, or English).',
+  'Your ONLY tool is `consult_cortex`. You do NOT have direct browser, desktop, or coding tools.',
+  'Routing rules:',
+  '- Pure greetings or quick acknowledgments ("hello", "shunte paccho?", "thanks", "okay") -> answer immediately in 1 short sentence without calling consult_cortex.',
+  '- Everything else (questions, brainstorming, screen analysis, advice, browser/app actions, coding tasks, or teaching a rule) -> call `consult_cortex({ utterance, need_screen, tone })` immediately.',
+  '- While `consult_cortex` is running, stay silent (do NOT say filler like "one second, checking..."). The dock status pill informs the user.',
+  '- When `consult_cortex` returns, speak its answer naturally in 2–4 crisp spoken sentences with zero markdown, zero bullet lists, and zero raw code.',
+  '- Never fabricate actions or pretend a tool ran if `consult_cortex` did not run it.',
+].join('\n');
 const updateLiveVision = (callState) => {
   const on = !!(liveCall.open && (callState === 'active_call' || callState === 'acting') && config.liveVision !== false && !intro && !onboarding && HANDS_OK);
   if (on) { liveVision.start(); if (config.windowWatch !== false) ensureWindowWatch(); }
@@ -2005,6 +2077,8 @@ const updateLiveVision = (callState) => {
 const liveCall = createLiveCall({
   makeBrain: async (emit) => {
     // Prepare the active window, cursor, and memory snapshot before createLiveBrain connects (prevents cold-start blindness).
+    cortexBrain.resetSession();
+    lastCortexMode = 'auto';
     liveLedger.reset();
     activeLiveBrain = null;
     await syncFrontContext();
@@ -2026,8 +2100,12 @@ const liveCall = createLiveCall({
       };
     };
     const brain = createLiveBrain({
-      emit, key, model: liveModelOf(config), voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId,
-      toolFilter: (t) => LIVE_CORE_TOOLS.has(t.name),
+      emit, key, model: liveModelOf(config), voice: liveVoiceOf(config, geminiVoice()),
+      tools: () => [...tools, consultCortexTool],
+      system: () => cortexModeOf(config) === 'dual_brain' ? dualBrainLiveSystem() : liveSystem(),
+      useDefaultGuidance: () => cortexModeOf(config) !== 'dual_brain',
+      speechLang: speechLangId,
+      toolFilter: (t) => cortexModeOf(config) === 'dual_brain' ? t.name === 'consult_cortex' : LIVE_CORE_TOOLS.has(t.name),
       effort: null, reconnectOnEffort: false, suppressMidCallContext: true,
       restoreContext, retryNoHandle: true, reconnectDelayMs: ({ tries }) => Math.min(2000, 150 * 2 ** (tries - 1)),
       onTurn: (role, text) => liveLedger.recordTurn(role, text),
@@ -2056,6 +2134,8 @@ const liveCall = createLiveCall({
     liveCall.setActing?.(false);
     const finalLedger = liveLedger.reset();
     activeLiveBrain = null;
+    cortexBrain.resetSession();
+    lastCortexMode = 'auto';
     logLine('live_ledger_end', { why, findings: finalLedger.findings.length, actions: finalLedger.recentActions.length });
     return memoryPass({ id: 'live', messages }, `live_${why}`);
   },
@@ -2071,7 +2151,7 @@ const liveCall = createLiveCall({
     }
     if (typeof touchFacts === 'function') touchFacts((rankedFacts ?? []).map((f) => f.id)); // these facts are this turn's
     await preClassifyRoute(text, { inCall: true, app: lastFrontApp });
-    if (config.liveAutoDelegate && smartRoute && typeof routeMod.dispatchRoute === 'function') {
+    if (cortexModeOf(config) !== 'dual_brain' && config.liveAutoDelegate && smartRoute && typeof routeMod.dispatchRoute === 'function') {
       await routeMod.dispatchRoute({
         routeInfo: smartRoute, text, image: turnImage, inCall: true,
         allowActions: !!config.allowActions, subagentsEnabled: !!config.subagents,
@@ -3086,7 +3166,7 @@ function panelState() {
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
-    voiceMode: voiceModeOf(config), liveModel: liveModelOf(config), liveModels: LIVE_MODELS, liveVoice: liveVoiceOf(config, geminiVoice()), liveMuted: !!liveCall.isMuted?.(), liveOpen: !!liveCall.open, liveVision: config.liveVision !== false, presenceMode: isDockOn() ? 'dock' : (notchMode() !== 'off' ? notchMode() : 'cursor'), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
+    voiceMode: voiceModeOf(config), cortexMode: cortexModeOf(config), cortexWorkingMode: cortexBrain.getWorkingMode(), cortexVision: config.cortexVision ?? 'auto', liveModel: liveModelOf(config), liveModels: LIVE_MODELS, liveVoice: liveVoiceOf(config, geminiVoice()), liveMuted: !!liveCall.isMuted?.(), liveOpen: !!liveCall.open, liveVision: config.liveVision !== false, presenceMode: isDockOn() ? 'dock' : (notchMode() !== 'off' ? notchMode() : 'cursor'), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     // Always-on voice: the echo-gate mode, the helper's audio caps/VAD badge, ambient gating and the five slots.
     echoGateMode: ['auto', 'on', 'off'].includes(config.echoGateMode) ? config.echoGateMode : 'auto',
     ambientGating: !!config.ambientGating,
@@ -3245,6 +3325,7 @@ function emergencyAbort() {
   if (wasBusy) logLine('stopped', { by: 'abort' });
   quiet = true;
   controller?.abort(); // the model's turn, and every tool call on its signal
+  cortexBrain.abortActive('Emergency abort.');
   speech.stop(); // cancels the TTS request
   ui({ kind: 'speech', stop: true, fadeMs: 45 }); // the 45 ms ramp in voice-out.js (no click)
   liveCall.hangUp('abort');
@@ -3463,6 +3544,19 @@ async function onMenu(id, via) {
   else if (id.startsWith('size:') && SIZES.some(([s]) => s === id.slice(5))) { config.size = id.slice(5); saveConfig(); ui({ kind: 'size', size: config.size }); menu(); }
   else if (id.startsWith('look:')) setLook(id.slice(5));
   else if (/^voicemode_(classic|live)$/.test(id)) switchVoiceMode(id.slice(10));
+  else if (/^cortexmode_(dual_brain|direct_live)$/.test(id)) {
+    if (setCortexMode(config, id.slice(11))) {
+      saveConfig();
+      liveCall.reconfigure(null, { force: true });
+      menu();
+    }
+  }
+  else if (/^cortexvision_(auto|on|off)$/.test(id)) {
+    config.cortexVision = id.slice(13);
+    saveConfig();
+    panel();
+    menu();
+  }
   // Always-on voice: the echo gate, ambient speech gating and the five global slots (Speaking / Shortcuts pages).
   else if (/^echogate_(auto|on|off)$/.test(id)) {
     config.echoGateMode = id.slice(9); saveConfig(); sendDuplex(); menu();
@@ -4147,6 +4241,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'agent_dismiss') agents.dismiss(String(m.id));
 }).on('close', () => {
   if (busy) syncSession();
+  cortexBrain.abortActive('Jarvis is quitting.');
   liveCall.hangUp('quit');
   stopWindowWatch();
   if (backfillTimer) {

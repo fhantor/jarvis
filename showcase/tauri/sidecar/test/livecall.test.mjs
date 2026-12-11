@@ -464,7 +464,7 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.match(src, /const startRequest = \(\) => \(requestNo = nextTurn\(\)\);/);
   assert.match(src, /const turn = startRequest\(\);/, 'Classic starts its request through it');
   const lc = src.indexOf('const liveCall = createLiveCall(');
-  assert.match(src.slice(lc, lc + 3000), /newTurn: \(\) => \{ const n = startRequest\(\);[\s\S]{0,200}return n; \},/, 'Live starts each turn through it');
+  assert.match(src.slice(lc, lc + 5000), /newTurn: \(\) => \{ const n = startRequest\(\);[\s\S]{0,200}return n; \},/, 'Live starts each turn through it');
 }
 
 { // "Hey Jarvis" right after a hang-up doesn't open a new call while her last words may still be coming out of the

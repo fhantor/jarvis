@@ -60,7 +60,7 @@ export const langLine = (code) => {
  * is named in the prompt. Native-audio Live models take their language from the conversation and the system
  * instruction (the Live API guide), so it isn't sent as speechConfig.languageCode.
  */
-export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFilter = null, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, watchdogMs = 4500, onTurn = null, onTool = null, ...liveOpts }) {
+export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFilter = null, useDefaultGuidance = true, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, watchdogMs = 4500, onTurn = null, onTool = null, ...liveOpts }) {
   const running = new Map(); // call id → AbortController
   const held = []; // agent news waiting for a quiet moment
   let watchdog = null, watchdogFired = false, speaking = false, pendingToolFollowup = false;
@@ -80,6 +80,10 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
     watchdog.unref?.();
   };
   const maxTurns = Number.isFinite(Number(maxRollingTurns)) && Number(maxRollingTurns) > 0 ? Math.floor(Number(maxRollingTurns)) : 8;
+  const activeTools = () => {
+    const list = val(tools);
+    return Array.isArray(list) ? (typeof toolFilter === 'function' ? list.filter(toolFilter) : list) : [];
+  };
   const rolling = []; // compact [{ who, text }] log of finished turns and tool results in this call
   const record = (who, text) => {
     const t = String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -122,14 +126,15 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
     ...liveOpts,
     systemInstruction: () => {
       const lang = val(speechLang);
+      const includeGuidance = typeof useDefaultGuidance === 'function' ? useDefaultGuidance() : useDefaultGuidance;
       const guidance = lang && lang !== 'auto'
         ? LIVE_GUIDANCE.replace(/ If you're not sure, use English\./, '')
         : LIVE_GUIDANCE;
-      return `${val(system) ?? ''}\n\n${guidance}${langLine(lang)}`;
+      const base = String(val(system) ?? '').trim();
+      return `${includeGuidance ? [base, guidance].filter(Boolean).join('\n\n') : base}${langLine(lang)}`;
     },
     tools: () => {
-      const list = val(tools);
-      return liveDeclarations(typeof toolFilter === 'function' ? list.filter(toolFilter) : list, slow);
+      return liveDeclarations(activeTools(), slow);
     },
     emit: (e) => {
       if (e.type === 'toolCall') { pendingToolFollowup = false; clearWatchdog(); return batch(e.calls); }
@@ -210,8 +215,9 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
     const work = (async () => {
       let response, ok = false;
       try {
-        const tool = val(tools).find((t) => t.name === name);
-        if (!tool) throw new Error(unknownToolMessage(name, val(tools).map((t) => t.name)));
+        const available = activeTools();
+        const tool = available.find((t) => t.name === name);
+        if (!tool) throw new Error(unknownToolMessage(name, available.map((t) => t.name)));
         const raw = await tool.execute(parse(tool, args), { signal: ac.signal, toolCallId: id });
         const content = typeof raw === 'string' ? raw : raw?.content ?? (raw && typeof raw === 'object' ? JSON.stringify(raw) : '');
         const parts = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
@@ -239,6 +245,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
     get state() { return live.state; },
     get effort() { return live.effort; },
     setEffort: (level) => live.setEffort?.(level),
+    reconfigure: (vad = null, options = {}) => live.reconfigure?.(vad, options),
     start: () => live.start(),
     stop() {
       clearWatchdog();

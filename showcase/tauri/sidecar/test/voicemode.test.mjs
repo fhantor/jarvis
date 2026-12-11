@@ -81,7 +81,7 @@ assert.match(guide, /'sizes', 'ai-version'\]\)/, 'arrow keys move between Classi
 // voice (ob_livevoice → setLiveVoice → config.liveVoice, which the Live call reads), shown from obState's liveVoice.
 assert.match(side, /m\.type === 'ob_livevoice'\) \{ if \(setLiveVoice\(config, m\.voice, GEMINI_VOICES\)\) saveConfig\(\); obState\(\); \}/);
 assert.match(ob, /liveVoice: liveVoiceOf\(config, geminiVoice\(\)\)/, 'obState reports the voice Live speaks in');
-assert.match(side, /voice: liveVoiceOf\(config, geminiVoice\(\)\), tools, system: liveSystem/, 'the Live call speaks in that same voice');
+assert.match(side, /voice: liveVoiceOf\(config, geminiVoice\(\)\),\s*tools: \(\) =>/, 'the Live call speaks in that same voice');
 assert.match(guide, /ready: \(\) => replies\.live\(\) \|\| replies\.mode\(\) === 'text' \|\| replies\.on\(\)/, 'Live continues straight away');
 assert.match(guide, /if \(replies\.live\(\)\) return replies\.renderLive\(\);/);
 const rl = guide.slice(guide.indexOf('renderLive() {'), guide.indexOf('choose(id) {'));

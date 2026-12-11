@@ -12,6 +12,7 @@ const TOOL_STATUS_LABELS = {
   read_clipboard: 'Reading clipboard…',
   rollback_fix: 'Rolling back file…',
   send_agent: 'Delegating to background agent…',
+  consult_cortex: 'Thinking with Cortex…',
 };
 
 /**

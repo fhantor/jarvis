@@ -29,6 +29,7 @@ export function createLiveVision({
   let lastTurnAt = 0;
   let pendingReason = null;
   let lastStampedWindow = '';
+  let lastFrame = null;
   const reasonPriority = (reason) => reason === 'window_switch' || String(reason).startsWith('window_switch:') ? 3
     : reason === 'turn_start' ? 2
       : reason === 'start' ? 1 : 0;
@@ -62,6 +63,7 @@ export function createLiveVision({
       const target = await resolveTarget();
       const frame = await captureFrame(reason, { target });
       if (!running || !isReady() || !frame?.data?.length) return false;
+      lastFrame = { buffer: frame.data, capturedAt: now(), activeWindow: frame.activeWindow ?? null, mimeType: frame.mimeType || 'image/jpeg' };
       const stamp = frame.activeWindow;
       const stampKey = stamp?.app || stamp?.title ? `${stamp.app ?? ''}|${stamp.title ?? ''}` : '';
       if (stampKey && stampKey !== lastStampedWindow) {
@@ -112,6 +114,7 @@ export function createLiveVision({
     lastTurnAt = 0;
     pendingReason = null;
     lastStampedWindow = '';
+    lastFrame = null;
     return was;
   }
 
@@ -143,5 +146,6 @@ export function createLiveVision({
     captureNow,
     onWindowChange,
     onTurnStart,
+    lastFrame: () => lastFrame,
   };
 }

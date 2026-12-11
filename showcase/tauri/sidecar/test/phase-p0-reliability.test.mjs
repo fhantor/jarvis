@@ -273,7 +273,7 @@ function fakeTransport() {
   const mainRs = read('../../src-tauri/src/main.rs');
   assert.match(side, /effort:\s*null,\s*reconnectOnEffort:\s*false,\s*suppressMidCallContext:\s*true/);
   assert.match(side, /LIVE_CORE_TOOLS\s*=\s*new Set/);
-  assert.match(side, /toolFilter:\s*\(t\)\s*=>\s*LIVE_CORE_TOOLS\.has\(t\.name\)/);
+  assert.match(side, /toolFilter:\s*\(t\)\s*=>\s*cortexModeOf\(config\)\s*===\s*'dual_brain'\s*\?\s*t\.name\s*===\s*'consult_cortex'\s*:\s*LIVE_CORE_TOOLS\.has\(t\.name\)/);
   assert.match(side, /hands\('capture',\s*file,\s*'screen',\s*'1024'\)/);
   assert.match(side, /intervalMs:\s*4500/);
   assert.match(side, /announceLive:\s*\(note\)\s*=>\s*liveCall\.news\(note\)/);
@@ -309,7 +309,11 @@ function fakeTransport() {
   await brain.start();
   const aad = t.calls[0].params.config.realtimeInputConfig?.automaticActivityDetection;
   assert.equal(aad?.disabled, false);
-  assert.equal('silenceDurationMs' in (aad ?? {}), false);
+  assert.equal(aad?.startOfSpeechSensitivity, 'START_SENSITIVITY_HIGH');
+  assert.equal(aad?.endOfSpeechSensitivity, 'END_SENSITIVITY_LOW');
+  assert.equal(aad?.prefixPaddingMs, 250);
+  assert.equal(aad?.silenceDurationMs, 1200);
+  assert.equal(t.calls[0].params.config.realtimeInputConfig?.activityHandling, 'START_OF_ACTIVITY_INTERRUPTS');
 
   t.calls[0].server({ toolCall: { functionCalls: [{ id: 'c1', name: 'get_time', args: {} }, { id: 'c2', name: 'web_search', args: { query: 'test' } }] } });
   await tick(30);

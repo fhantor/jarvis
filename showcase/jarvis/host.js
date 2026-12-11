@@ -173,6 +173,7 @@
 
   // ---------- agent events -> body language ----------
   let speech = null, thought = null, nextMood = null, listen = null, heard = null, responding = false;
+  let cortexActive = false;
   // waveTurn: a spoken question whose "thinking" shows as dots beside the cursor (macOS), so the Sidekick
   // shows no thought cloud of its own. research: this turn's answer broke down into points, so it goes on the card.
   let hearing = false; // a voice take is open (the mic is on), so Esc can cancel it
@@ -198,7 +199,7 @@
     const last = [...activeDockAgents.values()].pop();
     return last || null;
   };
-  const dockBusyNow = () => !!(responding || activeDockToolIds.size > 0 || activeDockAgents.size > 0);
+  const dockBusyNow = () => !!(responding || cortexActive || activeDockToolIds.size > 0 || activeDockAgents.size > 0);
   const MOODS = { hype: 'happy', wave: 'happy', upset: 'annoyed', remind: 'concerned', motivate: 'determined' };
   // Notch mode (notch.js): the turn plays in the capsule at the notch instead of beside the cursor.
   const notchOn = () => !!Jarvis.notch?.enabled;
@@ -325,7 +326,7 @@
         break;
       case 'text': {
         if (listen?.open) break;
-        if (dockOn() && activeDockToolIds.size === 0 && activeDockAgents.size === 0) Jarvis.dock?.clearToast?.();
+        if (dockOn() && !cortexActive && activeDockToolIds.size === 0 && activeDockAgents.size === 0) Jarvis.dock?.clearToast?.();
         if (research) {
           if (research === 'looking') { research = 'writing'; panel()?.status('Writing it up'); }
           panel()?.append(e.text);
@@ -443,7 +444,7 @@
         responding = false;
         if (!liveOn) activeDockToolIds.clear();
         syncDock({ busy: dockBusyNow() });
-        if (dockOn() && activeDockToolIds.size === 0 && activeDockAgents.size === 0) Jarvis.dock?.clearToast?.();
+        if (dockOn() && !cortexActive && activeDockToolIds.size === 0 && activeDockAgents.size === 0) Jarvis.dock?.clearToast?.();
         a.working?.(false);
         if (agentish) { agentish = false; Jarvis.agentHome?.hatchOff(); }
         if (research) panel()?.end(fromWeb ? 'From the web' : 'Answer');
@@ -456,6 +457,7 @@
       case 'error':
         dropAutoListen();
         responding = false;
+        cortexActive = false;
         activeDockToolIds.clear();
         syncDock({ busy: activeDockAgents.size > 0 });
         if (dockOn()) Jarvis.dock?.toast?.(String(e.message ?? 'Something went wrong').slice(0, 60), { sticky: false, ms: 4000 });
@@ -540,7 +542,7 @@
     if (m.callState) liveState = m.callState;
     if (typeof m.muted === 'boolean') dockState.muted = m.muted;
     if (m.state === 'closed') {
-      liveState = null; listen?.close(); listen = null; liveShown = null;
+      liveState = null; cortexActive = false; listen?.close(); listen = null; liveShown = null;
       activeDockToolIds.clear();
       syncDock({ liveOpen: false, callState: 'standby', muted: false, busy: activeDockAgents.size > 0 });
       const nextAgent = dockIdleAgentText();
@@ -549,6 +551,7 @@
       if (notchOn() && !responding) N().close();
       return;
     }
+    if (m.state === 'connecting' || m.callState === 'standby') cortexActive = false;
     syncDock({ liveOpen: liveOn, callState: liveState ?? dockState.callState ?? 'standby', busy: dockBusyNow() });
     if (m.turn) { if (!notchOn()) { listen?.close(); listen = null; liveShown = null; } return; }
     if (m.hint) liveHint = m.hint;
@@ -564,7 +567,7 @@
     if (m.heard != null) {
       if (notchOn()) N().heard(m.heard);
       else if (dockOn()) {
-        if (activeDockToolIds.size === 0 && activeDockAgents.size === 0) {
+        if (!cortexActive && activeDockToolIds.size === 0 && activeDockAgents.size === 0) {
           const clean = String(m.heard).replace(/\s+/g, ' ').trim();
           const clip = clean.length > 36 ? `…${clean.slice(-35)}` : clean;
           if (clip) Jarvis.dock?.toast?.(`Heard: ${clip}`, { sticky: false, ms: 2500 });
@@ -575,14 +578,14 @@
     if (dockOn() && !notchOn()) {
       if (liveState === 'soft_sleep') {
         if (listen) { listen.close(); listen = null; liveShown = null; }
-        if (activeDockToolIds.size === 0 && activeDockAgents.size === 0) Jarvis.dock?.toast?.('Sleeping', { sticky: false, ms: 2000 });
+        if (!cortexActive && activeDockToolIds.size === 0 && activeDockAgents.size === 0) Jarvis.dock?.toast?.('Sleeping', { sticky: false, ms: 2000 });
         return;
       }
       if (activeDockToolIds.size > 0 || activeDockAgents.size > 0) return;
-      if (m.state === 'connecting') Jarvis.dock?.toast?.('Connecting Live…', { sticky: true });
-      else if (m.state === 'thinking') { listen?.processing(); Jarvis.dock?.toast?.('Thinking…', { sticky: true }); }
-      else if (m.state === 'speaking') Jarvis.dock?.toast?.('Speaking…', { sticky: false, ms: 1500 });
-      else if (m.state === 'listening') Jarvis.dock?.toast?.(dockState.vision !== false ? 'Watching & listening' : 'Listening…', { sticky: false, ms: 2000 });
+      if (m.state === 'connecting') { if (!cortexActive) Jarvis.dock?.toast?.('Connecting Live…', { sticky: true }); }
+      else if (m.state === 'thinking') { listen?.processing(); if (!cortexActive) Jarvis.dock?.toast?.('Thinking…', { sticky: true }); }
+      else if (m.state === 'speaking') { if (!cortexActive) Jarvis.dock?.toast?.('Speaking…', { sticky: false, ms: 1500 }); }
+      else if (m.state === 'listening') { if (!cortexActive) Jarvis.dock?.toast?.(dockState.vision !== false ? 'Watching & listening' : 'Listening…', { sticky: false, ms: 2000 }); }
       return;
     }
     if (liveState === 'soft_sleep') { if (notchOn()) N().listen(); else open(); return; }
@@ -639,6 +642,21 @@
       Jarvis.dock?.updateCodingTask?.(m.task);
       return;
     }
+    if (m.type === 'cortex_status') {
+      const status = m.status ?? {};
+      cortexActive = status.state === 'active';
+      syncDock({ busy: dockBusyNow() });
+      if (dockOn()) {
+        if (cortexActive) Jarvis.dock?.toast?.(String(status.label || `Cortex · ${status.phase || 'working'}…`).slice(0, 60), { sticky: true });
+        else if (activeDockToolIds.size === 0 && activeDockAgents.size === 0) {
+          const nextAgent = dockIdleAgentText();
+          if (nextAgent) Jarvis.dock?.toast?.(nextAgent, { sticky: true });
+          else Jarvis.dock?.clearToast?.();
+        }
+      }
+      if (cortexActive && notchOn()) N().think();
+      return;
+    }
     if (m.kind === 'ghost_cursor') {
       Jarvis.dock?.ghostCursor?.(m);
       return;
@@ -673,7 +691,7 @@
         Jarvis.dock?.toast?.(m.label, { sticky: true });
       } else if (m.cue === 'tool_done' || m.cue === 'tool_err') {
         earconTimer = setTimeout(() => {
-          if (activeDockToolIds.size === 0 && activeDockAgents.size === 0) Jarvis.dock?.clearToast?.();
+          if (!cortexActive && activeDockToolIds.size === 0 && activeDockAgents.size === 0) Jarvis.dock?.clearToast?.();
         }, 400);
       }
       return;

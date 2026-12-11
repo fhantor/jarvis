@@ -258,6 +258,9 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       case 'reconnected':
         log('live_reconnected', { attempt: e.attempt, resumed: !!e.resumed, fresh: !!e.fresh });
         return;
+      case 'vadFallback':
+        log('live_vad_fallback', { reason: String(e.reason ?? '').slice(0, 180) });
+        return;
       case 'caption':
         noteActivity();
         words[e.who === 'user' ? 'user' : 'jarvis'].text = e.text;
@@ -404,6 +407,8 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     wake() { return wake(); },
     get effort() { return brain?.effort ?? currentEffort; },
     setEffort(level) { currentEffort = level || null; brain?.setEffort?.(currentEffort); return currentEffort; },
+    /** Refresh dynamic Live tools/instructions or VAD through the brain's fresh-session path. */
+    reconfigure(vad = null, options = {}) { return brain?.reconfigure?.(vad, options) ?? null; },
     /** Optional VAD metadata from the helper; never required for pcm(data) to keep working. */
     vadEvent(speech, prob = 0) {
       vadInfo = { speech: !!speech, prob: Number(prob) || 0 };

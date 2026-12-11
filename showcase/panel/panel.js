@@ -882,6 +882,8 @@
               liveModels.map((m) => el('option', { value: m.id, textContent: `${m.name} (${m.id})`, selected: !ui.customLiveModel && m.id === liveModel })),
               el('option', { value: '__custom__', textContent: isPresetLive ? 'Custom…' : `Custom (${liveModel})`, selected: showCustomLive }))),
           showCustomLive ? customLiveRow() : null,
+          picks('Live brain', [['dual_brain', 'Dual brain'], ['direct_live', 'Direct Live']], state.cortexMode ?? 'dual_brain', (x) => act(`cortexmode_${x}`), 'cortexmode',
+            { dual_brain: 'Perception and intent gates feed your selected GG-Agent model, then Gemini speaks the verified answer.', direct_live: 'Gemini uses its own tools directly for the lowest-latency native call.' }),
         ) : null),
       live ? group('Live voice & key', 'The Gemini voice used during Live calls.', null,
         state.geminiVoices?.length ? el('div', { className: 'reveal', 'data-anim': 'live-voice' },
@@ -1636,6 +1638,8 @@
       liveOpen: q.has('call') && q.get('call') !== 'standby',
       liveMuted: false,
       liveVision: q.get('livevision') !== 'off',
+      cortexMode: ['dual_brain', 'direct_live'].includes(q.get('cortex')) ? q.get('cortex') : 'dual_brain',
+      cortexVision: q.get('cortexvision') ?? 'auto',
       liveVoice: 'Charon',
       presenceMode: q.get('presence') ?? (q.has('notch') || q.has('capsule') ? 'drop' : 'dock'),
       smartRouting: q.get('routing') !== 'off', windowWatch: q.get('window') !== 'off',
@@ -1694,6 +1698,7 @@
       if (id === 'smartrouting') { s.smartRouting = !s.smartRouting; s.routing.on = s.smartRouting; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'windowwatch') { s.windowWatch = !s.windowWatch; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'livevision') { s.liveVision = !s.liveVision; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id.startsWith('cortexmode_')) { s.cortexMode = id.slice(11); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'live_toggle') { s.liveOpen = !s.liveOpen; s.callState = s.liveOpen ? 'active_call' : 'standby'; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'live_mute') { s.liveMuted = !s.liveMuted; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('livevoice:')) { s.liveVoice = id.slice(10); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }

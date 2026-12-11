@@ -53,9 +53,9 @@ const asExpr = (src) => `(${src.replace(/^const \w+ = /, '').replace(/;\s*$/, ''
   }
   assert.equal((side.match(/updateMemoryScaffolding\(/g) ?? []).length, 3, 'one definition, one fold call and one memoryPassNow call — no duplicate in freshSession');
   assert.ok(!/freshSession\(why\)[\s\S]{0,400}updateMemoryScaffolding/.test(side), 'freshSession leaves the single handoff write to memoryPassNow');
-  // store.test.mjs:53: flushWrites() must stay inside the first 400 chars, and closeMemDb must be awaited after it.
+  // store.test.mjs:53: flushWrites() must stay inside the close handler, and closeMemDb must be awaited after it.
   const close = side.slice(side.indexOf(".on('close', () => {"));
-  assert.ok(/if \(busy\) syncSession\(\);[\s\S]*flushWrites\(\)/.test(close.slice(0, 400)), 'a running reply is saved before the flush, inside the asserted window');
+  assert.ok(/if \(busy\) syncSession\(\);[\s\S]*flushWrites\(\)/.test(close.slice(0, 900)), 'a running reply is saved before the flush, inside the asserted window');
   assert.ok(side.includes('flushWrites().then(() => storeMod.closeMemDb?.())'), 'SQLite close is awaited inside the flush chain');
   assert.ok(side.includes("id === 'memoryrerank'") && side.includes("id === 'memoryconsolidation'"), 'both toggle actions exist');
   assert.ok(side.includes('hybridMemory: {') && side.includes('...memoryStatsSafe()') && side.includes('episodeCount:') && side.includes('handoff: cachedHandoff') && side.includes('lastRerank: { ...lastRerankMeta }'), 'panelState exposes the hybrid memory summary');
@@ -142,7 +142,7 @@ const asExpr = (src) => `(${src.replace(/^const \w+ = /, '').replace(/;\s*$/, ''
       touchFacts: (ids) => calls.touch.push(ids),
       liveCall: { note: (n) => { calls.note.push(n); return true; }, news: (n) => { calls.news.push(n); return true; } },
       preClassifyRoute: async (...a) => { calls.classify.push(a); },
-      smartRoute: null, routeMod: {}, config: {}, turnWords: '', turnImage: null,
+      smartRoute: null, routeMod: {}, config: {}, cortexModeOf: () => 'direct_live', turnWords: '', turnImage: null,
       menu: () => { calls.menu++; },
     };
     const expr = `(${source.replace(/^onUserTurn: /, '').replace(/,\s*$/, '')})`;

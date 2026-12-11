@@ -92,7 +92,7 @@ assert.equal(LOOP_LIMIT, 3);
 {
   const side = readFileSync(fileURLToPath(new URL('../sidekick.mjs', import.meta.url)), 'utf8');
   assert.match(side, /\nguardTools\(tools, \{ log: [^\n]*request: \(\) => requestNo/, 'each request (a Classic message or a Live turn) counts from zero');
-  assert.match(side, /tools, system: liveSystem/, 'the Live brain gets the same tools array');
+  assert.match(side, /tools: \(\) => \[\.\.\.tools, consultCortexTool\],[\s\S]*system: \(\) =>/, 'the Live brain gets the same guarded tools plus consult_cortex in dual mode');
   assert.match(side, /\nguardTools\(tools, \{[^\n]*goals: true/, 'the chat and Live stop failing app steps by goal');
 }
 

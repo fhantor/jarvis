@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createLive } from '../live.mjs';
+import { MINIMAL_VAD_CONFIG, createLive } from '../live.mjs';
 
 // A fake Gemini Live transport: connect() records what it was asked for and hands back a session the test drives.
 // Its shape is the SDK's: connect({model, config, callbacks}) → {sendRealtimeInput, sendClientContent, sendToolResponse, close}.
@@ -267,16 +267,15 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   assert.equal(live.state, 'closed');
 }
 
-{ // A 1007 close is a config error: it fails immediately and is never silently retried.
+{ // A 1007 config close gets exactly one minimal-VAD fallback instead of an endless reconnect.
   const { t, out, live } = setup({ live: { retryNoHandle: true } });
   await live.start();
   t.calls[0].drop(1007, 'Invalid argument');
   await tick();
-  assert.equal(t.calls.length, 1, 'a config rejection is never retried');
-  const err = out.find((e) => e.type === 'error');
-  assert.equal(err.reason, 'config');
-  assert.match(err.message, /Invalid argument/);
-  assert.equal(live.state, 'closed');
+  assert.equal(t.calls.length, 2, 'the extended VAD config is retried once');
+  assert.deepEqual(t.calls[1].params.config.realtimeInputConfig, MINIMAL_VAD_CONFIG);
+  assert.equal(out.some((e) => e.type === 'vadFallback'), true);
+  assert.equal(live.state, 'listening');
 }
 
 { // Can't connect at all (no network): reason "network".
