@@ -163,7 +163,7 @@ export function createCortexPerception({
     const prefix = '<perception>\n', suffix = '\n</perception>';
     const bounded = perception.slice(0, Math.max(0, 3500 - prefix.length - suffix.length));
     const result = { text: `${prefix}${bounded}${suffix}`, image, activeWindow, elapsedMs: Date.now() - started };
-    log('cortex_perception', { ms: result.elapsedMs, marks: selected.length, image: !!image, redacted: perception.includes('[sensitive') });
+    log('cortex_perception', { ms: result.elapsedMs, marks: selected.length, image: !!image, redacted: perception.includes('[REDACTED]') || perception.includes('[sensitive') });
     return result;
   }
 

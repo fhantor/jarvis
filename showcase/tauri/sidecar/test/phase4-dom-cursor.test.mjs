@@ -172,8 +172,12 @@ for (const [kind, extra, label] of [
   assert.match(extension, /readElementText/, 'type/fill verify the field read-back');
   assert.match(extension, /isEditableTarget/, 'only text targets are focused or clicked for typing');
   assert.match(extension, /doc\.execCommand\('insertText'/, 'rich editors are written through execCommand insertText');
-  assert.match(extension, /afterText\.includes\(expectedSnippet\.slice\(0, 40\)\)/, 'a type/append is verified against the dictated text');
-  assert.match(extension, /beforeText === '' && afterText === ''/, 'an empty fill may legitimately verify');
+  assert.match(extension, /normAfter\.includes\(normExpected\)/, 'a type/append is verified against the normalized dictated text');
+  assert.match(extension, /normAfter === normText\(desiredText\)/, 'fill verifies an identical or empty value');
+  assert.equal(extension.includes(String.raw`const normText = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();`), true, 'editor-normalized read-backs are compared whitespace-insensitively');
+  assert.match(extension, /monacoInput[\s\S]{0,120}closest\('\.monaco-editor'\)/, 'a monaco hidden textarea is measured through its editor container');
+  assert.match(extension, /topmostAtPoint\(box, doc,/, 'the topmost check uses the monaco container when needed');
+  assert.match(extension, /view-lines/, 'a monaco read-back falls back to the rendered editor lines');
   assert.match(extension, /noChange: !verified/, 'an unverified write reports no change');
   assert.doesNotMatch(extension, /manualMutation/, 'writes are never faked into a DOM mutation');
   for (const selector of ['[contenteditable=""]', '[contenteditable="plaintext-only"]', '[role="textbox"]', '.cm-content', '.monaco-editor textarea.inputarea']) {

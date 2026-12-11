@@ -11,18 +11,27 @@ import { parseHTML } from 'linkedom';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-phase71-'));
 process.env.HOME = process.env.USERPROFILE = TMP;
-// A tiny fake hands helper: it only needs to exist so tools.mjs declares the screen/act tools; no test here calls it.
+// A tiny fake hands helper: it exists so tools.mjs declares the screen/act tools. It also records the order of calls
+// (a shared sequence file, so the focus-order test can prove `front` was captured before the popup) and answers
+// `front` like a real browser window so the pre-popup front app is a usable focus target.
 const handsFile = path.join(TMP, 'hands.mjs');
-fs.writeFileSync(handsFile, `const a = process.argv.slice(2);
+const handsSequence = path.join(TMP, 'hands-sequence.log');
+process.env.PHASE71_SEQ = handsSequence;
+fs.writeFileSync(handsSequence, '');
+fs.writeFileSync(handsFile, `import fs from 'node:fs';
+const a = process.argv.slice(2);
+if (process.env.PHASE71_SEQ) fs.appendFileSync(process.env.PHASE71_SEQ, 'hands:' + a[0] + (a[1] != null ? ':' + a[1] : '') + '\\n');
 const win = { id: 7, app: 'Chrome', title: 'Cards', bounds: [0, 0, 1000, 700] };
-const o = { ok: true, window: win, controls: [], texts: [], done: a[0] === 'act' ? JSON.parse(a[1]).steps.map((s) => s.do) : [] };
+let o = { ok: true, window: win, controls: [], texts: [], done: a[0] === 'act' ? JSON.parse(a[1]).steps.map((s) => s.do) : [] };
+if (a[0] === 'front') o = { ok: true, app: 'Chrome', title: 'Cards', url: 'https://example.org/' };
+if (a[0] === 'focus') o = { ok: true, app: 'Chrome', title: 'Cards', state: 'restore', window: win };
 console.log(JSON.stringify(o));
 `);
 process.env.JARVIS_HANDS = handsFile;
 
 const { createCortexPerception } = await import('../cortex-perception.mjs');
 const { createTools } = await import('../tools.mjs');
-const { CORTEX_SYSTEM_PREFIX, buildCortexUserMessage, classifyTurnIntent, createConsultCortexTool, createCortexBrain } = await import('../cortex-brain.mjs');
+const { CORTEX_SYSTEM_PREFIX, buildCortexUserMessage, classifyToolCall, classifyTurnIntent, createConsultCortexTool, createCortexBrain } = await import('../cortex-brain.mjs');
 
 const baseToolsOptions = () => ({
   allowActions: () => true, ui: () => {}, ask: async () => 'yes', openUrl: async () => {}, onCommitments: async () => {},
@@ -214,12 +223,16 @@ try {
       <input id="i1" data-jarvis-id="j1" type="text" />
       <div id="e2" data-jarvis-id="j2" contenteditable="true"></div>
       <button id="b3" data-jarvis-id="j3">Go</button>
+      <div id="e4" data-jarvis-id="j4" contenteditable="true"></div>
+      <input id="i5" data-jarvis-id="j5" type="text" value="same" />
+      <div class="monaco-editor" style="width:400px;height:300px"><div class="view-lines">P9 line</div><textarea class="inputarea" style="width:1px;height:1px;opacity:0"></textarea></div>
+      <button id="bh" style="display:none">Hidden</button>
     </body></html>`);
     const { document, window: domWindow } = page;
     // The page defaults the extension's DOM code expects: events, a no-op MutationObserver and a selection.
     domWindow.MouseEvent = class extends domWindow.Event { constructor(type, init = {}) { super(type, init); Object.assign(this, init); } };
     domWindow.MutationObserver = class { observe() {} disconnect() {} takeRecords() { return []; } };
-    const selection = { rangeCount: 0, getRangeAt: () => null, removeAllRanges() {}, addRange() {} };
+    const selection = { rangeCount: 0, lastRange: null, getRangeAt() { return this.lastRange; }, removeAllRanges() { this.lastRange = null; }, addRange(range) { this.lastRange = range; } };
     domWindow.getSelection = () => selection;
     document.createRange = () => ({
       node: null,
@@ -230,13 +243,19 @@ try {
       setStart() {}, setEnd() {}, setStartAfter() {}, setEndAfter() {},
     });
     // Chrome's execCommand('insertText') is the rich-editor path: emulate it with real text nodes and a <br> between
-    // lines, so the unflattened text is exactly what the read-back must see.
+    // lines, so the unflattened text is exactly what the read-back must see. Like a real editor (Monaco, rich text
+    // widgets) it can normalize the text it receives; the write path must still pass the raw text and verify from the
+    // read-back. `lastInserted` records the raw argument the extension handed to the editor.
+    let normalizeLeadingBreaks = false;
+    let lastInserted = null;
     document.execCommand = (cmd, _ui, text) => {
       if (cmd !== 'insertText') return false;
-      const target = document.querySelector('[contenteditable="true"]');
+      const target = selection.lastRange?.node?.nodeType === 1 ? selection.lastRange.node : document.querySelector('[contenteditable="true"]');
       if (!target) return false;
+      lastInserted = String(text ?? '');
+      const normalized = normalizeLeadingBreaks ? String(text ?? '').replace(/^\n+/, '') : String(text ?? '');
       target.textContent = '';
-      String(text ?? '').split(/\r?\n/).forEach((line, index) => {
+      normalized.split(/\r?\n/).forEach((line, index) => {
         if (index) target.appendChild(document.createElement('br'));
         if (line) target.appendChild(document.createTextNode(line));
       });
@@ -244,6 +263,25 @@ try {
     };
     const clicks = [];
     document.getElementById('b3').addEventListener('click', () => clicks.push('button'));
+
+    // Page geometry for interactive()/visible(): linkedom lays nothing out, so the Monaco container and the hidden
+    // button get real rects while everything else stays 0×0 (and is correctly filtered out).
+    const monacoContainer = document.querySelector('.monaco-editor');
+    const monacoTextarea = monacoContainer.querySelector('textarea.inputarea');
+    domWindow.innerWidth = 1200;
+    domWindow.innerHeight = 800;
+    domWindow.getComputedStyle = (el) => {
+      const style = String(el?.getAttribute?.('style') ?? '');
+      return {
+        display: /display\s*:\s*none/i.test(style) ? 'none' : 'block',
+        visibility: /visibility\s*:\s*hidden/i.test(style) ? 'hidden' : 'visible',
+        opacity: /opacity\s*:\s*0(?:\D|$)/i.test(style) ? '0' : '1',
+      };
+    };
+    document.elementFromPoint = () => monacoContainer;
+    monacoContainer.getBoundingClientRect = () => ({ left: 20, top: 30, width: 400, height: 300, right: 420, bottom: 330 });
+    monacoTextarea.getBoundingClientRect = () => ({ left: 20, top: 30, width: 1, height: 1, right: 21, bottom: 31 });
+    document.getElementById('bh').getBoundingClientRect = () => ({ left: 0, top: 0, width: 60, height: 24, right: 60, bottom: 24 });
 
     const tab = { id: 1, title: 'Cards', url: 'https://example.org/', active: true, windowId: 1 };
     const sandbox = {
@@ -267,6 +305,7 @@ try {
       PointerEvent: domWindow.PointerEvent, KeyboardEvent: domWindow.KeyboardEvent,
       URL, URLSearchParams, Map, Set, WeakMap, WeakSet, Promise, Math, Date, JSON, Object, Array, String, Number, Boolean, RegExp, Error, TypeError, Intl,
       scrollY: 0, scrollBy() {}, devicePixelRatio: 1, screen: { width: 1200, height: 800 },
+      innerWidth: 1200, innerHeight: 800,
       getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
     };
     sandbox.window = sandbox;
@@ -300,8 +339,48 @@ try {
     assert.equal(button.verified, false);
     assert.match(String(button.error), /not an editable text field/i);
     assert.deepEqual(clicks, [], 'no synthetic click is dispatched at a non-editable target');
+
+    // (d) Multiline read-back: the write path passes the raw, unflattened text, the editor normalizes its leading
+    // blank lines, and verification judges the editor's own read-back (not the text we handed it).
+    const editable4 = document.getElementById('e4');
+    normalizeLeadingBreaks = true;
+    lastInserted = null;
+    const multiline = await act({ action: 'fill', selector: '[data-jarvis-id="j4"]', target: 'current', text: '\n\nP9 | test line' });
+    assert.equal(lastInserted, '\n\nP9 | test line', 'the raw multiline text is handed to the editor');
+    assert.equal(multiline.ok, true, multiline.error);
+    assert.equal(multiline.verified, true, 'the normalized read-back verifies the write');
+    assert.equal(multiline.noChange, false);
+    assert.equal(multiline.readback, 'P9 | test line', 'the read-back is the editor-normalized text');
+    assert.equal(editable4.textContent, 'P9 | test line', 'exactly one insertion, no duplicated text');
+    assert.equal((editable4.textContent.match(/P9/g) ?? []).length, 1, 'the text is not inserted twice');
+    assert.equal(editable4.childNodes.length, 1, 'the normalized single line is one text node');
+    normalizeLeadingBreaks = false;
+
+    // (e) Filling a field that already holds exactly the wanted text verifies true (the value did not change, but the
+    // read-back proves the wanted content is there).
+    const same = await act({ action: 'fill', selector: '[data-jarvis-id="j5"]', target: 'current', text: 'same' });
+    assert.equal(same.ok, true, same.error);
+    assert.equal(same.verified, true, 'the already-present identical value verifies from the read-back');
+    assert.equal(same.noChange, false);
+    assert.equal(same.readback, 'same');
+
+    // (f) A write the editor ignores is still a failed write: the input-value no-change case above stays the mock.
+
+    // (g) Monaco visibility: its real 1×1 opacity-0 textarea is judged and measured through the .monaco-editor
+    // container (one textbox mark with the container's 400×300 bounds), while a display:none control stays filtered.
+    const pageData = await context.interactive({ target: 'current' });
+    const controls = Array.isArray(pageData?.controls) ? pageData.controls : pageData?.elements ?? [];
+    const monacoMark = controls.find((control) => control.tag === 'textarea');
+    assert.ok(monacoMark, `the Monaco editor is not filtered out: ${JSON.stringify(controls)}`);
+    assert.equal(monacoMark.role, 'textbox');
+    assert.equal(monacoMark.bounds.w, 400, 'the mark is measured on the editor container, not the 1px textarea');
+    assert.equal(monacoMark.bounds.h, 300);
+    assert.equal(controls.some((control) => control.tag === 'button'), false, 'the display:none control is still filtered out');
+    // The registry (typing target) is the real textarea, so act() can type into the editor whose mark is the container.
+    const typedTargetTag = vm.runInContext(`window.__jarvisElemRegistry.get(${JSON.stringify(monacoMark.id)})?.tagName ?? ''`, context);
+    assert.equal(typedTargetTag, 'TEXTAREA', 'the registered typing target is the Monaco textarea');
   }
-  console.log('WO 7.1 item 7 (extension DOM verification): passed');
+  console.log('WO 7.1 item 7 (extension DOM verification + Monaco + multiline read-back): passed');
 
   // ---- WO 7.1 item 8: runtime facts live in the user message only; cache prefix stays deterministic ----
   {
@@ -332,6 +411,99 @@ try {
     assert.doesNotMatch(CORTEX_SYSTEM_PREFIX, new RegExp(String(new Date().getFullYear())));
   }
   console.log('WO 7.1 item 8 (real-date injection and cache invariance): passed');
+
+  // ---- WO 7.1 regression 1: the dictation negation guard is command-level only ----
+  {
+    const cases = [
+      ['P1 লেখো: spoken reply never lands', 'EXECUTE', 'heuristic', 'a dictated note that opens with an action verb executes'],
+      ['Write P3: said Done after a write that never happened', 'EXECUTE', 'heuristic', 'a dictation mentioning a past failure still executes'],
+      ["Don't write that", 'DISCUSS', 'guard', 'a negated command is discussion, not execution'],
+      ['Never click delete', 'DISCUSS', 'guard', 'a prohibited action is discussion, not execution'],
+    ];
+    for (const [utterance, intent, source, why] of cases) {
+      const result = await classifyTurnIntent({ utterance });
+      assert.equal(result.intent, intent, `${utterance}: ${why}`);
+      assert.equal(result.source, source, `${utterance}: decided by ${source}`);
+    }
+  }
+  console.log('WO 7.1 regression 1 (dictation negation guard): passed');
+
+  // ---- WO 7.1 regression 4: problem_log resolve verifies the SPECIFIC id line, not just "some [resolved" exists ----
+  {
+    const workdir = path.join(TMP, 'problem-targeted');
+    fs.mkdirSync(workdir, { recursive: true });
+    let stamp = 0;
+    const log = createTools({ ...baseToolsOptions(), workdir, stampNow: () => `STAMP ${++stamp}` }).tools.find((tool) => tool.name === 'problem_log');
+    await log.execute({ action: 'append', entry: 'first issue' });
+    assert.match(await log.execute({ action: 'resolve', id: 'P1' }), /Resolved P1/);
+    await log.execute({ action: 'append', entry: 'second issue' });
+    // A [resolved marker already exists in the file (P1); resolving P2 must still verify P2's own line.
+    assert.match(await log.execute({ action: 'resolve', id: 'p2' }), /Resolved P2/);
+    const resolvedLines = fs.readFileSync(path.join(workdir, 'problem-log.md'), 'utf8').split(/\r?\n/).filter((line) => /\[resolved /i.test(line));
+    assert.equal(resolvedLines.length, 2, 'both ids are marked resolved, exactly once each');
+    assert.match(resolvedLines.find((line) => /P1:/.test(line)) ?? '', /P1: first issue \[resolved STAMP 2\]/);
+    assert.match(resolvedLines.find((line) => /P2:/.test(line)) ?? '', /P2: second issue \[resolved STAMP 4\]/);
+    assert.match(await log.execute({ action: 'resolve', id: 'P2' }), /already resolved/);
+  }
+  console.log('WO 7.1 regression 4 (targeted problem_log resolve): passed');
+
+  // ---- WO 7.1 regression 5: CORTEX_TOOLS carries the new mutating tools, and their tiers are deliberate ----
+  {
+    const sidekick = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
+    const cortexToolsBlock = /const CORTEX_TOOLS = new Set\(\[[\s\S]*?\]\);/.exec(sidekick)?.[0] ?? '';
+    assert.ok(cortexToolsBlock, 'the CORTEX_TOOLS set is readable from sidekick.mjs');
+    for (const name of ['schedule_job', 'update_job', 'save_skill', 'install_skill']) assert.match(cortexToolsBlock, new RegExp(`'${name}'`), `CORTEX_TOOLS includes ${name}`);
+    for (const [name, tier] of [['schedule_job', 'mutating'], ['update_job', 'mutating'], ['save_skill', 'mutating'], ['install_skill', 'high_impact']]) {
+      assert.equal(classifyToolCall(name, {}), tier, `${name} classifies as ${tier}`);
+    }
+  }
+  console.log('WO 7.1 regression 5 (CORTEX_TOOLS + tiers): passed');
+
+  // ---- WO 7.1 regression 6a: perception telemetry sees token redaction; plain prose stays false ----
+  {
+    const logs = [];
+    const perceptionFor = (ledgerText) => createCortexPerception({
+      frontData: async () => ({ app: 'Brave', title: 'Docs', url: '' }),
+      guiMarks: { list: () => [] },
+      liveLedger: { snapshot: () => ({ text: ledgerText }) },
+      getConfig: () => ({ liveVision: false }),
+      log: (kind, data) => logs.push({ kind, data }),
+    });
+    await perceptionFor('token sk-1234567890abcdef123456 leaked').capturePerception({ needScreen: false });
+    assert.equal(logs.at(-1).kind, 'cortex_perception');
+    assert.equal(logs.at(-1).data.redacted, true, 'token-level redaction reaches the telemetry');
+    await perceptionFor('User mentioned api key and password rules').capturePerception({ needScreen: false });
+    assert.equal(logs.at(-1).data.redacted, false, 'plain prose is not reported as redacted');
+  }
+  console.log('WO 7.1 regression 6a (perception redaction telemetry): passed');
+
+  // ---- WO 7.1 regression 6b: focus restore captures the pre-popup front app BEFORE the prompt, never front/page title
+  {
+    const seqFile = handsSequence;
+    fs.writeFileSync(seqFile, '');
+    const mark = { id: 1, role: 'textbox', label: 'Note', bounds: [10, 10, 120, 24], source: 'uia', uiaId: 5, turn: 0 };
+    const som = { turn: 0, list: () => [mark], find: (id) => (Number(id) === mark.id ? mark : null), dom: () => ({ title: 'Online Notepad', url: 'https://example.org/' }), refresh: async () => [mark] };
+    const layer = { decide: async () => ({ answers: { injection: { value: false, confidence: 0.9 }, destructive: { value: true, confidence: 0.9 }, exfiltration: { value: false, confidence: 0.9 } }, usedFallback: false }) };
+    const { tools } = createTools({
+      ...baseToolsOptions(), workdir: TMP, som,
+      decision: { enabled: () => true, layer: () => layer, threshold: () => 0.7 },
+      ask: async () => { fs.appendFileSync(seqFile, 'ask\n'); return 'yes'; },
+    });
+    const out = await tools.find((tool) => tool.name === 'act_on_mark').execute({ id: 1, do: 'fill', text: 'hello' });
+    assert.match(out, /Filled mark 1/);
+    const sequence = fs.readFileSync(seqFile, 'utf8').trim().split('\n').filter(Boolean);
+    const frontAt = sequence.indexOf('hands:front');
+    const askAt = sequence.indexOf('ask');
+    const focusAt = sequence.findIndex((line) => line.startsWith('hands:focus:'));
+    assert.ok(frontAt >= 0 && askAt >= 0 && focusAt >= 0, `the popup, ask and restore all happened: ${JSON.stringify(sequence)}`);
+    assert.ok(frontAt < askAt, 'the pre-popup front window is captured before the prompt');
+    assert.ok(askAt < focusAt, 'the restore happens after the prompt');
+    assert.ok(sequence.slice(focusAt + 1).some((line) => line.startsWith('hands:act')), 'the restore happens before the native dispatch');
+    assert.equal(sequence[focusAt], 'hands:focus:app:Chrome', 'the pre-popup app is focused');
+    assert.equal(sequence.some((line) => line === 'hands:focus:front'), false, 'front is never used as a focus target');
+    assert.equal(sequence.some((line) => line === 'hands:focus:app:Online Notepad'), false, 'a browser page title is never used as an app');
+  }
+  console.log('WO 7.1 regression 6b (focus restore order/spec): passed');
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
 }

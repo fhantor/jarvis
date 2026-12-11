@@ -30,11 +30,15 @@ export function allowedWsUrl(ws, port = DEFAULT_CDP_PORT) {
   } catch { return false; }
 }
 
-const INTERACTIVE = 'a,button,input,select,textarea,summary,[role],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
+// Editors normalize line breaks in their read-back: compare whitespace-normalized text when verifying a write.
+const normText = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+
+const INTERACTIVE = 'a,button,input,select,textarea,summary,[role],[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"],.cm-content,.monaco-editor textarea.inputarea,[tabindex]:not([tabindex="-1"])';
 
 // The page-side function, kept as source so Runtime.evaluate can return by value (no CDP object handles).
 const EXTRACT = `(() => {
-  const visible = (e) => { const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+  const monacoBox = (e) => (e.matches && e.matches('.monaco-editor textarea.inputarea') ? e.closest('.monaco-editor') : null);
+  const visible = (e) => { const box = monacoBox(e) || e; const r = box.getBoundingClientRect(), s = getComputedStyle(box);
     return r.width > 1 && r.height > 1 && s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) > 0; };
   const label = (e) => (e.getAttribute('aria-label') || e.getAttribute('title') || e.getAttribute('placeholder') || e.value || e.innerText || e.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
   const role = (e) => e.getAttribute('role') || ({ A: 'link', BUTTON: 'button', INPUT: e.type === 'checkbox' ? 'checkbox' : 'textbox', SELECT: 'combobox', TEXTAREA: 'textbox', SUMMARY: 'button' }[e.tagName] || e.tagName.toLowerCase());
@@ -84,7 +88,7 @@ const EXTRACT = `(() => {
     screenOrigin: [al, at],
     viewport: [innerWidth, innerHeight],
     elements: els.map((e, i) => {
-      const r = e.getBoundingClientRect();
+      const r = (monacoBox(e) || e).getBoundingClientRect();
       return { id: i + 1, tag: e.tagName.toLowerCase(), role: role(e), label: label(e),
         bounds: [r.left, r.top, r.width, r.height], selector: selector(e, i + 1),
         disabled: !!e.disabled || e.getAttribute('aria-disabled') === 'true' };
@@ -527,7 +531,13 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
 
   // Read what a selector currently shows, using the same truth the extension uses (value for controls, text for DOM).
   async function readbackOf(selector) {
-    const value = await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; return String(e.value ?? e.innerText ?? e.textContent ?? ''); })()`);
+    const value = await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null;
+      if (e.matches && e.matches('.monaco-editor textarea.inputarea')) {
+        const lines = e.closest('.monaco-editor') && e.closest('.monaco-editor').querySelector('.view-lines');
+        const rendered = lines ? String(lines.innerText || '') : '';
+        if (rendered.trim()) return rendered;
+      }
+      return String(e.value ?? e.innerText ?? e.textContent ?? ''); })()`);
     return value == null ? '' : String(value);
   }
 
@@ -563,8 +573,11 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     if (!sent) return null;
     const readback = await readbackOf(selector);
     const changed = readback !== beforeText;
-    // type/append must actually land the dictated text; an empty type may still count when it changed something.
-    const verified = value ? changed && readback.includes(value.slice(0, 40)) : changed;
+    // type/append must land the dictated text; an empty type may still count when it changed something. Editors
+    // normalize leading/double newlines in their read-back, so the expected text is whitespace-normalized too.
+    const normReadback = normText(readback);
+    const normExpected = normText(value).slice(0, 40);
+    const verified = value ? (changed && (!normExpected || normReadback.includes(normExpected))) : changed;
     return { ok: verified, verified, noChange: !verified, mutationCount: verified ? 1 : 0, readback: readback.slice(-160) };
   }
 
@@ -619,8 +632,13 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
       e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); return true; })()`);
     const readback = await readbackOf(selector);
     const changed = readback !== beforeText;
-    // fill may legitimately be empty (clearing a field); otherwise the new text must be there.
-    const verified = value ? changed && readback.includes(value.slice(0, 40)) : (changed || (beforeText === '' && readback === ''));
+    // fill may legitimately be empty (clearing a field) or already hold exactly the wanted text; otherwise the new
+    // text must be there (normalized, so editor line-break normalization cannot fail it).
+    const normReadback = normText(readback);
+    const normValue = normText(value);
+    const verified = value
+      ? (normReadback === normValue || (changed && normReadback.includes(normValue.slice(0, 40))))
+      : (changed || (beforeText === '' && readback === ''));
     return { ok: verified, verified, noChange: !verified, mutationCount: verified ? 1 : 0, readback: readback.slice(-160) };
   }
 

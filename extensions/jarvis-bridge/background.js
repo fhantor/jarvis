@@ -309,10 +309,15 @@ async function interactive(params = {}) {
       walkedRoots.add(root);
       for (const el of root.querySelectorAll?.(INTERACTIVE_SELECTOR) || []) {
         if (results.length >= MAX_CONTROLS) break;
-        if (seen.has(el) || !visible(el, doc)) continue;
+        if (seen.has(el)) continue;
+        // Monaco's real textarea is a 1x1, opacity-0 input under the rendered .view-lines: judge and measure its
+        // editor container instead (the textarea stays the registry/typing target) and relax the topmost test to it.
+        const monacoInput = el.matches?.('.monaco-editor textarea.inputarea');
+        const box = monacoInput ? el.closest('.monaco-editor') : el;
+        if (!box || !visible(box, doc)) continue;
         seen.add(el);
-        const rect = el.getBoundingClientRect();
-        if (!topmostAtPoint(el, doc, rect.left + rect.width / 2, rect.top + rect.height / 2)) continue;
+        const rect = box.getBoundingClientRect();
+        if (!topmostAtPoint(box, doc, rect.left + rect.width / 2, rect.top + rect.height / 2)) continue;
         const id = `j${++seq}`;
         registry.set(id, el);
         try { el.setAttribute('data-jarvis-id', id); } catch {}
@@ -386,9 +391,20 @@ async function act(params = {}) {
     // innerText keeps the line breaks that contenteditable and rich editors (CodeMirror, ProseMirror) render.
     const readElementText = (element) => {
       if (!element) return '';
-      if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') return String(element.value ?? '');
+      if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') {
+        // Monaco's real textarea is cleared as soon as it consumes the input: read the rendered editor lines instead
+        // so a write can be verified (falls back to the textarea when there is no rendered text yet).
+        if (element.matches?.('.monaco-editor textarea.inputarea')) {
+          const rendered = String(element.closest('.monaco-editor')?.querySelector('.view-lines')?.innerText ?? '').trim();
+          if (rendered) return rendered;
+        }
+        return String(element.value ?? '');
+      }
       return String(element.innerText ?? element.textContent ?? '');
     };
+    // Editors normalize line breaks (Monaco strips leading blank lines, browsers collapse doubles): compare on a
+    // whitespace-normalized read-back so a correctly typed write is not reported as unverified.
+    const normText = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
     // The write guardrail: only a real text target may be clicked/focused for typing. Links, buttons and other
     // non-editable controls are never blind-clicked here.
     const isEditableTarget = (element) => {
@@ -559,12 +575,16 @@ async function act(params = {}) {
       let verified = true;
       if (write) {
         const afterText = readElementText(el);
+        const desiredText = String(write.desiredText ?? '');
         const expectedSnippet = String(write.expectedSnippet ?? '');
+        const normAfter = normText(afterText);
+        const normExpected = normText(expectedSnippet).slice(0, 40);
         const fillLike = write.action === 'fill' || write.action === 'set';
-        // fill may legitimately be empty (clearing a field); type/append must actually add the dictated text.
+        // fill may legitimately be empty (clearing a field) or already hold exactly the wanted text; type/append must
+        // actually add the dictated text, compared normalized so editor line-break normalization cannot fail it.
         verified = fillLike
-          ? (afterText !== write.beforeText || (write.beforeText === '' && afterText === ''))
-          : (afterText !== write.beforeText && (!expectedSnippet || afterText.includes(expectedSnippet.slice(0, 40))));
+          ? (normAfter === normText(desiredText) || (afterText !== write.beforeText && (!normExpected || normAfter.includes(normExpected))))
+          : (afterText !== write.beforeText && (!normExpected || normAfter.includes(normExpected)));
         readback = afterText.slice(-160);
       }
       return {
@@ -611,9 +631,10 @@ async function act(params = {}) {
       }
       prepareWriteTarget(el);
       const beforeText = readElementText(el);
-      const expectedSnippet = p.action === 'fill' || p.action === 'set' ? '' : String(p.text ?? '');
-      setElementText(el, p.action, String(p.text ?? ''), beforeText);
-      return finishDiff({ action: p.action, beforeText, expectedSnippet });
+      const desiredText = String(p.text ?? '');
+      const expectedSnippet = p.action === 'fill' || p.action === 'set' ? '' : desiredText;
+      setElementText(el, p.action, desiredText, beforeText);
+      return finishDiff({ action: p.action, beforeText, expectedSnippet, desiredText });
     }
     if (p.action === 'choose') {
       const wanted = String(p.text ?? '');

@@ -72,7 +72,9 @@ const PURE_QUESTION_OPENER = /^\s*(?:(?:why|how|what|should|could|would|can you 
 const EXECUTE_LOCK_QUESTION_OPENER = /^\s*(?:what|why|how|কেন|কীভাবে|ব্যাখ্যা)/i;
 const DIRECT = /\b(?:click|type|write|append|save|add|log|fill|paste|press|select|open|close|switch|focus|scroll|run|fix|edit|create|delete|remove|cancel|stop|start|install|uninstall|send|copy|download|upload|navigate|go to|search for)\b|(?:লেখো|লেখ|লিখো|লিখে|টাইপ|সেভ|অ্যাড|লগ|ক্লিক|পেস্ট|ওপেন|খোলো|বন্ধ কর|ফিক্স|রান কর|এডিট|ডিলিট|কপি|lekho|likho|likhe)/i;
 const DESTRUCTIVE = /(?:delete|remove|erase|overwrite|send|pay|format|uninstall|rm\s+-rf|মুছে|ডিলিট|পাঠাও|পেমেন্ট)/i;
-const NEGATION_GUARD = /\b(?:don't|do not|dont|never|stop\s+(?:doing|editing|clicking|running|it|that))\b|(?:করিস না|করবেন না|কোরো না|না করে|এখন না)/i;
+// Only command-level negation guards a turn: "never"/"don't" inside dictated content (a note being written) must not
+// hijack a direct write command into DISCUSS.
+const NEGATION_GUARD = /(?:^\s*(?:don't|do not|dont|never|stop\s+(?:doing|editing|clicking|running|it|that))\b|\b(?:don't|do not|dont|never)\s+(?:click|type|write|run|edit|touch|execute|do\s+it|change|delete|save|open|send|append|fill)\b|(?:করিস না|করবেন না|কোরো না|না করে|এখন না))/i;
 const QUESTION_OR_EXPLAIN = /^(?:why|how|what|should|could|would|can you explain|explain)\b|(?:কেন|কীভাবে|কিভাবে|ব্যাখ্যা|বুঝিয়ে দাও|কি করা উচিত|কী করা উচিত)/i;
 const SAFE_READ_ONLY = /(?:check|inspect|read|show|explain|diagnose|দেখো|দেখাও|বলো)/i;
 // Honest failure wording follows the language the user actually used, never a fabricated success.

@@ -1340,7 +1340,12 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       await fs.writeFile(tmp, lines.join('\n'), 'utf8');
       await fs.rename(tmp, file); // atomic replacement: the log is never half-written
       const after = await readProblemLog();
-      if (!/\[resolved /i.test(after)) throw new Error('ERROR: The resolved mark was not verified on disk.');
+      // Verify the SPECIFIC entry: another entry already marked resolved must never satisfy this check.
+      const resolvedOnDisk = after.split(/\r?\n/).some((line) => {
+        const m = PROBLEM_ENTRY_RE.exec(line.trim());
+        return !!m && m[1].toUpperCase() === wanted && /\[resolved /i.test(line);
+      });
+      if (!resolvedOnDisk) throw new Error('ERROR: The resolved mark was not verified on disk.');
       return `Resolved ${wanted} in the problem log.`;
     }
     throw new Error(`Unknown problem_log action "${action}".`);
@@ -1428,8 +1433,15 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           if (allowedClicks.turn !== turn) allowedClicks = { turn, keys: new Set() };
           const appName = marks.dom()?.title || lastRead?.app || '';
           const allowKey = rememberAllow && appName && !/^(front|browser)$/i.test(appName) ? `${appName.toLowerCase()}|${riskyKind(words)}` : null;
-          const pendingKeys = new Set();
+          const pendingKeys = new Set(); // only remembered once the safety gate below passes
+          // A confirmation popup puts the Jarvis overlay in front of the user's app. Capture the real front window
+          // BEFORE any popup (risky click, low-confidence yes or the decision gate) so it can be restored afterwards;
+          // a browser page title is not an app name, so this is also what makes the restore target trustworthy.
+          const priorFront = await frontNow().catch(() => null);
+          let didConfirm = false;
           if (risky && !(allowKey && allowedClicks.keys.has(allowKey))) {
+            // confirm() is silent when Skip Allow is on: only count a popup that is really shown.
+            if (!skipAllow()) didConfirm = true;
             if (!(await confirm(`Click "${words}"? It could delete, pay, send or sign out.`, ctx))) {
               throw new Error(`${userName} said no, so I didn't click "${words}".`);
             }
@@ -1438,23 +1450,35 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           const centerX = mark.bounds ? mark.bounds[0] + mark.bounds[2] / 2 : null;
           const centerY = mark.bounds ? mark.bounds[1] + mark.bounds[3] / 2 : null;
           if (kind === 'click' && mark.bounds) previewRing(mark.bounds);
-          if (chosen?.low && !(await forceConfirm(`I'm only ${Math.round(confidence * 100)}% sure mark ${mark.id} is "${words}". Click it anyway?`, ctx))) {
-            throw new Error(`${userName} said no, so I didn't click mark ${mark.id}.`);
+          if (chosen?.low) {
+            didConfirm = true; // forceConfirm always asks, whatever Skip Allow says
+            if (!(await forceConfirm(`I'm only ${Math.round(confidence * 100)}% sure mark ${mark.id} is "${words}". Click it anyway?`, ctx))) {
+              throw new Error(`${userName} said no, so I didn't click mark ${mark.id}.`);
+            }
           }
           const steps = [{ do: kind === 'click' ? 'click_at' : kind, ...(text != null ? { text } : {}), ...(option != null ? { option } : {}), ...(mark.bounds ? { x: mark.bounds[0] + mark.bounds[2] / 2, y: mark.bounds[1] + mark.bounds[3] / 2, global: true } : {}), ...(mark.mon != null ? { mon: mark.mon } : {}) }];
           const highImpact = Boolean(untrustedNow()) || risky || kind !== 'click';
           const gate = await gateAction('act_on_mark', { steps, marks: [mark], url: mark.url ?? marks.dom()?.url ?? '', app: appName }, ctx, highImpact);
+          if (gate?.askedForConfirm) didConfirm = true;
           for (const key of pendingKeys) allowedClicks.keys.add(key); // a blocked/denied plan never grants a reusable Allow
           if (mark.bounds) {
             const actionWord = kind === 'click' ? 'Clicking' : kind === 'fill' ? 'Filling' : kind === 'type' ? 'Typing' : kind === 'append' ? 'Appending' : 'Choosing';
             highlightTarget(mark.bounds, `Jarvis · ${actionWord} ${words}`, 'point', 1800);
           }
-          // An Allow popup can take focus from the app: put the target window back before native keystrokes or clicks.
+          // Put the user's window back after any popup, before anything is dispatched. A real target only: the window
+          // or non-generic app from this turn's read first, then the pre-popup front app — never 'front' (after a
+          // popup that is Jarvis itself) and never a browser page title.
           const refocusAfterConfirm = async () => {
-            if (!gate?.askedForConfirm || !HANDS) return;
-            const spec = lastRead?.win != null ? `window:${lastRead.win}` : appName ? `app:${appName}` : 'front';
+            if (!didConfirm || !HANDS) return;
+            const spec = lastRead?.win != null
+              ? `window:${lastRead.win}`
+              : lastRead?.app && !/^(front|browser)$/i.test(lastRead.app)
+                ? `app:${lastRead.app}`
+                : priorFront?.app ? `app:${priorFront.app}` : null;
+            if (!spec) return;
             await hands('focus', spec).catch(() => null);
           };
+          await refocusAfterConfirm();
           const isWrite = kind !== 'click';
           let res = null;
           let method = 'uia';
@@ -1498,7 +1522,6 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
             // type/append go through the app's input path as a native type (append at the field's current caret/end).
             const nativeDo = kind === 'type' || kind === 'append' ? 'type' : kind;
             const plan = { steps: kind === 'click' ? steps : [{ do: nativeDo, id: mark.uiaId, ...(text != null ? { text } : {}), ...(option != null ? { option } : {}) }], ...(mark.source !== 'dom' && lastRead?.win ? { window: lastRead.win } : {}) };
-            await refocusAfterConfirm();
             const verifyNative = kind === 'click' && postClickVerify();
             const before = kind === 'click' && HANDS ? await actionFingerprint() : null;
             res = await runAct(plan, ctx);
@@ -1589,6 +1612,10 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           const appName = sameApp && lastRead.app ? lastRead.app : asked;
           const inThisPlan = new Set(); // one plan acts in one window, so its own steps share an Allow even when the app isn't known yet
           const pendingKeys = new Set(); // remembered only after the gate below lets this plan through
+          // Capture the real front window BEFORE any popup (risky click or decision gate): the popup puts the Jarvis
+          // overlay in front, and restoring 'front' afterwards would focus Jarvis instead of the user's app.
+          const priorFront = await frontNow().catch(() => null);
+          let didConfirm = false;
           for (const s of mapped) {
             const label = s.do === 'click_text' ? s.text : s.do === 'click' ? s.label : s.do === 'choose' ? s.option : null;
             if (label && isRiskyClick(label)) {
@@ -1598,6 +1625,8 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
               if (!inThisPlan.has(kind) && !(key && allowedClicks.keys.has(key))) {
                 const where = appName === 'front' ? '' : ` in ${appName}`;
                 const covers = key ? ` Allow covers every "${kind}" click there for the rest of this request.` : '';
+                // confirm() is silent when Skip Allow is on: only count a popup that is really shown.
+                if (!skipAllow()) didConfirm = true;
                 if (!(await confirm(`Click "${label}"${where}? It could delete, pay, send or sign out.${covers}`, ctx))) {
                   throw new Error(`${userName} said no, so I didn't click "${label}" (nothing after it ran either).`);
                 }
@@ -1621,6 +1650,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           // offline/keyless setup stays usable without prompting on every benign click or keystroke.
           const highImpact = Boolean(untrustedNow()) || mapped.some((s) => s.confirmed);
           const gate = await gateAction('act_in_app', { steps: mapped, app: appName, uiLabel: clickLabel }, ctx, highImpact);
+          if (gate?.askedForConfirm) didConfirm = true;
           // A blocked or denied plan must not leave a reusable Allow behind for the next click in this turn.
           for (const key of pendingKeys) allowedClicks.keys.add(key);
           const oneClick = mapped.length === 1 && ['click', 'click_at'].includes(mapped[0].do) ? mapped[0] : null;
@@ -1629,11 +1659,12 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           const yielded = HANDS && (actionPoint || mapped.length > 1) ? await humanYieldCheck() : null;
           if (yielded) return yielded;
           if (actionPoint) ghostCursor(actionPoint[0], actionPoint[1], `Jarvis · Clicking ${clickLabel}`, 'move');
-          // An Allow popup can take focus from the app: put the target window back before the helper sends any input.
-          if (gate?.askedForConfirm && HANDS) {
-            const focusSpec = t.startsWith('window:') ? t : t === 'front' ? 'front' : `app:${t}`;
-            await hands('focus', focusSpec).catch(() => null);
-          }
+          // Restore the target window after any popup, before the helper sends input. Never 'front' (after a popup that
+          // is Jarvis itself): an explicit window/app from this plan first, else the pre-popup front app.
+          const targetSpec = t !== 'front' && t !== 'browser'
+            ? (t.startsWith('window:') ? t : `app:${t}`)
+            : (priorFront?.app ? `app:${priorFront.app}` : null);
+          if (didConfirm && HANDS && targetSpec) await hands('focus', targetSpec).catch(() => null);
           const preAction = oneClick && HANDS ? await actionFingerprint() : null;
           let actionMeta = '';
           const plan = { steps: mapped, ...(t === 'front' ? {} : t.startsWith('window:') ? { window: +t.slice(7) } : { app: t }) };

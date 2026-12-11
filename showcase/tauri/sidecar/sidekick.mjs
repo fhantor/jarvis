@@ -2015,6 +2015,8 @@ const CORTEX_TOOLS = new Set([
   ...LIVE_CORE_TOOLS,
   'start_focus', 'stop_focus', 'snooze_reminder', 'update_commitment', 'list_commitments', 'list_jobs',
   'forget_skill', 'about_jarvis', 'see_photo', 'plan_steps', 'problem_log',
+  // Scheduling and skill management were classified in cortex-brain.mjs but missing from the exposure whitelist.
+  'schedule_job', 'update_job', 'save_skill', 'install_skill',
 ]);
 const liveBaseTools = () => tools.filter((tool) => CORTEX_TOOLS.has(tool.name) && tool.name !== 'consult_cortex');
 const cortexPerception = createCortexPerception({

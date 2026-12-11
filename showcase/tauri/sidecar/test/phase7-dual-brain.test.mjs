@@ -65,6 +65,12 @@ const streamOf = (make) => {
   assert.equal((await classifyTurnIntent({ utterance: "Don't write that" })).intent, 'DISCUSS');
   assert.equal((await classifyTurnIntent({ utterance: 'ফাইলটা সেভ করো', workingMode: 'execute_locked' })).intent, 'EXECUTE');
   assert.equal((await classifyTurnIntent({ utterance: 'কেন এটা ভাঙছে', workingMode: 'execute_locked' })).intent, 'ADVISE');
+  // Negation guards are command-level only: dictated text containing "never"/"don't" must not hijack a write command.
+  assert.equal((await classifyTurnIntent({ utterance: 'P1 লেখো: spoken reply never lands' })).intent, 'EXECUTE');
+  assert.equal((await classifyTurnIntent({ utterance: 'Write P3: said Done after a write that never happened' })).intent, 'EXECUTE');
+  assert.equal((await classifyTurnIntent({ utterance: "Don't write that" })).source, 'guard');
+  assert.equal((await classifyTurnIntent({ utterance: 'Never click delete' })).intent, 'DISCUSS');
+  assert.equal((await classifyTurnIntent({ utterance: 'Never click delete' })).source, 'guard');
   const degraded = await classifyTurnIntent({
     utterance: 'ambiguous request',
     decisionLayer: { decide: async () => ({ usedFallback: true, answers: { execute: { value: true } } }) },

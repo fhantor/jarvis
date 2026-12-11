@@ -61,6 +61,7 @@ const win = { id: 7, app: 'Chrome', title: 'Cards', bounds: [0, 0, 1200, 800] };
 const controls = [{ id: 1, role: 'button', label: 'Delete', bounds: [200, 100, 120, 40] }, { id: 2, role: 'textbox', label: 'Search', bounds: [20, 20, 300, 30] }];
 let o = { ok: true, window: win, controls, texts: ['Delete card', 'Search results'] };
 if (a[0] === 'cursor') o = { ok: true, x: 260, y: 120, px: [260, 120], app: 'Chrome', title: process.env.FAKE_CURSOR_TITLE || 'Cards', near: [controls[0]] };
+if (a[0] === 'front') o = { ok: true, app: 'Chrome', title: 'Cards', url: 'https://example.org/cards' };
 if (a[0] === 'focus') o = { ok: true, app: 'Chrome', title: 'Cards', state: 'restore', window: win };
 if (a[0] === 'act') { const plan = JSON.parse(a[1]); fs.appendFileSync(process.env.FAKE_ACTS_LOG, JSON.stringify(plan) + '\\n'); o = { ok: true, done: plan.steps.map((s) => s.do), window: win, controls, texts: o.texts }; }
 console.log(JSON.stringify(o));
@@ -358,25 +359,88 @@ console.log('mixed-DPI, allow-cache, freshness and operator tools tests: passed'
   console.log('browser write verification tests: passed');
 }
 
-// ---- Track 5.3.3: after an actual Allow popup the target window is re-focused before native input ----
+// ---- Track 5.3.3 + 7.1 hotfix: after a real popup restore a REAL target, never 'front' or a page title ----
 {
-  fs.writeFileSync(handsCallsLog, '');
+  const calls = () => (fs.existsSync(handsCallsLog) ? fs.readFileSync(handsCallsLog, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : []);
+  const focusCalls = () => calls().filter((a) => a[0] === 'focus').map((a) => a[1]);
+  const reset = () => fs.writeFileSync(handsCallsLog, '');
+  // The gate asked (decision layer flags an irreversible change): the window read this request is re-focused.
+  reset();
   fs.rmSync(actsLog, { force: true });
-  const asking = harness({ answer: 'yes', decision: decisionOf(layer({ injection: no(0.9), destructive: yes(0.9), exfiltration: no(0.9) })) });
-  await asking.tool('read_window').execute({ target: 'front' });
-  const out = await asking.tool('act_on_mark').execute({ id: 3, do: 'fill', text: 'hello' });
-  assert.match(out, /Filled mark 3/);
-  assert.ok(asking.asked.some((q) => /Go ahead/.test(q)), 'the safety gate really asked');
-  const all = fs.readFileSync(handsCallsLog, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
-  const focusAt = all.findIndex((a) => a[0] === 'focus');
-  const actAt = all.findIndex((a) => a[0] === 'act');
-  assert.ok(focusAt >= 0 && actAt > focusAt, 'focus restore runs after the popup and before the keystrokes');
-  assert.deepEqual(all[focusAt].slice(1), ['window:7'], 'the window read for this request is re-focused');
+  {
+    const asking = harness({ answer: 'yes', decision: decisionOf(layer({ injection: no(0.9), destructive: yes(0.9), exfiltration: no(0.9) })) });
+    await asking.tool('read_window').execute({ target: 'front' });
+    const out = await asking.tool('act_on_mark').execute({ id: 3, do: 'fill', text: 'hello' });
+    assert.match(out, /Filled mark 3/);
+    assert.ok(asking.asked.some((q) => /Go ahead/.test(q)), 'the safety gate really asked');
+    assert.deepEqual(focusCalls(), ['window:7'], 'the window read for this request is re-focused');
+    const all = calls();
+    const focusAt = all.findIndex((a) => a[0] === 'focus');
+    const actAt = all.findIndex((a) => a[0] === 'act');
+    assert.ok(focusAt >= 0 && actAt > focusAt, 'focus restore runs after the popup and before the keystrokes');
+  }
   // No popup, no focus steal: a quiet action does not call focus.
-  fs.writeFileSync(handsCallsLog, '');
-  const quiet = harness({ answer: 'yes', decision: decisionOf(layer({ injection: no(0.9), destructive: no(0.9), exfiltration: no(0.9) })) });
-  await quiet.tool('act_on_mark').execute({ id: 3, do: 'fill', text: 'hello' });
-  const quietCalls = fs.readFileSync(handsCallsLog, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
-  assert.equal(quietCalls.some((a) => a[0] === 'focus'), false, 'a quiet action never steals focus');
+  reset();
+  {
+    const quiet = harness({ answer: 'yes', decision: decisionOf(layer({ injection: no(0.9), destructive: no(0.9), exfiltration: no(0.9) })) });
+    await quiet.tool('act_on_mark').execute({ id: 3, do: 'fill', text: 'hello' });
+    assert.deepEqual(focusCalls(), [], 'a quiet action never steals focus');
+  }
+  // A browser DOM mark's page title ("Online Notepad") is not an app name: restore the pre-popup front app instead.
+  reset();
+  {
+    const pageMark = { id: 9, role: 'textbox', label: 'Note', bounds: [40, 40, 200, 30], source: 'dom', selector: '#note', url: 'https://example.org/', turn: 0 };
+    const pageSom = { list: () => [pageMark], find: (id) => (Number(id) === pageMark.id ? pageMark : null), dom: () => ({ title: 'Online Notepad', url: 'https://example.org/' }), turn: 0, refresh: async () => [pageMark] };
+    const bridge = { mode: 'extension', act: async () => ({ ok: true, verified: true, readback: 'hello' }) };
+    const { tools } = createTools({
+      allowActions: () => true, ui: () => {}, ask: async () => 'yes', openUrl: async () => {}, onCommitments: async () => {},
+      showList: () => {}, fmtWhen: String, commitmentsText: () => '', userName: 'Test', workdir: TMP,
+      skipAllow: () => true, som: pageSom, browserBridge: bridge,
+      decision: decisionOf(layer({ injection: no(0.9), destructive: yes(0.9), exfiltration: no(0.9) })),
+    });
+    const out = await tools.find((t) => t.name === 'act_on_mark').execute({ id: 9, do: 'fill', text: 'hello' });
+    assert.match(out, /Filled mark 9/);
+    assert.deepEqual(focusCalls(), ['app:Chrome'], 'the pre-popup front app is restored, never the webpage title and never front');
+  }
+  // The risky-click Allow (popup only when Skip Allow is off) also restores the target, before native input.
+  reset();
+  fs.rmSync(actsLog, { force: true });
+  {
+    const h = harness({ answer: 'yes', skipAllow: () => false });
+    await h.tool('act_on_mark').execute({ id: 1 });
+    assert.ok(h.asked.some((q) => /Click "Delete"/.test(q)), 'the risky click really asked');
+    assert.deepEqual(focusCalls(), ['app:Chrome'], 'the risky-click Allow is followed by a window restore, never front');
+  }
+  // The low-confidence "click anyway?" forceConfirm is tracked too.
+  reset();
+  {
+    const h = harness({ answer: 'yes', decision: decisionOf(layer({ target: choice(2, 0.45), injection: no(0.9), destructive: no(0.9), exfiltration: no(0.9) })) });
+    await h.tool('act_on_mark').execute({ label: 'Delete', do: 'click' });
+    assert.ok(h.asked.some((q) => /only 45% sure/.test(q)), 'the low-confidence click really asked');
+    assert.deepEqual(focusCalls(), ['app:Chrome'], 'the low-confidence yes is followed by a window restore');
+  }
+  // act_in_app after a popup: 'front' would be Jarvis' own overlay, so the pre-popup app is restored instead.
+  reset();
+  {
+    const h = harness({ answer: 'yes', skipAllow: () => false });
+    const out = await h.tool('act_in_app').execute({ target: 'front', steps: [{ do: 'click_text', text: 'Delete' }] });
+    assert.match(out, /In Chrome/);
+    assert.deepEqual(focusCalls(), ['app:Chrome'], 'act_in_app never re-focuses front after a popup');
+  }
+  // ...but an explicit target app still wins over the prior front app.
+  reset();
+  {
+    const h = harness({ answer: 'yes', skipAllow: () => false });
+    await h.tool('act_in_app').execute({ target: 'Notepad', steps: [{ do: 'click_text', text: 'Delete' }] });
+    assert.deepEqual(focusCalls(), ['app:Notepad'], 'an explicit target app is restored, never front');
+  }
+  // A gate popup on an act_in_app plan restores the exact window read for this request.
+  reset();
+  {
+    const h = harness({ answer: 'yes', decision: decisionOf(layer({ injection: no(0.9), destructive: yes(0.9), exfiltration: no(0.9) })) });
+    await h.tool('read_window').execute({ target: 'front' });
+    await h.tool('act_in_app').execute({ target: 'front', steps: [{ do: 'type', text: 'hi' }] });
+    assert.deepEqual(focusCalls(), ['window:7'], 'the read window is restored after the gate popup');
+  }
   console.log('focus restore after Allow tests: passed');
 }

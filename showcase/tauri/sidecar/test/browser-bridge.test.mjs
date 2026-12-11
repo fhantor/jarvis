@@ -1,5 +1,6 @@
 // Layer A: CDP browser bridge, fully mocked (no browser, no network). Run: npm test
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { allowedPageUrl, allowedWsUrl, cdpBase, createBrowserBridge, DEFAULT_CDP_PORT } from '../browser-bridge.mjs';
 
 const TARGETS = [
@@ -30,7 +31,8 @@ class FakeWS {
       }
     } else if (m.method === 'Input.insertText') {
       const text = String(m.params.text ?? '');
-      this.fieldValue = this.selected ? text : `${this.fieldValue}${text}`;
+      // Editors strip leading blank lines from typed/appended text; the mock read-back mirrors that normalization.
+      this.fieldValue = this.selected ? text : `${this.fieldValue}${text.replace(/^\n+/, '')}`;
       this.selected = false;
       reply({});
     } else if (m.method === 'DOM.getDocument') reply({ root: { nodeId: 1 } });
@@ -145,6 +147,32 @@ console.log('CDP DOM extraction tests: passed');
   assert.equal(keys[0].params.windowsVirtualKeyCode, 13);
   assert.equal(ws.sent.filter((m) => m.method === 'Input.insertText').length, 3, 'press is never routed to typing');
   b.close();
+}
+// Editor-normalized read-backs still verify: leading newlines are collapsed by Monaco/CodeMirror, and filling an
+// already-identical value must not read as a failed write.
+{
+  const b = bridge();
+  const typed = await b.act({ action: 'type', selector: '#q', text: '\n\nP9 | test line' });
+  assert.equal(typed.verified, true, 'a leading-newline collapse still verifies');
+  assert.equal(typed.readback, 'P9 | test line');
+  const appended = await b.act({ action: 'append', selector: '#q', text: '\n\nP10 | more' });
+  assert.equal(appended.verified, true);
+  assert.match(appended.readback, /P10 \| more/);
+  const firstFill = await b.act({ action: 'fill', selector: '#q', text: 'same value' });
+  assert.equal(firstFill.verified, true);
+  const identicalFill = await b.act({ action: 'fill', selector: '#q', text: 'same value' });
+  assert.equal(identicalFill.verified, true, 'filling the identical existing value verifies');
+  assert.equal(identicalFill.noChange, false);
+  b.close();
+}
+// Source: the CDP extractor targets the same editors as the extension and normalizes read-backs.
+{
+  const source = fs.readFileSync(new URL('../browser-bridge.mjs', import.meta.url), 'utf8');
+  for (const selector of ['[contenteditable=""]', '[contenteditable="plaintext-only"]', '.cm-content', '.monaco-editor textarea.inputarea']) {
+    assert.equal(source.includes(selector), true, `CDP selector includes ${selector}`);
+  }
+  assert.match(source, /monacoBox/, 'the CDP extractor measures a monaco hidden textarea through its editor container');
+  assert.equal(source.includes("const normText = (s) => String(s ?? '').replace(/\\s+/g, ' ').trim();"), true, 'CDP verification normalizes read-back whitespace');
 }
 {
   class ChooseWS extends FakeWS {
