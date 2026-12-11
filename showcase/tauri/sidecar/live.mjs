@@ -200,6 +200,10 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
         endTurn(); setState('listening'); endedOnStatus = true;
       }
     }
+    // New model activity means a new turn is being produced: a deferred end from a previous IDLE frame must not
+    // swallow that turn's real turnComplete. This sits AFTER the interactionStatus branch so an IDLE frame that
+    // itself closes a deferred turn still sets endedOnStatus; model output in the new turn clears it again.
+    if (m.toolCall || c?.modelTurn?.parts?.length || c?.outputTranscription?.text) endedOnStatus = false;
     // A cut-in wipes what was half heard: those words must never become the next turn's request.
     if (c?.interrupted) {
       emit({ type: 'interrupted' });
@@ -313,6 +317,9 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       });
       if (g !== gen || stopped) { try { s.close(); } catch {} return; }
       session = s; ready = true;
+      // A new socket never inherits the old one's turn-status state: a goAway rotation or failover can happen while
+      // the server is IN_PROGRESS, and the stale flag would defer the new session's first turn forever.
+      interactionStatus = null; deferredTurnComplete = false; endedOnStatus = false;
       sessionThinking = cfg.thinkingConfig ?? null; // exactly what this socket was opened with
       sessionVad = cfg.realtimeInputConfig ?? null;
       appliedEffort = reqEffort;

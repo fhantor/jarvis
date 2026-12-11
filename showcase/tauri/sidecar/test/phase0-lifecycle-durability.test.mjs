@@ -300,6 +300,57 @@ try {
     assert.equal(seq[focusAt], 'hands:focus:window:7', 'the same turn still uses its read window');
   }
   console.log('Phase 0 item 6 (act_on_mark stale window guard): passed');
+
+  // ---- 7: a turn closed by IDLE-only must not swallow the NEXT turn's turnComplete (model audio, no transcript) ---
+  {
+    const transport = fakeTransport();
+    const out = [];
+    const live = createLive({ connect: transport.connect, emit: (e) => out.push(e), key: 'k', model: 'gemini-3.8-live', voice: 'v', systemInstruction: '' });
+    await live.start();
+    const s = transport.calls[0];
+    // Turn 1: audio, an IN_PROGRESS turnComplete (deferred), then closed by an IDLE frame with no turnComplete.
+    s.server({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AQID' } }] } } });
+    assert.equal(live.state, 'speaking');
+    s.server({ serverContent: { interactionStatus: 'IN_PROGRESS', turnComplete: true } });
+    await wait(0);
+    assert.ok(!out.some((e) => e.type === 'audioEnd'), 'turn 1 stays deferred while IN_PROGRESS');
+    s.server({ serverContent: { interactionStatus: 'IDLE' } });
+    await wait(0);
+    assert.equal(out.filter((e) => e.type === 'audioEnd').length, 1, 'IDLE alone ends turn 1');
+    assert.equal(live.state, 'listening');
+    // Turn 2 starts directly with model output (no inputTranscription) and ends with a real turnComplete.
+    s.server({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'BAUG' } }] } } });
+    assert.equal(live.state, 'speaking', 'turn 2 is speaking with no transcript turn');
+    s.server({ serverContent: { turnComplete: true } });
+    await wait(0);
+    assert.equal(out.filter((e) => e.type === 'audioEnd').length, 2, 'turn 2 gets its own audioEnd');
+    assert.equal(live.state, 'listening', 'turn 2 is not left stuck in speaking by the previous IDLE end');
+    live.stop();
+  }
+  console.log('Phase 0 item 7 (IDLE-ended turn does not swallow the next turnComplete): passed');
+
+  // ---- 8: a goAway rotation while IN_PROGRESS must not carry the stale status onto the new socket ----------------
+  {
+    const transport = fakeTransport();
+    const out = [];
+    const live = createLive({ connect: transport.connect, emit: (e) => out.push(e), key: 'k', model: 'gemini-3.8-live', voice: 'v', systemInstruction: '' });
+    await live.start();
+    const first = transport.calls[0];
+    first.server({ sessionResumptionUpdate: { resumable: true, newHandle: 'h_go' } });
+    first.server({ serverContent: { interactionStatus: 'IN_PROGRESS' } });
+    first.server({ goAway: { timeLeft: '10s' } });
+    await wait(0);
+    await wait(0);
+    assert.equal(transport.calls.length, 2, 'goAway rotated to a new socket');
+    const s2 = transport.calls[1];
+    s2.server({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'BAUG' } }] } } });
+    s2.server({ serverContent: { turnComplete: true } });
+    await wait(0);
+    assert.ok(out.some((e) => e.type === 'audioEnd'), 'the rotated socket is allowed to complete its turn');
+    assert.equal(live.state, 'listening', 'stale IN_PROGRESS is cleared on reconnect');
+    live.stop();
+  }
+  console.log('Phase 0 item 8 (goAway reconnect clears stale interactionStatus): passed');
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
 }

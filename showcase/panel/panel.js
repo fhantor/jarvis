@@ -357,8 +357,10 @@
   function browserBridgeStatus(d = {}) {
     if (d.bridgeError === 'EADDRINUSE') return `Browser bridge: PORT_OCCUPIED (${d.bridgePort ?? 17373}) — another process holds the port`;
     if (d.browserMode === 'extension') return `Browser bridge: Connected · hub ${d.bridgeHubId ?? 'unknown'}${d.bridgePid ? ` (PID ${d.bridgePid})` : ''}`;
-    if (d.bridgeListening) return `Browser bridge: Listening · hub ${d.bridgeHubId ?? 'unknown'} (waiting for the extension)`;
+    // An active CDP fallback must win over "listening but no extension": the sidecar's hub is normally listening
+    // even when the extension is absent, which used to hide the CDP line.
     if (d.browserMode === 'cdp') return `Browser bridge: CDP :${d.cdpPort ?? 9222} fallback`;
+    if (d.bridgeListening) return `Browser bridge: Listening · hub ${d.bridgeHubId ?? 'unknown'} (waiting for the extension)`;
     return `Browser bridge: Extension not connected · hub ${d.bridgeHubId ?? 'unknown'} (screen fallback ready)`;
   }
   function home() {
