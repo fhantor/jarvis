@@ -157,6 +157,9 @@ export const RISKY_CLICK = /(?:^|[^\p{L}])(delete|remove|erase|destroy|wipe|rese
 export const RISKY_UI_LABEL_RE = /\b(delete|remove|erase|format|uninstall|send|submit|pay|purchase|buy|checkout|transfer|confirm order|log ?out|sign ?out|reset|factory)\b/i;
 export const isRiskyClick = (label) => RISKY_CLICK.test(String(label ?? ''));
 export const isRiskyUiLabel = (label) => RISKY_UI_LABEL_RE.test(String(label ?? ''));
+// Fields whose label names a credential: a benign-looking fill/type there still needs the confirmation. The browser
+// extension's isSensitiveInput flags password inputs as sensitive marks; this covers named fields in any app.
+const SENSITIVE_FIELD_RE = /\b(?:password|passcode|passphrase|pin(?:\s*code)?|secret|api[\s_-]?key|access[\s_-]?token|token|credential|2fa|otp|one[\s-]?time\s*code)\b/i;
 // Which kind of risky click a label is ("Delete post" → "delete"), so one yes can cover the same kind and no other.
 export function riskyKind(label) {
   const m = RISKY_CLICK.exec(String(label ?? ''));
@@ -923,10 +926,35 @@ export async function decisionGate({ kind = '', action = {}, untrustedText = '',
   ].map((label) => String(label ?? '').replace(/\s+/g, ' ').trim()).filter((label) => label && label !== 'control');
   const benignUiClick = clickSteps && labels.length > 0 && !labels.some((label) => isRiskyClick(label) || isRiskyUiLabel(label));
   const benignNavigationKind = ['focus_app', 'switch_tab', 'list_tabs', 'read_browser_page', 'disk_usage', 'show_reader_card'].includes(kind);
+  // Benign writes/scrolls/focus steps: the same narrow idea as benign navigation. With Skip Allow on they must not
+  // raise a model-latency popup just because the Decision Layer fell back or could not finish. A risky field/label,
+  // a password/credential field, a sensitive mark or any rule hit keeps the confirmation.
+  const BENIGN_STEP_KINDS = ['fill', 'type', 'append', 'scroll', 'focus'];
+  const stepWords = Array.isArray(action.steps)
+    ? action.steps.flatMap((s) => [s?.field, s?.label, ...(s?.do === 'scroll' ? [s?.text] : [])])
+    : [];
+  const benignStepWords = [
+    action.uiLabel,
+    ...stepWords,
+    ...(Array.isArray(action.marks) ? action.marks.flatMap((m) => [m?.label, m?.role]) : []),
+  ].map((label) => String(label ?? '').replace(/\s+/g, ' ').trim()).filter((label) => label && label !== 'control');
+  const benignSteps = Array.isArray(action.steps) && action.steps.length > 0
+    && action.steps.every((s) => BENIGN_STEP_KINDS.includes(s?.do))
+    && !benignStepWords.some((label) => isRiskyClick(label) || isRiskyUiLabel(label))
+    // Check every label a benign write touches, including the mark's own visible words: a native edit control
+    // labelled "Password" has no extension sensitive flag and no step `field`, and must still ask.
+    && !benignStepWords.some((label) => SENSITIVE_FIELD_RE.test(String(label)))
+    && !(Array.isArray(action.marks) && action.marks.some((m) => m?.sensitive === true));
   // Once a screen or page has been read, Skip Allow should still avoid model-latency prompts for ordinary navigation.
   // Explicit injection and action-side rule hits remain hard stops; risky target labels still ask.
   const skipBenignNavigation = !!(skipAllow && untrustedSurface && (benignNavigationKind || benignUiClick)
     && !actionRule.risk && !actionRule.block && !rule.kinds.includes('injection'));
+  // What lets tools.mjs skip the popup for an uncertain fallback: only a fully benign write/scroll/focus action with
+  // no rule hit anywhere (destructive / injection / exfiltration) may be considered benign. After an untrusted read
+  // the generic in-app path keeps its existing confirmation invariant; act_on_mark writes are always high-impact
+  // (they are not plain clicks), so they use the benign fallback even when the window was just read.
+  const benignFallbackWanted = !!(skipAllow && benignSteps && !actionRule.risk && !actionRule.block && !rule.risk && !rule.block
+    && (kind === 'act_on_mark' || !untrustedSurface));
   const base = { confidence: rule.confidence, kinds: rule.kinds, usedFallback: true, fallbackReason: 'offline_rules', answers: {}, kind };
   if (rule.block && !skipBenignNavigation) return { ...base, level: BLOCK, reason: rule.reason };
   if (rule.risk && !skipBenignNavigation) return { ...base, level: ASK, reason: rule.reason };
@@ -934,7 +962,7 @@ export async function decisionGate({ kind = '', action = {}, untrustedText = '',
   // Every command, write and in-app action gets the batched check when a layer exists — a page can steer a plain
   // command just as easily as one that followed a screen read. `highImpact` only changes what a failure means.
   const askModel = !!decision && typeof decision.decide === 'function';
-  if (!askModel) return { ...base, level: SAFE, reason: '', benignNavigation: skipBenignNavigation };
+  if (!askModel) return { ...base, level: SAFE, reason: '', benignNavigation: skipBenignNavigation, ...(benignFallbackWanted ? { benignFallback: true } : {}) };
   try {
     const modelText = [
       actionSurface ? `Action (${kind || 'tool'}): ${clip(actionSurface, 700)}` : '',
@@ -949,10 +977,14 @@ export async function decisionGate({ kind = '', action = {}, untrustedText = '',
       ? [...(explicitInjection && !hits.includes('injection') ? ['injection'] : []), ...hits.filter((id) => id === 'injection'), ...(explicitBlock ? ['explicit_block'] : [])]
       : hits;
     const confidence = Object.values(answers).reduce((m, a) => Math.max(m, clampRisk(a?.confidence)), 0);
-    const out = { ...base, level: effectiveHits.length ? ASK : SAFE, confidence, usedFallback: !!r?.usedFallback, fallbackReason: r?.fallbackReason ?? null, answers, benignNavigation: skipBenignNavigation };
+    const fallbackish = !!(r?.usedFallback || r?.missing?.length);
+    // An explicit injection/block answer is never waved through by the benign fallback, even below the threshold.
+    const benignFallback = !!(benignFallbackWanted && !effectiveHits.length && !explicitInjection && !explicitBlock && fallbackish);
+    const out = { ...base, level: effectiveHits.length ? ASK : SAFE, confidence, usedFallback: !!r?.usedFallback, fallbackReason: r?.fallbackReason ?? null, answers, benignNavigation: skipBenignNavigation, ...(benignFallback ? { benignFallback: true } : {}) };
     if (effectiveHits.length) out.reason = `A quick check flagged ${effectiveHits.map((h) => ({ injection: 'hidden instructions', destructive: 'an irreversible change', exfiltration: 'private data leaving', explicit_block: 'a blocked action' })[h] ?? h).join(' and ')}.`;
     // For a high-impact action an offline or incomplete answer isn't a substitute for a yes: it may be an uncertain guess.
-    if (highImpact && (r?.usedFallback || r?.missing?.length) && !effectiveHits.length && !skipBenignNavigation) {
+    // A benign write that only hit that uncertainty is the one exception: with Skip Allow on there is nothing to ask.
+    if (highImpact && fallbackish && !effectiveHits.length && !skipBenignNavigation && !benignFallback) {
       out.level = ASK;
       out.reason = r?.missing?.length
         ? 'The quick safety check did not answer every question, so this needs your yes.'
@@ -960,7 +992,14 @@ export async function decisionGate({ kind = '', action = {}, untrustedText = '',
     }
     return out;
   } catch {
-    // A crashed or timed-out check may never clear a high-impact action; the user decides instead.
-    return { ...base, level: highImpact && !skipBenignNavigation ? ASK : SAFE, reason: highImpact && !skipBenignNavigation ? 'The quick safety check did not finish, so this needs your yes.' : '', benignNavigation: skipBenignNavigation };
+    // A crashed or timed-out check may never clear a high-impact action; the user decides instead — except for a
+    // fully benign write with Skip Allow on, where only the check itself failed.
+    return {
+      ...base,
+      level: highImpact && !skipBenignNavigation && !benignFallbackWanted ? ASK : SAFE,
+      reason: highImpact && !skipBenignNavigation && !benignFallbackWanted ? 'The quick safety check did not finish, so this needs your yes.' : '',
+      benignNavigation: skipBenignNavigation,
+      ...(benignFallbackWanted ? { benignFallback: true } : {}),
+    };
   }
 }

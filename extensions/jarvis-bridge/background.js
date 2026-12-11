@@ -215,7 +215,9 @@ async function interactive(params = {}) {
       'a[href]', 'button', 'input:not([type="hidden"])', 'textarea', 'select', 'summary',
       '[role="button"]', '[role="link"]', '[role="tab"]', '[role="menuitem"]', '[role="switch"]',
       '[role="checkbox"]', '[role="radio"]', '[role="option"]', '[role="combobox"]',
-      '[contenteditable="true"]', '[tabindex]:not([tabindex="-1"])',
+      '[contenteditable="true"]', '[contenteditable=""]', '[contenteditable="plaintext-only"]',
+      '[role="textbox"]', '.cm-content', '.monaco-editor textarea.inputarea',
+      '[tabindex]:not([tabindex="-1"])',
     ].join(',');
     const registry = (window.__jarvisElemRegistry = new Map());
     let seq = 0;
@@ -380,29 +382,128 @@ async function act(params = {}) {
       }
       return null;
     };
-    const setElementText = (element, value) => {
-      element.focus();
-      const text = String(value ?? '');
+    // Read what a field or editor currently shows: value is the only truth for input/textarea controls, while
+    // innerText keeps the line breaks that contenteditable and rich editors (CodeMirror, ProseMirror) render.
+    const readElementText = (element) => {
+      if (!element) return '';
+      if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') return String(element.value ?? '');
+      return String(element.innerText ?? element.textContent ?? '');
+    };
+    // The write guardrail: only a real text target may be clicked/focused for typing. Links, buttons and other
+    // non-editable controls are never blind-clicked here.
+    const isEditableTarget = (element) => {
+      if (!element) return false;
+      if (element.tagName === 'INPUT') {
+        const type = String(element.getAttribute('type') || element.type || 'text').toLowerCase();
+        return !['checkbox', 'radio', 'submit', 'button', 'reset', 'file', 'range', 'color'].includes(type);
+      }
+      if (element.tagName === 'TEXTAREA') return true;
+      if (element.isContentEditable) return true;
+      return element.getAttribute?.('role') === 'textbox';
+    };
+    const clickCenter = (element) => {
       const doc = element.ownerDocument || document;
       const view = doc.defaultView || window;
-      if (element.isContentEditable) {
-        const selection = view.getSelection();
-        const range = doc.createRange();
-        range.selectNodeContents(element);
-        if (selection) {
-          selection.removeAllRanges();
-          selection.addRange(range);
-        }
-        if (!selection || !doc.execCommand?.('insertText', false, text)) element.textContent = text;
-        element.dispatchEvent(new (view.InputEvent || InputEvent)('input', { bubbles: true, data: text, inputType: 'insertText' }));
-        return;
+      const rect = element.getBoundingClientRect();
+      const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+      const common = { bubbles: true, cancelable: true, composed: true, view, button: 0, clientX: x, clientY: y };
+      if (typeof view.PointerEvent === 'function') {
+        element.dispatchEvent(new view.PointerEvent('pointerdown', { ...common, buttons: 1, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
       }
-      const proto = element.tagName === 'TEXTAREA' ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
-      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-      if (setter) setter.call(element, text);
-      else element.value = text;
-      element.dispatchEvent(new Event('input', { bubbles: true }));
-      element.dispatchEvent(new Event('change', { bubbles: true }));
+      element.dispatchEvent(new view.MouseEvent('mousedown', { ...common, buttons: 1 }));
+      if (typeof view.PointerEvent === 'function') {
+        element.dispatchEvent(new view.PointerEvent('pointerup', { ...common, buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+      }
+      element.dispatchEvent(new view.MouseEvent('mouseup', { ...common, buttons: 0 }));
+      element.dispatchEvent(new view.MouseEvent('click', { ...common, detail: 1 }));
+    };
+    const prepareWriteTarget = (element) => {
+      try { element.scrollIntoView?.({ block: 'center', inline: 'nearest', behavior: 'instant' }); } catch { try { element.scrollIntoView?.(); } catch {} }
+      element.focus?.({ preventScroll: true });
+      // Some custom text widgets only start accepting input after a real click; a plain focus() works for inputs,
+      // textareas and contenteditable, so the click is skipped there by the activeElement check.
+      const doc = element.ownerDocument || document;
+      if (doc.activeElement !== element && isEditableTarget(element)) {
+        clickCenter(element);
+        element.focus?.({ preventScroll: true });
+      }
+    };
+    const fireWriteEvents = (element, text) => {
+      const view = element.ownerDocument?.defaultView || window;
+      const fire = (event) => { try { element.dispatchEvent(event); } catch {} };
+      try { fire(new (view.InputEvent || InputEvent)('input', { bubbles: true, inputType: 'insertText', data: text })); }
+      catch { fire(new Event('input', { bubbles: true })); }
+      fire(new Event('change', { bubbles: true }));
+    };
+    // Input/textarea writes go through the native prototype setter so React/Vue controlled fields see a user-like
+    // change: type replaces the current selection, append inserts at the end, fill/set replaces the whole value.
+    const setControlText = (element, action, text) => {
+      const view = element.ownerDocument?.defaultView || window;
+      const current = String(element.value ?? '');
+      const start = Number.isInteger(element.selectionStart) ? element.selectionStart : current.length;
+      const end = Number.isInteger(element.selectionEnd) ? element.selectionEnd : current.length;
+      const next = action === 'append' ? `${current}${text}`
+        : action === 'type' ? `${current.slice(0, start)}${text}${current.slice(end)}`
+          : text;
+      const caret = action === 'type' ? start + text.length : next.length;
+      const proto = element.tagName === 'TEXTAREA' ? view.HTMLTextAreaElement?.prototype : view.HTMLInputElement?.prototype;
+      const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
+      if (setter) setter.call(element, next); else element.value = next;
+      try { element.setSelectionRange?.(caret, caret); } catch {}
+      fireWriteEvents(element, text);
+    };
+    // Rich editors keep their state in the DOM and in a framework model. execCommand('insertText') is the path
+    // Chrome routes through beforeinput/input, so newlines survive and CodeMirror/ProseMirror/Monaco update; a
+    // Range/TextNode insert (never textContent flattening) is only the fallback when that reports no change.
+    const setRichText = (element, action, text, beforeText) => {
+      const value = String(text ?? '');
+      const doc = element.ownerDocument || document;
+      const view = doc.defaultView || window;
+      const selection = view.getSelection?.();
+      const placeSelection = () => {
+        const range = doc.createRange();
+        if (action === 'append') { range.selectNodeContents(element); range.collapse(false); }
+        else if (action === 'type') {
+          const existing = selection?.rangeCount ? selection.getRangeAt(0) : null;
+          if (existing && (element.contains(existing.commonAncestorContainer) || existing.commonAncestorContainer === element)) {
+            range.setStart(existing.startContainer, existing.startOffset);
+            range.setEnd(existing.endContainer, existing.endOffset);
+          } else { range.selectNodeContents(element); range.collapse(false); }
+        } else range.selectNodeContents(element);
+        if (selection) { selection.removeAllRanges(); selection.addRange(range); }
+        return range;
+      };
+      let range = placeSelection();
+      let inserted = false;
+      if (value) { try { inserted = doc.execCommand('insertText', false, value) === true; } catch { inserted = false; } }
+      else { try { range.deleteContents(); } catch {} }
+      if (value && (!inserted || readElementText(element) === beforeText)) {
+        // Re-derive the insertion point: a rejected execCommand can leave the old selection in place.
+        range = placeSelection();
+        try { range.deleteContents(); } catch {}
+        const nodes = [];
+        for (const [index, line] of value.split(/\r?\n/).entries()) {
+          if (index > 0) nodes.push(doc.createElement('br'));
+          if (line) nodes.push(doc.createTextNode(line));
+        }
+        if (nodes.length) {
+          const fragment = doc.createDocumentFragment();
+          for (const node of nodes) fragment.appendChild(node);
+          const last = fragment.lastChild;
+          range.insertNode(fragment);
+          try {
+            const after = doc.createRange();
+            after.setStartAfter(last); after.collapse(true);
+            selection?.removeAllRanges(); selection?.addRange(after);
+          } catch {}
+        }
+      }
+      fireWriteEvents(element, value);
+    };
+    const setElementText = (element, action, text, beforeText) => {
+      const write = action === 'set' ? 'fill' : action;
+      if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') setControlText(element, write, text);
+      else setRichText(element, write, text, beforeText);
     };
     const selectorId = String(p.selector ?? '').match(/data-jarvis-id=["']([^"']+)["']/)?.[1];
     const registryId = p.id ?? p.elementId ?? selectorId;
@@ -413,7 +514,6 @@ async function act(params = {}) {
     const beforeTitle = document.title;
     const beforeActive = el?.ownerDocument?.activeElement ?? document.activeElement;
     const beforeScroll = Math.round(window.scrollY || 0);
-    let manualMutation = false;
     let mutationCount = 0;
     let lastMutationAt = 0;
     const Observer = el?.ownerDocument?.defaultView?.MutationObserver || MutationObserver;
@@ -440,7 +540,9 @@ async function act(params = {}) {
     }).length;
     const dialogDoc = el?.ownerDocument ?? document;
     const dialogsBefore = visibleDialogs(dialogDoc);
-    const finishDiff = async () => {
+    // `write` marks a type/append/fill turn: it is verified from the field's own read-back, never from a synthetic
+    // mutation count, so a write that inserted nothing reports noChange instead of a fake DOM update.
+    const finishDiff = async (write = null) => {
       const started = performance.now();
       await sleep(250);
       while (performance.now() - started < 400 && mutationCount > 0 && performance.now() - lastMutationAt < 80) await sleep(25);
@@ -448,14 +550,26 @@ async function act(params = {}) {
       const active = el?.ownerDocument?.activeElement ?? document.activeElement;
       const scrollY = Math.round(window.scrollY || 0);
       const dialogsAfter = visibleDialogs(dialogDoc);
-      if (manualMutation) mutationCount = Math.max(1, mutationCount);
       const urlChanged = location.href !== beforeUrl;
       const titleChanged = document.title !== beforeTitle;
       const focusChanged = active !== beforeActive;
       const scrollChanged = scrollY !== beforeScroll;
       const addedDialogs = Math.max(0, dialogsAfter - dialogsBefore);
+      let readback = '';
+      let verified = true;
+      if (write) {
+        const afterText = readElementText(el);
+        const expectedSnippet = String(write.expectedSnippet ?? '');
+        const fillLike = write.action === 'fill' || write.action === 'set';
+        // fill may legitimately be empty (clearing a field); type/append must actually add the dictated text.
+        verified = fillLike
+          ? (afterText !== write.beforeText || (write.beforeText === '' && afterText === ''))
+          : (afterText !== write.beforeText && (!expectedSnippet || afterText.includes(expectedSnippet.slice(0, 40))));
+        readback = afterText.slice(-160);
+      }
       return {
-        ok: true,
+        ok: verified,
+        ...(write ? { verified, mutationCount: verified ? Math.max(1, mutationCount) : mutationCount, noChange: !verified, readback } : {}),
         scrollY, scrollHeight: Math.round(document.documentElement?.scrollHeight || 0), scrollChanged,
         diff: {
           urlChanged, url: location.href, titleChanged, title: document.title,
@@ -479,7 +593,6 @@ async function act(params = {}) {
     await sleep(50);
     if (p.action === 'focus') {
       el.focus?.();
-      manualMutation = true;
       return finishDiff();
     }
     if (p.action === 'press') {
@@ -489,13 +602,20 @@ async function act(params = {}) {
       for (const type of ['keydown', 'keypress', 'keyup']) el.dispatchEvent(new view.KeyboardEvent(type, { key, bubbles: true, cancelable: true, composed: true }));
       return finishDiff();
     }
-    if (p.action === 'type') {
-      setElementText(el, `${el.isContentEditable ? el.textContent ?? '' : el.value ?? ''}${String(p.text ?? '')}`);
-      manualMutation = true;
-    } else if (p.action === 'fill' || p.action === 'set') {
-      setElementText(el, p.text ?? '');
-      manualMutation = true;
-    } else if (p.action === 'choose') {
+    const WRITE_ACTIONS = ['type', 'append', 'fill', 'set'];
+    if (WRITE_ACTIONS.includes(p.action)) {
+      // Never type into a link or a button: a non-text target fails honestly instead of mutating its DOM.
+      if (!isEditableTarget(el)) {
+        observer.disconnect();
+        return { ok: false, verified: false, noChange: true, error: 'Target is not an editable text field; refresh marks.', diff: { noChange: true, urlChanged: false, titleChanged: false, focusChanged: false, addedDialogs: 0, mutationCount: 0 } };
+      }
+      prepareWriteTarget(el);
+      const beforeText = readElementText(el);
+      const expectedSnippet = p.action === 'fill' || p.action === 'set' ? '' : String(p.text ?? '');
+      setElementText(el, p.action, String(p.text ?? ''), beforeText);
+      return finishDiff({ action: p.action, beforeText, expectedSnippet });
+    }
+    if (p.action === 'choose') {
       const wanted = String(p.text ?? '');
       if (el.tagName === 'SELECT') {
         const option = [...el.options].find((x) => cleanText(x.textContent) === wanted || x.value === wanted);
@@ -508,7 +628,6 @@ async function act(params = {}) {
         option.click?.();
       }
       el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true }));
-      manualMutation = true;
     } else {
       const rect = el.getBoundingClientRect();
       const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;

@@ -168,6 +168,17 @@ for (const [kind, extra, label] of [
   assert.match(extension, /noChange:/);
   assert.match(extension, /isSensitiveInput/);
   assert.match(extension, /if \(hubId \|\| m\.hubId\) connected = true;/);
+  // Real writes: the field's own read-back decides the result; a synthetic manual mutation can never fake success.
+  assert.match(extension, /readElementText/, 'type/fill verify the field read-back');
+  assert.match(extension, /isEditableTarget/, 'only text targets are focused or clicked for typing');
+  assert.match(extension, /doc\.execCommand\('insertText'/, 'rich editors are written through execCommand insertText');
+  assert.match(extension, /afterText\.includes\(expectedSnippet\.slice\(0, 40\)\)/, 'a type/append is verified against the dictated text');
+  assert.match(extension, /beforeText === '' && afterText === ''/, 'an empty fill may legitimately verify');
+  assert.match(extension, /noChange: !verified/, 'an unverified write reports no change');
+  assert.doesNotMatch(extension, /manualMutation/, 'writes are never faked into a DOM mutation');
+  for (const selector of ['[contenteditable=""]', '[contenteditable="plaintext-only"]', '[role="textbox"]', '.cm-content', '.monaco-editor textarea.inputarea']) {
+    assert.equal(extension.includes(selector), true, `interactive() includes ${selector}`);
+  }
 
   const dock = fs.readFileSync(new URL('../../../jarvis/dock.js', import.meta.url), 'utf8');
   const host = fs.readFileSync(new URL('../../../jarvis/host.js', import.meta.url), 'utf8');

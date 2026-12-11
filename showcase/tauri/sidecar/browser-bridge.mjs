@@ -491,6 +491,83 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     : (selectorsById.get(Number(idOrSelector)) ?? (Number.isFinite(Number(idOrSelector)) && Number(idOrSelector) > 0 ? `[data-jarvis-id="j${Number(idOrSelector)}"]` : null));
   const extensionIdOf = (idOrSelector) => typeof idOrSelector === 'number' ? elementIdsById.get(idOrSelector) ?? null : null;
 
+  const fmtKey = (raw) => String(raw ?? '').trim();
+  // Named keys must be real key events, not text: Enter/Tab/Escape etc. otherwise never trigger the page's handler.
+  const KEY_EVENTS = {
+    enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 },
+    return: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 },
+    tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 },
+    escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
+    esc: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
+    backspace: { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 },
+    delete: { key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46 },
+    arrowup: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 },
+    up: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 },
+    arrowdown: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
+    down: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
+    arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 },
+    left: { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 },
+    arrowright: { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 },
+    right: { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 },
+    home: { key: 'Home', code: 'Home', windowsVirtualKeyCode: 36 },
+    end: { key: 'End', code: 'End', windowsVirtualKeyCode: 35 },
+    pageup: { key: 'PageUp', code: 'PageUp', windowsVirtualKeyCode: 33 },
+    pagedown: { key: 'PageDown', code: 'PageDown', windowsVirtualKeyCode: 34 },
+    space: { key: ' ', code: 'Space', windowsVirtualKeyCode: 32 },
+    ' ': { key: ' ', code: 'Space', windowsVirtualKeyCode: 32 },
+  };
+  const keyEventFor = (raw) => {
+    const key = fmtKey(raw);
+    const mapped = KEY_EVENTS[key.toLowerCase()];
+    if (mapped) return mapped;
+    if (key.length !== 1) return null; // multi-character text goes through Input.insertText instead
+    const upper = key.toUpperCase();
+    return { key, code: /^[A-Z]$/.test(upper) ? `Key${upper}` : (/^[0-9]$/.test(key) ? `Digit${key}` : key), windowsVirtualKeyCode: upper.charCodeAt(0) };
+  };
+
+  // Read what a selector currently shows, using the same truth the extension uses (value for controls, text for DOM).
+  async function readbackOf(selector) {
+    const value = await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; return String(e.value ?? e.innerText ?? e.textContent ?? ''); })()`);
+    return value == null ? '' : String(value);
+  }
+
+  /** Select a field's contents ('select' for fill) or place the caret at the end ('end'), keeping an existing one ('caret'). */
+  const placeCaret = (selector, mode) => evaluate(`(() => {
+    const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return false;
+    const doc = e.ownerDocument || document, view = doc.defaultView || window;
+    e.focus();
+    if (e.isContentEditable) {
+      const s = view.getSelection && view.getSelection();
+      if (${mode === 'caret'} && s && s.rangeCount && (e.contains(s.anchorNode) || s.anchorNode === e)) return true;
+      const r = doc.createRange(); r.selectNodeContents(e);
+      ${mode === 'select' ? '' : 'r.collapse(false);'}
+      if (s) { s.removeAllRanges(); s.addRange(r); }
+      return true;
+    }
+    if (typeof e.setSelectionRange === 'function') {
+      const n = String(e.value ?? '').length;
+      e.setSelectionRange(${mode === 'select' ? '0' : 'n'}, n);
+      return true;
+    }
+    if (e.select) e.select();
+    return true;
+  })()`);
+
+  /** Type/append through CDP: focus, place the caret, insert real text, then verify the field's own read-back. */
+  async function insertTextVerified(idOrSelector, text, caretMode) {
+    const selector = selOf(idOrSelector);
+    const value = String(text ?? '');
+    const beforeText = await readbackOf(selector);
+    if ((await placeCaret(selector, caretMode)) !== true) return null;
+    const sent = await send('Input.insertText', { text: value });
+    if (!sent) return null;
+    const readback = await readbackOf(selector);
+    const changed = readback !== beforeText;
+    // type/append must actually land the dictated text; an empty type may still count when it changed something.
+    const verified = value ? changed && readback.includes(value.slice(0, 40)) : changed;
+    return { ok: verified, verified, noChange: !verified, mutationCount: verified ? 1 : 0, readback: readback.slice(-160) };
+  }
+
   async function click(idOrSelector) {
     if (await extensionReady()) return extBridge.act({ action: 'click', selector: extensionSelOf(idOrSelector), id: extensionIdOf(idOrSelector), target: 'current' });
     if (!(await ensure()) || !(await safe())) return null;
@@ -518,24 +595,51 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
   async function type(idOrSelector, text) {
     if (await extensionReady()) return extBridge.act({ action: 'type', selector: extensionSelOf(idOrSelector), id: extensionIdOf(idOrSelector), text: String(text ?? ''), target: 'current' });
     if (!(await ensure()) || !(await safe()) || !(await focusRaw(idOrSelector))) return null;
-    const r = await send('Input.insertText', { text: String(text ?? '') });
-    return r ? { ok: true, chars: String(text ?? '').length } : null;
+    return insertTextVerified(idOrSelector, text, 'caret');
   }
 
-  /** Replace a field's existing value (select-all first) and fire the events a user typing would fire. */
+  /** Append at the end of a field/editor (never at the caret), then verify the read-back like type does. */
+  async function append(idOrSelector, text) {
+    if (await extensionReady()) return extBridge.act({ action: 'append', selector: extensionSelOf(idOrSelector), id: extensionIdOf(idOrSelector), text: String(text ?? ''), target: 'current' });
+    if (!(await ensure()) || !(await safe()) || !(await focusRaw(idOrSelector))) return null;
+    return insertTextVerified(idOrSelector, text, 'end');
+  }
+
+  /** Replace a field's existing value (select-all first), fire input/change, then verify the read-back. */
   async function fill(idOrSelector, text) {
     if (await extensionReady()) return extBridge.act({ action: 'fill', selector: extensionSelOf(idOrSelector), id: extensionIdOf(idOrSelector), text: String(text ?? ''), target: 'current' });
     if (!(await ensure()) || !(await safe()) || !(await focusRaw(idOrSelector))) return null;
-    const sel = JSON.stringify(selOf(idOrSelector));
-    const ready = await evaluate(`(() => { const e=document.querySelector(${sel}); if(!e) return false; e.focus();
-      if (e.select) e.select(); else if (e.setSelectionRange) e.setSelectionRange(0, String(e.value ?? '').length);
-      else if (e.isContentEditable) document.execCommand?.('selectAll'); return true; })()`);
-    if (!ready) return null;
-    const r = await send('Input.insertText', { text: String(text ?? '') });
-    if (!r) return null;
-    await evaluate(`(() => { const e=document.querySelector(${sel}); if(!e) return false;
+    const selector = selOf(idOrSelector);
+    const value = String(text ?? '');
+    const beforeText = await readbackOf(selector);
+    if ((await placeCaret(selector, 'select')) !== true) return null;
+    const sent = await send('Input.insertText', { text: value });
+    if (!sent) return null;
+    await evaluate(`(() => { const e=document.querySelector(${JSON.stringify(selector)}); if(!e) return false;
       e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); return true; })()`);
-    return { ok: true, chars: String(text ?? '').length };
+    const readback = await readbackOf(selector);
+    const changed = readback !== beforeText;
+    // fill may legitimately be empty (clearing a field); otherwise the new text must be there.
+    const verified = value ? changed && readback.includes(value.slice(0, 40)) : (changed || (beforeText === '' && readback === ''));
+    return { ok: verified, verified, noChange: !verified, mutationCount: verified ? 1 : 0, readback: readback.slice(-160) };
+  }
+
+  /** Press a named key as real CDP keyDown/keyUp events; free text falls back to Input.insertText. */
+  async function press(idOrSelector, key) {
+    if (await extensionReady()) return extBridge.act({ action: 'press', selector: extensionSelOf(idOrSelector), id: extensionIdOf(idOrSelector), text: String(key ?? 'Enter'), target: 'current' });
+    if (!(await ensure()) || !(await safe())) return null;
+    if (idOrSelector != null) await focusRaw(idOrSelector);
+    const raw = fmtKey(key) || 'Enter';
+    const mapped = keyEventFor(raw);
+    if (mapped) {
+      const down = await send('Input.dispatchKeyEvent', { type: 'keyDown', ...mapped });
+      if (!down) return null;
+      const up = await send('Input.dispatchKeyEvent', { type: 'keyUp', ...mapped });
+      return up ? { ok: true } : null;
+    }
+    // Multi-character text (not a named key) is typed, not dispatched as a key.
+    const sent = await send('Input.insertText', { text: raw });
+    return sent ? { ok: true } : null;
   }
 
   /** Pick an option in a <select> or an ARIA listbox and fire input/change so the page sees a real choice. */
@@ -761,9 +865,12 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
       return extBridge.act(next);
     }
     if (params.action === 'click') return click(params.selector ?? params.id);
-    if (params.action === 'fill') return fill(params.selector ?? params.id, params.text ?? '');
+    if (params.action === 'focus') return focus(params.selector ?? params.id);
+    if (params.action === 'type') return type(params.selector ?? params.id, params.text ?? '');
+    if (params.action === 'append') return append(params.selector ?? params.id, params.text ?? '');
+    if (params.action === 'fill' || params.action === 'set') return fill(params.selector ?? params.id, params.text ?? '');
     if (params.action === 'choose') return choose(params.selector ?? params.id, params.text ?? '');
-    if (params.action === 'press') return type(params.selector ?? params.id, params.text ?? '');
+    if (params.action === 'press') return press(params.selector ?? params.id, params.key ?? params.text ?? 'Enter');
     if (params.action === 'scroll') return scroll(params.direction ?? 'down', params.amount ?? 640);
     return null;
   }
@@ -778,7 +885,7 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
   const guarded = (fn) => async (...args) => { try { return await fn(...args); } catch { return null; } };
   return {
     port: portOf, targets, interactive: guarded(interactive), click: guarded(click), focus: guarded(focus),
-    type: guarded(type), fill: guarded(fill), choose: guarded(choose),
+    type: guarded(type), append: guarded(append), fill: guarded(fill), choose: guarded(choose), press: guarded(press),
     readPage: guarded(readPage), scroll: guarded(scroll), listTabs: guarded(listTabs), switchTab: guarded(switchTab), closeTab: guarded(closeTab),
     inspectErrors: guarded(inspectErrors),
     close,

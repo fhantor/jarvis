@@ -964,6 +964,8 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn,
   onInkGone: (why) => logLine('ink_gone', { why }),
   askShell: (msg) => shellCall(msg),
   workdir: WORKDIR, fileDir: brainDir, readOnly: rawDirs,
+  // Tools that stamp their own entries (problem_log) use the app's clock wording, not a bare UTC string.
+  stampNow: () => stampNow(),
   pointScale: () => pointScale(config.model ?? ''),
   // A prompt-injection/destructive/exfiltration gate before commands, writes and in-app actions (safety.mjs).
   decision: {
@@ -2007,7 +2009,14 @@ const liveVision = createLiveVision({
   turnGapMs: 4000,
   log: logLine,
 });
-const liveBaseTools = () => tools.filter((tool) => LIVE_CORE_TOOLS.has(tool.name) && tool.name !== 'consult_cortex');
+// Phase 1-6 capabilities the Cortex must keep in dual-brain mode. An explicit whitelist on purpose: Cortex's tool
+// policy default-denies anything unclassified (cortex-brain.mjs), and a tool must not reach it by accident.
+const CORTEX_TOOLS = new Set([
+  ...LIVE_CORE_TOOLS,
+  'start_focus', 'stop_focus', 'snooze_reminder', 'update_commitment', 'list_commitments', 'list_jobs',
+  'forget_skill', 'about_jarvis', 'see_photo', 'plan_steps', 'problem_log',
+]);
+const liveBaseTools = () => tools.filter((tool) => CORTEX_TOOLS.has(tool.name) && tool.name !== 'consult_cortex');
 const cortexPerception = createCortexPerception({
   frontData,
   guiMarks,
@@ -2016,6 +2025,8 @@ const cortexPerception = createCortexPerception({
   captureLiveFrame,
   liveLedger,
   getConfig: () => config,
+  // The same request number the tools use, so marks registered here are not "from an earlier request" (turn 0).
+  getTurn: () => requestNo,
   seesImages,
   log: logLine,
 });
@@ -2039,11 +2050,37 @@ const emitCortexStatus = (status) => {
     if (panelOpen) panel();
   }
 };
+// The Cortex brain's per-turn runtime context: the real clock, workspace and permission state, plus the compact
+// memory and commitments it may need. Injected as user content — never into the cacheable system prefix.
+const cortexRuntimeContext = () => ({
+  now: stampNow(),
+  workspace: WORKDIR,
+  allowActions: !!config.allowActions,
+  skipAllow: !!(config.allowActions && config.skipAllow),
+  memorySummary: (rankedFacts ?? []).slice(0, 8).map((f) => `- ${f.id}: ${String(f.text ?? '').slice(0, 160)}`).join('\n'),
+  commitments: commitmentsText(),
+});
+let cortexToolSeq = 0;
+// Inner Cortex tool calls are recorded like Live's own tools: the ledger and the panel must not go blind in dual-brain mode.
+const recordCortexTool = ({ name, ok = true, text = '', error = '' } = {}) => {
+  const safe = String((ok ? text : (error || text)) ?? '').replace(/\s+/g, ' ').trim().slice(0, 240);
+  liveLedger.recordAction(`${name}${ok ? '' : ' failed'}: ${safe}`);
+  if (ok && ['web_search', 'web_fetch', 'read_browser_page', 'read_youtube', 'read_reddit'].includes(name) && String(text ?? '').trim()) {
+    liveLedger.pinNote({ kind: 'finding', text: String(text).slice(0, 420) });
+  }
+  const id = `cortex-${++cortexToolSeq}`;
+  activity.start(id, name, {});
+  activity.end(id, !ok);
+  syncLiveLedger();
+  panel();
+};
 const cortexBrain = createCortexBrain({
   getTools: liveBaseTools,
   adapter: cortexAdapter,
   playbook,
   capturePerception: cortexPerception.capturePerception,
+  getRuntimeContext: cortexRuntimeContext,
+  onToolDone: recordCortexTool,
   decisionLayer,
   ledger: liveLedger,
   allowActions: () => !!config.allowActions,
@@ -2081,6 +2118,10 @@ const liveCall = createLiveCall({
     lastCortexMode = 'auto';
     liveLedger.reset();
     activeLiveBrain = null;
+    // Cortex needs a usable model: refresh the cached sign-in state and fall back to a runnable model before the
+    // Live socket opens, so the first consult_cortex cannot fail on a cold auth/model state.
+    await refreshAuth({ cached: true }).catch(() => {});
+    if (!ensureModel()) logLine('live_no_model', { for: 'cortex' });
     await syncFrontContext();
     await prepareTurnMemory(turnWords || lastFrontApp, session);
     await refreshCursorContext();
@@ -2116,6 +2157,14 @@ const liveCall = createLiveCall({
           syncLiveLedger();
         }
       },
+      // A cancelled Cortex turn (background noise or a real barge-in) must not leave the dock saying "Thinking…"
+      // forever with nothing spoken: reset its status and say plainly that nothing was confirmed done.
+      onToolCancel: ({ ids = [], names = [] } = {}) => {
+        emitCortexStatus({ state: 'idle', phase: 'cancelled', label: '', mode: lastCortexMode });
+        const what = String((names ?? []).filter(Boolean).join(', ') || 'Cortex').slice(0, 60);
+        flashCard({ icon: '⏹', title: 'Cortex turn cancelled', subtitle: `${what} — nothing was confirmed done.`, durationMs: 3200 });
+        logLine('cortex_tool_cancel', { ids: (ids ?? []).length, names: (names ?? []).slice(0, 5) });
+      },
     });
     activeLiveBrain = brain;
     brain.syncLedger(liveLedger.snapshot());
@@ -2150,7 +2199,10 @@ const liveCall = createLiveCall({
       liveCall.note?.((`[Silent memory context — use only if relevant, do not acknowledge]\n${rankedFacts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}`));
     }
     if (typeof touchFacts === 'function') touchFacts((rankedFacts ?? []).map((f) => f.id)); // these facts are this turn's
-    await preClassifyRoute(text, { inCall: true, app: lastFrontApp });
+    // Dual-brain turns are classified and executed inside Cortex, so the classic smart-route pass is redundant
+    // there (and clearing a stale route keeps a later classic turn from following an old decision).
+    if (cortexModeOf(config) === 'dual_brain') smartRoute = null;
+    else await preClassifyRoute(text, { inCall: true, app: lastFrontApp });
     if (cortexModeOf(config) !== 'dual_brain' && config.liveAutoDelegate && smartRoute && typeof routeMod.dispatchRoute === 'function') {
       await routeMod.dispatchRoute({
         routeInfo: smartRoute, text, image: turnImage, inCall: true,

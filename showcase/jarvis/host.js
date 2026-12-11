@@ -398,7 +398,9 @@
           if (e.id != null) activeDockToolIds.delete(e.id);
           else activeDockToolIds.clear();
           syncDock({ busy: dockBusyNow() });
-          if (activeDockToolIds.size === 0) {
+          // Cortex owns the toast while it works: a finishing tool must not clear or replace its status,
+          // and an agent still running keeps its own sticky toast.
+          if (activeDockToolIds.size === 0 && !cortexActive && activeDockAgents.size === 0) {
             const nextAgent = dockIdleAgentText();
             if (nextAgent) Jarvis.dock?.toast?.(nextAgent, { sticky: true });
             else Jarvis.dock?.clearToast?.();

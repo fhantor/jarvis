@@ -1,7 +1,7 @@
 // The agent's tools: screen capture, reading and working other apps (the "hands" helper), files, commands,
 // web pages and memory. Every file, command, URL and open goes through safety.mjs first.
 import { execFile, spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +9,7 @@ import { createWebFetchTool, createWebSearchTool, runSideWebSearch, runSideWebSe
 import { searchTinyfish } from './tinyfish.mjs';
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
-import { ASK, BLOCK, SAFE, checkBrowserAction, checkDrawAction, checkFetch, checkFocusApp, checkOpen, checkPathAccess, checkRead, checkWrite, classifyCommand, decisionGate, inReadOnly, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { ASK, BLOCK, SAFE, checkBrowserAction, checkDrawAction, checkFetch, checkFocusApp, checkOpen, checkPathAccess, checkRead, checkWrite, classifyCommand, decisionGate, inReadOnly, isHardBlockedPath, isRiskyClick, isYes, riskyKind } from './safety.mjs';
 import { listDrives, scanLargeFiles } from './disk-scanner.mjs';
 import { createSom, formatMarkState, matchControlAlias } from './som.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
@@ -390,7 +390,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, tinyfishKey = () => null, searchProvider = () => 'auto', pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, decision = null, som = null, browserBridge = null, codingDelegate = null, liveLedger = null, syncLiveLedger = () => {}, flashCard = () => {}, emitIpc = () => {}, onVisualBoard = null, onHumanYield = () => {}, clickConfidence = () => 0.75, postClickVerify = () => false, fullDriveAccess = () => true, dataDir = STORE_DIR }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, tinyfishKey = () => null, searchProvider = () => 'auto', pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, decision = null, som = null, browserBridge = null, codingDelegate = null, liveLedger = null, syncLiveLedger = () => {}, flashCard = () => {}, emitIpc = () => {}, onVisualBoard = null, onHumanYield = () => {}, clickConfidence = () => 0.75, postClickVerify = () => false, fullDriveAccess = () => true, dataDir = STORE_DIR, stampNow = () => new Date().toLocaleString() } = {}) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -557,10 +557,17 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       skipAllow: !!skipAllow(),
     });
     if (r.level === BLOCK) throw new Error(`Blocked for safety: ${r.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
-    if (r.level === ASK && !(await forceConfirm(`${r.reason} Go ahead?`, ctx))) {
-      throw new Error(`${userName} said no, so I didn't ${kind === 'run_command' ? 'run that command' : kind === 'write_file' ? 'write that file' : 'do that'}.`);
+    // Skip Allow can stand in for a prompt whose only doubt was the offline/uncertain fallback on a benign write
+    // (benignFallback). Every rule hit, risky label, credential field or explicit injection/block still asks.
+    const benignNoPrompt = r.benignFallback === true && skipAllow();
+    let askedForConfirm = false;
+    if (r.level === ASK && !benignNoPrompt) {
+      askedForConfirm = true;
+      if (!(await forceConfirm(`${r.reason} Go ahead?`, ctx))) {
+        throw new Error(`${userName} said no, so I didn't ${kind === 'run_command' ? 'run that command' : kind === 'write_file' ? 'write that file' : 'do that'}.`);
+      }
     }
-    return r;
+    return { ...r, askedForConfirm };
   }
 
   // Layer B marks: ephemeral 1..N IDs over fused DOM/UIA/OCR boxes for this turn, built on demand by list_marks.
@@ -1276,6 +1283,69 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     show: (beats, id, opts) => draw({ beats }, { toolCallId: id }, opts),
   };
 
+  // Track 5.2: a small persistent problem log in the working folder (problem-log.md), so a bug the user hit is still
+  // known after a restart instead of only living in one turn's context. Entries are one line each with a stable id.
+  const problemLogFile = () => path.join(workdir, 'problem-log.md');
+  const PROBLEM_LOG_HEADER = '# Problem log\n';
+  const PROBLEM_ENTRY_RE = /^- \[[^\]]*\] (P\d+): (.*)$/;
+  const readProblemLog = async () => { try { return await fs.readFile(problemLogFile(), 'utf8'); } catch { return ''; } };
+  async function runProblemLog({ action, entry = '', id = '' } = {}) {
+    const file = problemLogFile();
+    const appendAction = action === 'append' || action === 'resolve';
+    if (appendAction) {
+      if (!allowActions()) throw new Error(actionsOff);
+      await fs.mkdir(path.dirname(file), { recursive: true });
+    }
+    if (action === 'append') {
+      const text = String(entry ?? '').replace(/\s+/g, ' ').trim().slice(0, 600);
+      if (!text) throw new Error('Give the entry to add to the problem log.');
+      const before = await readProblemLog();
+      let max = 0;
+      for (const line of before.split(/\r?\n/)) { const m = PROBLEM_ENTRY_RE.exec(line.trim()); if (m) max = Math.max(max, Number(m[1].slice(1)) || 0); }
+      const newId = `P${max + 1}`;
+      const line = `- [${stampNow()}] ${newId}: ${text}`;
+      if (!before.trim()) await fs.writeFile(file, PROBLEM_LOG_HEADER, 'utf8');
+      else if (!before.endsWith('\n')) await fs.appendFile(file, '\n', 'utf8');
+      await fs.appendFile(file, `${line}\n`, 'utf8');
+      // Verify from disk: the tail must really hold the entry before it is reported as logged.
+      const after = await readProblemLog();
+      if (!after.split(/\r?\n/).includes(line)) throw new Error('ERROR: The problem log entry was not verified on disk.');
+      return `Logged ${line}`;
+    }
+    if (action === 'read') {
+      const all = await readProblemLog();
+      return all.trim() ? clip(all, 12_000) : 'The problem log is empty.';
+    }
+    if (action === 'list') {
+      const lines = (await readProblemLog()).split(/\r?\n/).map((line) => line.trim()).filter((line) => PROBLEM_ENTRY_RE.test(line));
+      return lines.length ? clip(lines.join('\n'), 12_000) : 'The problem log is empty.';
+    }
+    if (action === 'resolve') {
+      const wanted = String(id ?? '').trim().toUpperCase();
+      if (!/^P\d+$/.test(wanted)) throw new Error('Give the problem-log entry id to resolve (like P3).');
+      const before = await readProblemLog();
+      const lines = before.split(/\r?\n/);
+      let found = false, already = false;
+      for (let i = 0; i < lines.length; i++) {
+        const m = PROBLEM_ENTRY_RE.exec(lines[i].trim());
+        if (!m || m[1].toUpperCase() !== wanted) continue;
+        if (/\[resolved /i.test(lines[i])) { already = true; break; }
+        lines[i] = `${lines[i].replace(/\s+$/, '')} [resolved ${stampNow()}]`;
+        found = true;
+        break;
+      }
+      if (already) return `Entry ${wanted} is already resolved.`;
+      if (!found) return `No problem-log entry ${wanted}. Use action "list" to see the ids.`;
+      const tmp = `${file}.tmp`;
+      await fs.writeFile(tmp, lines.join('\n'), 'utf8');
+      await fs.rename(tmp, file); // atomic replacement: the log is never half-written
+      const after = await readProblemLog();
+      if (!/\[resolved /i.test(after)) throw new Error('ERROR: The resolved mark was not verified on disk.');
+      return `Resolved ${wanted} in the problem log.`;
+    }
+    throw new Error(`Unknown problem_log action "${action}".`);
+  }
+
   const tools = [
     {
       name: 'take_screenshot',
@@ -1316,14 +1386,15 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       },
       {
         name: 'act_on_mark',
-        description: 'Click, fill or choose on a numbered mark from list_marks. Give id, or a label when several marks match: an ambiguous label is put to a quick calibrated choice check. Low-confidence clicks ask first. Every browser or native click first shows a transient highlight on the exact target, then verifies the DOM/URL/focus result or the native foreground/focus result. Every action goes through the same Allow, risky-click and safety gate as act_in_app.',
+        description: 'Click, fill, type, append or choose on a numbered mark from list_marks. Give id, or a label when several marks match: an ambiguous label is put to a quick calibrated choice check. Low-confidence clicks ask first. Every browser or native click first shows a transient highlight on the exact target, then verifies the DOM/URL/focus result or the native foreground/focus result; a browser form write reports its verified field read-back and falls back to the app field path when the DOM write did not land. Every action goes through the same Allow, risky-click and safety gate as act_in_app.',
         parameters: z.object({
           id: z.number().int().positive().optional(), label: z.string().optional(),
-          do: z.enum(['click', 'fill', 'choose']).default('click'), text: z.string().optional(), option: z.string().optional(),
+          do: z.enum(['click', 'fill', 'type', 'append', 'choose']).default('click'), text: z.string().optional(), option: z.string().optional(),
         }),
         executionMode: 'sequential',
         execute: async ({ id, label, do: kind = 'click', text, option }, ctx) => {
           if (!allowActions()) throw new Error(actionsOff);
+          if ((kind === 'type' || kind === 'append') && text == null) throw new Error(`act_on_mark ${kind} needs the text to ${kind}.`);
           let mark = id != null ? marks.find(id) : null;
           let confidence = 1, chosen = null;
           if (id == null && !label) throw new Error('Give a mark id or a label from list_marks.');
@@ -1370,37 +1441,64 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           if (chosen?.low && !(await forceConfirm(`I'm only ${Math.round(confidence * 100)}% sure mark ${mark.id} is "${words}". Click it anyway?`, ctx))) {
             throw new Error(`${userName} said no, so I didn't click mark ${mark.id}.`);
           }
-          const steps = [{ do: kind === 'click' ? 'click_at' : kind, ...(text ? { text } : {}), ...(option ? { option } : {}), ...(mark.bounds ? { x: mark.bounds[0] + mark.bounds[2] / 2, y: mark.bounds[1] + mark.bounds[3] / 2, global: true } : {}), ...(mark.mon != null ? { mon: mark.mon } : {}) }];
+          const steps = [{ do: kind === 'click' ? 'click_at' : kind, ...(text != null ? { text } : {}), ...(option != null ? { option } : {}), ...(mark.bounds ? { x: mark.bounds[0] + mark.bounds[2] / 2, y: mark.bounds[1] + mark.bounds[3] / 2, global: true } : {}), ...(mark.mon != null ? { mon: mark.mon } : {}) }];
           const highImpact = Boolean(untrustedNow()) || risky || kind !== 'click';
-          await gateAction('act_on_mark', { steps, marks: [mark], url: mark.url ?? marks.dom()?.url ?? '', app: appName }, ctx, highImpact);
+          const gate = await gateAction('act_on_mark', { steps, marks: [mark], url: mark.url ?? marks.dom()?.url ?? '', app: appName }, ctx, highImpact);
           for (const key of pendingKeys) allowedClicks.keys.add(key); // a blocked/denied plan never grants a reusable Allow
           if (mark.bounds) {
-            const actionWord = kind === 'click' ? 'Clicking' : kind === 'fill' ? 'Filling' : 'Choosing';
+            const actionWord = kind === 'click' ? 'Clicking' : kind === 'fill' ? 'Filling' : kind === 'type' ? 'Typing' : kind === 'append' ? 'Appending' : 'Choosing';
             highlightTarget(mark.bounds, `Jarvis · ${actionWord} ${words}`, 'point', 1800);
           }
+          // An Allow popup can take focus from the app: put the target window back before native keystrokes or clicks.
+          const refocusAfterConfirm = async () => {
+            if (!gate?.askedForConfirm || !HANDS) return;
+            const spec = lastRead?.win != null ? `window:${lastRead.win}` : appName ? `app:${appName}` : 'front';
+            await hands('focus', spec).catch(() => null);
+          };
+          const isWrite = kind !== 'click';
           let res = null;
           let method = 'uia';
           let browserSucceeded = false;
-          if (mark.source === 'dom' && browserBridge) {
-            const action = { action: kind, selector: mark.selector ?? mark.id, target: 'current' };
-            if (kind === 'fill') action.text = text ?? '';
+          let domWriteFailed = false;
+          // The selector is authoritative and must be a real selector: a SoM number is not the extension's element
+          // id, so a DOM mark without a selector never goes through the browser bridge (the app path below is used).
+          const domSelector = typeof mark.selector === 'string' && mark.selector.trim() ? mark.selector : null;
+          if (mark.source === 'dom' && browserBridge && domSelector) {
+            const action = { action: kind, selector: domSelector, target: 'current' };
             if (kind === 'choose') action.text = option ?? text ?? '';
+            else if (isWrite && text != null) action.text = text;
             res = typeof browserBridge.act === 'function'
               ? await browserBridge.act(action)
               : kind === 'click'
-                ? await browserBridge.click(mark.selector ?? mark.id)
+                ? await browserBridge.click(domSelector)
                 : kind === 'fill'
-                  ? await browserBridge.fill(mark.selector ?? mark.id, text ?? '')
-                  : await browserBridge.choose(mark.selector ?? mark.id, option ?? text ?? '');
-            if (res?.ok) {
+                  ? await browserBridge.fill(domSelector, text ?? '')
+                  : kind === 'type' && typeof browserBridge.type === 'function'
+                    ? await browserBridge.type(domSelector, text ?? '')
+                    : kind === 'append' && typeof browserBridge.append === 'function'
+                      ? await browserBridge.append(domSelector, text ?? '')
+                      : await browserBridge.choose(domSelector, option ?? text ?? '');
+            // Writes are judged by the bridge's own verified/noChange result, never by a DOM-diff mutation count
+            // (a native value setter fires no mutations). Clicks keep their diff/no-change warning path below.
+            const writeOk = res?.ok === true && res.verified !== false && res.noChange !== true;
+            if (res?.ok === true && (!isWrite || writeOk)) {
               browserSucceeded = true;
               method = browserBridge.mode === 'extension' ? 'extension' : 'cdp';
+            } else if (isWrite && res && (res.ok === false || res.verified === false || res.noChange === true)) {
+              domWriteFailed = true;
             }
           }
           let verification = '';
           if (!browserSucceeded) {
-            if (kind !== 'click' && mark.uiaId == null) throw new Error(`Mark ${mark.id} has no field id to ${kind}; use act_in_app with a field name.`);
-            const plan = { steps: kind === 'click' ? steps : [{ do: kind, id: mark.uiaId, ...(text ? { text } : {}), ...(option ? { option } : {}) }], ...(mark.source !== 'dom' && lastRead?.win ? { window: lastRead.win } : {}) };
+            if (isWrite && mark.uiaId == null) {
+              throw new Error(domWriteFailed
+                ? 'ERROR: Write did not change target field content.'
+                : `Mark ${mark.id} has no field id to ${kind}; use act_in_app with a field name.`);
+            }
+            // type/append go through the app's input path as a native type (append at the field's current caret/end).
+            const nativeDo = kind === 'type' || kind === 'append' ? 'type' : kind;
+            const plan = { steps: kind === 'click' ? steps : [{ do: nativeDo, id: mark.uiaId, ...(text != null ? { text } : {}), ...(option != null ? { option } : {}) }], ...(mark.source !== 'dom' && lastRead?.win ? { window: lastRead.win } : {}) };
+            await refocusAfterConfirm();
             const verifyNative = kind === 'click' && postClickVerify();
             const before = kind === 'click' && HANDS ? await actionFingerprint() : null;
             res = await runAct(plan, ctx);
@@ -1424,11 +1522,18 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
                   : await verifyMarkClick({ before, after, mark })
                 : fingerprintChanged(before, after) ? 'verified.' : 'unverified.';
             } else if (kind === 'click') verification = 'unverified.';
-          } else {
+            else if (domWriteFailed) verification = 'The browser write did not change the field; typed through the app instead.';
+          } else if (!isWrite) {
             verification = browserDiffNote(res.diff);
+          } else if (res.verified === true) {
+            // The field's own read-back is the evidence: report it (bounded to 160 chars), never claim an unverified write.
+            verification = `Verified: readback "${String(res.readback ?? '').slice(0, 160)}".`;
+          } else {
+            verification = 'completed.';
           }
-          if (kind === 'click' && mark.bounds) highlightTarget(mark.bounds, `Jarvis · ${words}`, 'click', 1800);
-          return `${kind === 'click' ? 'Clicked' : kind === 'fill' ? 'Filled' : 'Chose'} mark ${mark.id} (${words})${res?.x != null ? ` at ${Math.round(res.x)},${Math.round(res.y)}` : ''}. Method: ${method}; ${verification || 'completed.'}`;
+          if (!isWrite && mark.bounds) highlightTarget(mark.bounds, `Jarvis · ${words}`, 'click', 1800);
+          const verb = kind === 'click' ? 'Clicked' : kind === 'fill' ? 'Filled' : kind === 'type' ? 'Typed' : kind === 'append' ? 'Appended' : 'Chose';
+          return `${verb} mark ${mark.id} (${words})${res?.x != null ? ` at ${Math.round(res.x)},${Math.round(res.y)}` : ''}. Method: ${method}; ${verification || 'completed.'}`;
         },
       },
       {
@@ -1515,7 +1620,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           // Treat act_in_app as high-impact when acting after an untrusted read or on a risky click; otherwise an
           // offline/keyless setup stays usable without prompting on every benign click or keystroke.
           const highImpact = Boolean(untrustedNow()) || mapped.some((s) => s.confirmed);
-          await gateAction('act_in_app', { steps: mapped, app: appName, uiLabel: clickLabel }, ctx, highImpact);
+          const gate = await gateAction('act_in_app', { steps: mapped, app: appName, uiLabel: clickLabel }, ctx, highImpact);
           // A blocked or denied plan must not leave a reusable Allow behind for the next click in this turn.
           for (const key of pendingKeys) allowedClicks.keys.add(key);
           const oneClick = mapped.length === 1 && ['click', 'click_at'].includes(mapped[0].do) ? mapped[0] : null;
@@ -1524,6 +1629,11 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           const yielded = HANDS && (actionPoint || mapped.length > 1) ? await humanYieldCheck() : null;
           if (yielded) return yielded;
           if (actionPoint) ghostCursor(actionPoint[0], actionPoint[1], `Jarvis · Clicking ${clickLabel}`, 'move');
+          // An Allow popup can take focus from the app: put the target window back before the helper sends any input.
+          if (gate?.askedForConfirm && HANDS) {
+            const focusSpec = t.startsWith('window:') ? t : t === 'front' ? 'front' : `app:${t}`;
+            await hands('focus', focusSpec).catch(() => null);
+          }
           const preAction = oneClick && HANDS ? await actionFingerprint() : null;
           let actionMeta = '';
           const plan = { steps: mapped, ...(t === 'front' ? {} : t.startsWith('window:') ? { window: +t.slice(7) } : { app: t }) };
@@ -1662,18 +1772,45 @@ A drawing stays until the user clears it or the window changes; your next drawin
       },
     },
     {
-      name: 'write_file', description: 'Create or overwrite a text file with the given content (missing folders are made). Use this, not run_command, to create or change files: a new file needs no yes from the user; overwriting asks them. Several new files: one write_file call each, all in the same turn (a shell loop that makes files has to ask).',
-      parameters: z.object({ path: z.string(), content: z.string() }), executionMode: 'sequential',
-      execute: async ({ path: p, content }, ctx) => {
+      name: 'write_file', description: 'Create or overwrite (mode "overwrite", default) or append (mode "append") to a text file with the given content (missing folders are made). Use this, not run_command, to create or change files: a new file needs no yes from the user; overwriting asks them, while appending inside your working folder is a quiet change. Several new files: one write_file call each, all in the same turn (a shell loop that makes files has to ask). Every write is read back from disk before it is reported; a write that did not land says so.',
+      parameters: z.object({ path: z.string(), content: z.string(), mode: z.enum(['overwrite', 'append']).optional() }), executionMode: 'sequential',
+      execute: async ({ path: p, content, mode = 'overwrite' }, ctx) => {
         if (!allowActions()) throw new Error(actionsOff);
         const target = at(p);
-        const exists = await fs.stat(expand(target)).then(() => true, () => false);
-        const f = await checkedWritePath(p, ctx, { exists });
-        await gateAction('write_file', { path: target, content }, ctx, /_raw\//.test(String(target).replace(/\\/g, '/')));
+        const full = expand(target);
+        const exists = await fs.stat(full).then(() => true, () => false);
+        // Appending inside the app's own workspace is a benign mutation: it must not raise the "Overwrite?" question.
+        // The narrow bypass passes exists:false ONLY on this path; every other append keeps today's overwrite ask.
+        // Every path/safety check still runs: checkWrite still BLOCKs _raw evidence, read-only trees, secret/system
+        // paths and out-of-home writes before it ever reads `exists`.
+        const fold = (v) => String(v ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        const realDir = (v) => { try { return fold(realpathSync.native(v)); } catch { return ''; } };
+        const realWorkspace = realDir(workdir);
+        const realTarget = realDir(full);
+        const inside = (dir, targetPath) => !!dir && (targetPath === dir || targetPath.startsWith(`${dir}/`));
+        // Prove it on the real (symlink-resolved) path only: a link in the workspace that escapes to somewhere else
+        // keeps today's overwrite question instead of a quiet append.
+        const inWorkspace = inside(realWorkspace, realTarget);
+        const rawEvidence = /(?:^|\/)_raw(?:\/|$)/i.test(fold(full));
+        const appendBypass = mode === 'append' && exists && inWorkspace && !rawEvidence && !isHardBlockedPath(full);
+        const f = await checkedWritePath(p, ctx, { exists: appendBypass ? false : exists });
+        await gateAction('write_file', { path: target, content, mode }, ctx, /_raw\//.test(String(target).replace(/\\/g, '/')));
         await snapshotFile(f, { reason: 'write_file', dataDir }).catch(() => null);
         await fs.mkdir(path.dirname(f), { recursive: true });
-        await fs.writeFile(f, content);
-        return `Wrote ${content.length} characters to ${f}.`;
+        if (mode === 'append') await fs.appendFile(f, content, 'utf8');
+        else await fs.writeFile(f, content);
+        // Read the file back from disk: no write is ever claimed unless its bytes are really there.
+        const stat = await fs.stat(f);
+        const onDisk = await fs.readFile(f, 'utf8');
+        const tail = onDisk.slice(-200);
+        const bytes = Buffer.byteLength(content, 'utf8');
+        const appendedSnippet = content.length > 200 ? content.slice(-60) : content;
+        const verified = content.length === 0
+          ? stat.isFile()
+          : stat.size > 0 && (mode === 'append' ? tail.includes(appendedSnippet) : onDisk === content);
+        if (!verified) throw new Error(`ERROR: Write was not verified on disk: ${mode === 'append' ? 'the appended text is not in the file' : 'the file does not hold the written text'}.`);
+        // Bytes, mode and the verified disk read-back — never a bare "wrote" that could hide a no-op.
+        return `Wrote ${bytes} bytes (${mode}) to ${f}. Verified on disk (${stat.size} bytes total). Tail: "${tail}"`;
       },
     },
     {
@@ -2452,6 +2589,12 @@ A drawing stays until the user clears it or the window changes; your next drawin
       parameters: z.object({}),
       execute: async () => focus.stop(),
     }] : []),
+    {
+      name: 'problem_log',
+      description: `Keep a persistent log of problems and fixes across turns and restarts (problem-log.md in the working folder${workdir === HOME ? '' : ` (${workdir})`}). action "append" adds one stamped entry (entry: what went wrong, what was tried); "read" returns the log; "list" returns just the entry lines with their P<number> ids; "resolve" marks an entry (id like P3) as resolved. Use it when ${userName} reports a bug that is not fixed yet, when a fix did not work, or when they ask what is still broken. This workspace log needs no Allow prompt.`,
+      parameters: z.object({ action: z.enum(['append', 'read', 'list', 'resolve']), entry: z.string().optional(), id: z.string().optional() }),
+      execute: async ({ action, entry, id }) => runProblemLog({ action, entry, id }),
+    },
   ];
 
   // A web page's words are untrusted too: anything fetched this turn can steer the next action if we let it.

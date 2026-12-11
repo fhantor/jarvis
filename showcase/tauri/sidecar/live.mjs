@@ -22,11 +22,12 @@ const RETRIES = 3; // reconnects in a row with nothing heard back before giving 
 
 // @google/genai 3.6.1 supports these exact strings. A low end sensitivity plus a
 // longer silence window keeps Bengali/Banglish pauses from cutting a sentence short;
-// a high start sensitivity catches the first syllable when the user cuts in.
+// a low start sensitivity keeps brief room noise and breaths from cancelling a long
+// reasoning/tool turn, while deliberate user speech still interrupts.
 export const EXTENDED_VAD_CONFIG = Object.freeze({
   automaticActivityDetection: Object.freeze({
     disabled: false,
-    startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+    startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
     endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
     prefixPaddingMs: 250,
     silenceDurationMs: 1200,

@@ -67,7 +67,8 @@ const textOf = (r) => (typeof r === 'string' ? r : (r?.content ?? []).filter((c)
   }
   // CP-2 write_file: a new note with actions on is written; into _raw it is refused as read-only.
   const w = await tool('write_file').execute({ path: 'notes/new.md', content: 'hello' }, ctx);
-  assert.match(w, /^Wrote 5 characters to /);
+  assert.match(w, /^Wrote 5 bytes \(overwrite\) to /);
+  assert.match(w, /Verified on disk \(5 bytes total\)/);
   assert.equal(fs.readFileSync(path.join(brain, 'notes', 'new.md'), 'utf8'), 'hello', 'CP-2 write_file wrote the note');
   await assert.rejects(tool('write_file').execute({ path: '_raw/evil.md', content: 'x' }, ctx), (e) => e.message.includes(READ_ONLY_REASON), 'CP-2 _raw is read-only');
   assert.ok(!fs.existsSync(path.join(brain, '_raw', 'evil.md')));

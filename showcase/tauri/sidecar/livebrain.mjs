@@ -58,10 +58,11 @@ export const langLine = (code) => {
  * prompt Classic would send (personality, memory, second brain, focus, crew). The rest goes to createLive (key, model,
  * voice, connect). speechLang: 'auto' or a locale like 'ar-SA' (a value or a function, read on every connect); a locale
  * is named in the prompt. Native-audio Live models take their language from the conversation and the system
- * instruction (the Live API guide), so it isn't sent as speechConfig.languageCode.
+ * instruction (the Live API guide), so it isn't sent as speechConfig.languageCode. onToolCancel: called with
+ * { ids, names } when Gemini drops running calls (the user cut in), so their status can end instead of hanging.
  */
-export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFilter = null, useDefaultGuidance = true, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, watchdogMs = 4500, onTurn = null, onTool = null, ...liveOpts }) {
-  const running = new Map(); // call id → AbortController
+export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFilter = null, useDefaultGuidance = true, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, watchdogMs = 4500, onTurn = null, onTool = null, onToolCancel = null, ...liveOpts }) {
+  const running = new Map(); // call id → { ac, name }
   const held = []; // agent news waiting for a quiet moment
   let watchdog = null, watchdogFired = false, speaking = false, pendingToolFollowup = false;
   let pendingLedger = null, lastPushedHash = '';
@@ -122,6 +123,23 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
     pendingLedger = null;
     return true;
   };
+  // Gemini dropped running calls (the user cut in): abort them and tell the caller which tools stopped, so a
+  // status card ends instead of looking like it still works. The dropped calls themselves get no tool response.
+  function cancelRunning(ids) {
+    const cancelledIds = [], names = [];
+    for (const id of Array.isArray(ids) ? ids : []) {
+      const entry = running.get(id);
+      if (!entry) continue;
+      cancelledIds.push(id);
+      names.push(entry.name);
+      entry.ac.abort();
+    }
+    // Nothing is left to wait for: drop the stale nudge state so the cut-in turn is not left hanging silently.
+    clearWatchdog();
+    pendingToolFollowup = false;
+    watchdogFired = false;
+    if (cancelledIds.length) { try { onToolCancel?.({ ids: cancelledIds, names }); } catch {} }
+  }
   const live = createLive({
     ...liveOpts,
     systemInstruction: () => {
@@ -138,7 +156,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
     },
     emit: (e) => {
       if (e.type === 'toolCall') { pendingToolFollowup = false; clearWatchdog(); return batch(e.calls); }
-      if (e.type === 'toolCancel') return e.ids.forEach((id) => running.get(id)?.abort());
+      if (e.type === 'toolCancel') return cancelRunning(e.ids);
       emit(e);
       if (e.type === 'turn') { clearWatchdog(); watchdogFired = false; flushLedger(); }
       if (e.type === 'caption' && e.who === 'user' && !e.done) { clearWatchdog(); }
@@ -206,10 +224,11 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
 
   async function run({ id, name, args }) {
     const ac = new AbortController();
-    running.set(id, ac);
+    const entry = { ac, name };
+    running.set(id, entry);
     emit({ type: 'tool', id, name, args });
     const cancelled = new Promise((res) => ac.signal.addEventListener('abort', () => {
-      if (running.get(id) === ac) running.delete(id);
+      if (running.get(id) === entry) running.delete(id);
       res(null);
     }, { once: true }));
     const work = (async () => {
@@ -228,13 +247,13 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
       } catch (err) {
         response = { error: err?.message || String(err) };
       }
-      if (running.get(id) === ac) running.delete(id);
+      if (running.get(id) === entry) running.delete(id);
       if (ac.signal.aborted) flush();
       return ac.signal.aborted ? null : { id, name, ok, response };
     })();
     const r = await Promise.race([work, cancelled]);
     if (!r) {
-      if (running.get(id) === ac) running.delete(id);
+      if (running.get(id) === entry) running.delete(id);
       emit({ type: 'toolEnd', id, name, ok: false });
       flush();
     }
@@ -254,7 +273,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
       pendingLedger = null;
       live.stop();
       held.length = 0;
-      for (const ac of running.values()) ac.abort();
+      for (const { ac } of running.values()) ac.abort();
     },
     /** True when nothing is going on in the call: she isn't talking or thinking and no tool is running. */
     quiet,

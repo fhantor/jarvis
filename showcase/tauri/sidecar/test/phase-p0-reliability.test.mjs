@@ -309,7 +309,7 @@ function fakeTransport() {
   await brain.start();
   const aad = t.calls[0].params.config.realtimeInputConfig?.automaticActivityDetection;
   assert.equal(aad?.disabled, false);
-  assert.equal(aad?.startOfSpeechSensitivity, 'START_SENSITIVITY_HIGH');
+  assert.equal(aad?.startOfSpeechSensitivity, 'START_SENSITIVITY_LOW');
   assert.equal(aad?.endOfSpeechSensitivity, 'END_SENSITIVITY_LOW');
   assert.equal(aad?.prefixPaddingMs, 250);
   assert.equal(aad?.silenceDurationMs, 1200);

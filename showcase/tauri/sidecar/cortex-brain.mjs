@@ -22,6 +22,7 @@ export const CORTEX_SYSTEM_PREFIX = `You are Jarvis Cortex, the primary multimod
 ## SELF-HEALING
 - In EXECUTE mode, a failed click or tool result is not the end. A no-change result permits up to two silent alternatives: scroll, choose a different control, use the keyboard, or use the UIA fallback.
 - Never retry an elevated_window error, a declined confirmation, or a payment/send/delete action blindly.
+- Never claim a file write, browser note entry, or code edit is "Done" until you observe a verified read-back from the tool result confirming the new text/bytes actually landed.
 
 ## SIX FEW-SHOT CALIBRATIONS
 Example 1 — DISCUSS / thinking out loud:
@@ -64,22 +65,31 @@ const MODE_UNLOCK = /(?:লক খুলে|এবার করে ফেলো|
 const EXECUTE_LOCK = /(?:execute mode on|শুধু এক্সিকিউট মোড|এক্সিকিউট লক)/i;
 const HYPOTHETICAL = /(?:এভাবেও|যদি\s+.*\s+করি|কেমন হবে|what if|could we|should i|মনে হয়)/i;
 const ADVISE = /(?:ব্যাখ্যা|কেন\b|কী হয়েছে|কি হয়েছে|how does|why\b|explain|diagnos|দেখো তো|check whether)/i;
-const DIRECT = /(?:^|\s)(?:open|click|go|run|fix|edit|write|send|delete|create|start|stop|cancel|করো|খুলে|চালাও|ঠিক করো|লিখো|বানাও)(?:\s|$|[।.!?])/i;
+// A dictated note may contain "why"/"কেন" in its body; only a turn that OPENS as a question or an explanation is
+// advisory. The Bangla alternatives are anchored separately because \b is ASCII-only and would never match them.
+const PURE_QUESTION_OPENER = /^\s*(?:(?:why|how|what|should|could|would|can you explain|explain)\b|(?:ব্যাখ্যা|কেন|কীভাবে|কিভাবে))/i;
+// execute_locked keeps its older, narrower opener set so an explicit command still executes.
+const EXECUTE_LOCK_QUESTION_OPENER = /^\s*(?:what|why|how|কেন|কীভাবে|ব্যাখ্যা)/i;
+const DIRECT = /\b(?:click|type|write|append|save|add|log|fill|paste|press|select|open|close|switch|focus|scroll|run|fix|edit|create|delete|remove|cancel|stop|start|install|uninstall|send|copy|download|upload|navigate|go to|search for)\b|(?:লেখো|লেখ|লিখো|লিখে|টাইপ|সেভ|অ্যাড|লগ|ক্লিক|পেস্ট|ওপেন|খোলো|বন্ধ কর|ফিক্স|রান কর|এডিট|ডিলিট|কপি|lekho|likho|likhe)/i;
 const DESTRUCTIVE = /(?:delete|remove|erase|overwrite|send|pay|format|uninstall|rm\s+-rf|মুছে|ডিলিট|পাঠাও|পেমেন্ট)/i;
 const NEGATION_GUARD = /\b(?:don't|do not|dont|never|stop\s+(?:doing|editing|clicking|running|it|that))\b|(?:করিস না|করবেন না|কোরো না|না করে|এখন না)/i;
 const QUESTION_OR_EXPLAIN = /^(?:why|how|what|should|could|would|can you explain|explain)\b|(?:কেন|কীভাবে|কিভাবে|ব্যাখ্যা|বুঝিয়ে দাও|কি করা উচিত|কী করা উচিত)/i;
 const SAFE_READ_ONLY = /(?:check|inspect|read|show|explain|diagnose|দেখো|দেখাও|বলো)/i;
+// Honest failure wording follows the language the user actually used, never a fabricated success.
+const bangla = (s) => /[\u0980-\u09FF]/.test(String(s ?? ''));
 
 const READ_ONLY = new Set([
   'take_screenshot', 'list_windows', 'read_window', 'read_youtube', 'read_reddit', 'inspect_browser_errors',
   'diagnose_system', 'disk_usage', 'zoom_cursor_region', 'read_clipboard', 'list_marks', 'context_at_cursor',
   'web_search', 'web_fetch', 'read_file', 'list_files', 'search_files', 'see_photo', 'recall_session_ledger',
   'show_list', 'agent_report', 'show_visual_board', 'show_reader_card', 'draw', 'plan_steps',
+  'list_commitments', 'list_jobs', 'about_jarvis', 'use_skill',
 ]);
 const NAVIGATION = new Set(['focus_app', 'open']);
 const MUTATING = new Set([
-  'act_on_mark', 'act_in_app', 'click_text', 'fill', 'choose', 'write_file', 'remember_commitment', 'forget_fact',
-  'pin_session_note', 'schedule_job', 'add_job', 'update_job', 'remove_job', 'save_skill', 'use_skill', 'tell_agent', 'answer_agent',
+  'act_on_mark', 'act_in_app', 'write_file', 'remember_commitment', 'forget_fact',
+  'pin_session_note', 'schedule_job', 'add_job', 'update_job', 'remove_job', 'save_skill', 'tell_agent', 'answer_agent',
+  'start_focus', 'stop_focus', 'snooze_reminder', 'update_commitment', 'forget_skill',
 ]);
 const HIGH_IMPACT = new Set(['run_command', 'send_agent', 'install_skill', 'delete_skill', 'rollback_fix']);
 
@@ -101,6 +111,9 @@ export function classifyToolCall(name, args = {}) {
   if (tool.startsWith('mcp__')) return 'high_impact';
   if (tool === 'read_browser_page') return args?.tab_action === 'close_tab' ? 'mutating' : (args?.tab_action === 'switch_tab' || args?.tab_action === 'new_tab') ? 'navigation' : 'read_only';
   if (tool === 'coding_agent') return args?.action === 'status' || args?.action === 'list' ? 'read_only' : 'high_impact';
+  // problem_log is a mixed tool: reading the log is safe, append/resolve mutates it, and any other action stays
+  // default-denied instead of guessing.
+  if (tool === 'problem_log') return args?.action === 'read' || args?.action === 'list' ? 'read_only' : args?.action === 'append' || args?.action === 'resolve' ? 'mutating' : 'unknown';
   if (READ_ONLY.has(tool)) return 'read_only';
   if (NAVIGATION.has(tool)) return 'navigation';
   if (HIGH_IMPACT.has(tool)) return 'high_impact';
@@ -139,17 +152,21 @@ export async function classifyTurnIntent({
   if (!text) return { intent: 'CLARIFY', nextWorkingMode: workingMode, source: 'fallback', reason: 'empty utterance' };
   const denied = NEGATION_GUARD.test(text);
   const question = QUESTION_OR_EXPLAIN.test(text);
+  // Precedence is deliberate: working-mode locks and guards outrank action verbs; then a direct command outranks the
+  // advice words a dictated note may contain ("why", "কেন"); only genuinely ambiguous turns reach the classifier.
   if (MODE_LOCK.test(text)) return { intent: 'DISCUSS', nextWorkingMode: 'brainstorm_locked', source: 'lock' };
   if (MODE_UNLOCK.test(text) && !denied && !question) return { intent: 'EXECUTE', nextWorkingMode: 'auto', source: 'lock' };
   if (workingMode === 'brainstorm_locked') return { intent: 'DISCUSS', nextWorkingMode: 'brainstorm_locked', source: 'lock' };
   if (denied) return { intent: SAFE_READ_ONLY.test(text) ? 'ADVISE' : 'DISCUSS', nextWorkingMode: workingMode, source: 'guard' };
   if (HYPOTHETICAL.test(text)) return { intent: 'DISCUSS', nextWorkingMode: workingMode, source: 'heuristic' };
-  if (question || ADVISE.test(text)) return { intent: 'ADVISE', nextWorkingMode: workingMode, source: 'heuristic' };
   if (EXECUTE_LOCK.test(text)) return { intent: 'EXECUTE', nextWorkingMode: 'execute_locked', source: 'lock' };
-  if (workingMode === 'execute_locked' && !/^\s*(?:what|why|how|কেন|কীভাবে|ব্যাখ্যা)/i.test(text)) {
+  if (workingMode === 'execute_locked' && !EXECUTE_LOCK_QUESTION_OPENER.test(text)) {
     return { intent: DESTRUCTIVE.test(text) ? 'CLARIFY' : 'EXECUTE', nextWorkingMode: workingMode, source: 'lock' };
   }
-  if (DIRECT.test(text)) return { intent: 'EXECUTE', nextWorkingMode: workingMode, source: 'heuristic' };
+  // Dictation must not be hijacked: "এই পয়েন্টটা নোটপ্যাডে লেখো: কেন বাগটা হচ্ছে" executes because it starts with an
+  // action verb, while a turn that opens with "why/how/explain" still stays advisory.
+  if (DIRECT.test(text) && !PURE_QUESTION_OPENER.test(text)) return { intent: 'EXECUTE', nextWorkingMode: workingMode, source: 'heuristic' };
+  if (question || ADVISE.test(text)) return { intent: 'ADVISE', nextWorkingMode: workingMode, source: 'heuristic' };
   try {
     const ask = classifier ?? (decisionLayer?.decide ? async (input) => {
       const result = await decisionLayer.decide({
@@ -158,20 +175,38 @@ export async function classifyTurnIntent({
         questions: { execute: { type: 'noul', instructions: 'Is this a clear request to execute the action now, rather than discuss or ask for advice?', criteria: { true_description: 'clear execute request', false_description: 'discussion or advice' } } },
       });
       const answer = result?.answers?.execute;
-      return { intent: answer?.value ? 'EXECUTE' : (HYPOTHETICAL.test(input.utterance) ? 'DISCUSS' : 'ADVISE') };
+      return { intent: answer?.value ? 'EXECUTE' : (HYPOTHETICAL.test(input.utterance) ? 'DISCUSS' : 'ADVISE'), usedFallback: !!result?.usedFallback };
     } : null);
     const result = await boundedClassify(ask, { utterance: text, workingMode, recentTurns, activeWindow }, timeoutMs, signal);
+    // A degraded decision layer must never turn an ambiguous turn into execution: only a direct command may still
+    // execute (a pure question opener already returned above), everything else fails closed to DISCUSS.
+    if (result?.usedFallback === true) return { intent: DIRECT.test(text) ? 'EXECUTE' : 'DISCUSS', nextWorkingMode: workingMode, source: 'fallback' };
     const intent = String(result?.intent ?? '').toUpperCase();
     if (['DISCUSS', 'ADVISE', 'EXECUTE', 'CLARIFY'].includes(intent)) return { intent, nextWorkingMode: result?.nextWorkingMode ?? workingMode, source: 'classifier' };
   } catch {}
   return { intent: 'DISCUSS', nextWorkingMode: workingMode, source: 'fallback' };
 }
 
-export function buildCortexUserMessage({ utterance, workingMode = 'auto', activeWindow = '', xraySummary = '', ledgerSummary = '', playbookText = '', userTone = '', screen = null } = {}) {
+export function buildCortexUserMessage({
+  utterance, workingMode = 'auto', activeWindow = '', xraySummary = '', ledgerSummary = '', playbookText = '',
+  userTone = '', screen = null, now = '', workspace = '', allowActions = null, skipAllow = null,
+  memorySummary = '', commitments = '',
+} = {}) {
+  // Runtime facts are per-turn and must stay out of the cacheable system prefix: the real clock, workspace,
+  // permission state, memory and commitments ride only in the newest user message.
+  const runtime = [
+    now ? `now=${now}` : '',
+    workspace ? `workspace=${workspace}` : '',
+    allowActions === null || allowActions === undefined ? '' : `allowActions=${allowActions ? 'on' : 'off'}`,
+    skipAllow === null || skipAllow === undefined ? '' : `skipAllow=${skipAllow ? 'on' : 'off'}`,
+  ].filter(Boolean);
   const context = [
     `[SESSION STATE] workingMode=${workingMode}`,
+    runtime.length ? `[RUNTIME] ${runtime.join('; ')}` : '',
     activeWindow ? `[ACTIVE WINDOW] ${activeWindow}` : '',
     userTone ? `[USER TONE] ${userTone}` : '',
+    memorySummary ? `[USER MEMORY]\n${memorySummary}` : '',
+    commitments ? `[OPEN COMMITMENTS]\n${commitments}` : '',
     xraySummary ? `[SCREEN X-RAY]\n${xraySummary}` : '',
     ledgerSummary ? `[RECENT LEDGER]\n${ledgerSummary}` : '',
     playbookText && playbookText !== 'None yet.' ? `[LEARNED PLAYBOOK RULES]\n${playbookText}` : '',
@@ -192,7 +227,7 @@ const appendHealing = (result, note) => {
   return `${contentText(result)}\n${note}`;
 };
 
-export function wrapGatedTools(baseTools, { turnIntent = 'DISCUSS', workingMode = 'auto', allowActions = true, retryState = { used: 0 }, onStatus = () => {} } = {}) {
+export function wrapGatedTools(baseTools, { turnIntent = 'DISCUSS', workingMode = 'auto', allowActions = true, retryState = { used: 0 }, onStatus = () => {}, onToolDone = null } = {}) {
   const actionsAllowed = typeof allowActions === 'function' ? !!allowActions() : !!allowActions;
   const allowMutation = turnIntent === 'EXECUTE' && workingMode !== 'brainstorm_locked' && actionsAllowed;
   return (Array.isArray(baseTools) ? baseTools : []).filter((tool) => tool?.name !== 'consult_cortex').sort((a, b) => String(a.name).localeCompare(String(b.name))).map((tool) => ({
@@ -204,10 +239,20 @@ export function wrapGatedTools(baseTools, { turnIntent = 'DISCUSS', workingMode 
         throw Object.assign(new Error(`BLOCKED_BY_INTENT_GATE: Tool "${tool.name}" (tier: ${tier}) is blocked because ${why} (intent=${turnIntent}, workingMode=${workingMode}). Use read-only/visual tools or ask the user before executing.`), { code: 'intent_blocked' });
       }
       onStatus({ state: 'active', phase: 'tool', label: `Running ${tool.name}…`, mode: workingMode, tool: tool.name });
-      const result = await tool.execute(args, ctx);
+      let result;
+      try {
+        result = await tool.execute(args, ctx);
+      } catch (err) {
+        // The outer observer (ledger/panel) must see failed sidecar tools too, then the error still propagates.
+        try { onToolDone?.({ name: tool.name, tier, ok: false, error: err?.message }); } catch {}
+        throw err;
+      }
       const text = contentText(typeof result === 'string' ? result : result?.content);
+      try { onToolDone?.({ name: tool.name, tier, ok: true, text }); } catch {}
       const declined = /declin|denied|said no/i.test(text), elevated = /elevated_window/i.test(text);
-      if (/no DOM\/URL\/focus change detected|not found|^ERROR:/i.test(text) && !declined && !elevated && retryState.used < 2) {
+      // "earlier request" is the marks-staleness warning from a turn that advanced mid-Cortex-turn (a barge-in or a
+      // background turn): the safe recovery is a fresh list_marks, so it heals instead of failing the action.
+      if (/no DOM\/URL\/focus change detected|not found|^ERROR:|earlier request/i.test(text) && !declined && !elevated && retryState.used < 2) {
         retryState.used++;
         return appendHealing(result, `[SELF-HEAL] Do not give up yet—try an alternative control, scroll, or workaround before answering the user. (${retryState.used}/2)`);
       }
@@ -230,12 +275,17 @@ export function createConsultCortexTool({ cortexBrain, isActive = () => true } =
     execute: async ({ utterance, need_screen = true, tone = '' }, { signal } = {}) => {
       if (!isActive()) throw new Error('Dual-Brain Cortex is not active for this session.');
       const result = await cortexBrain.handleTurn({ utterance, needScreen: need_screen !== false, userTone: tone, signal });
-      return result.spoken || 'Done.';
+      const bn = bangla(utterance);
+      // Gemini Live needs a spoken string for every tool result, but Cortex must never invent success for a turn
+      // that was cancelled, timed out or produced no verified answer.
+      if (result?.aborted) return bn ? 'বাতিল হয়েছে — কিছুই নিশ্চিতভাবে সম্পন্ন হয়নি।' : 'Cancelled before anything was confirmed done.';
+      if (result?.timedOut || result?.error) return String(result.spoken ?? '').trim() || (bn ? 'reasoning ধাপটা ব্যর্থ হয়েছে — কিছুই নিশ্চিতভাবে সম্পন্ন হয়নি।' : 'The reasoning step failed — nothing was confirmed done.');
+      return String(result?.spoken ?? '').trim() || (bn ? 'কোনো যাচাই করা উত্তর তৈরি হয়নি।' : "I couldn't produce a verified answer.");
     },
   };
 }
 
-export function createCortexBrain({ getTools, adapter, playbook, capturePerception, decisionLayer = null, ledger = null, allowActions = () => true, onStatus = () => {}, onLessonSaved = () => {}, log = () => {}, maxSteps = 5 } = {}) {
+export function createCortexBrain({ getTools, adapter, playbook, capturePerception, decisionLayer = null, ledger = null, allowActions = () => true, onStatus = () => {}, onLessonSaved = () => {}, log = () => {}, maxSteps = 12, getRuntimeContext = null, onToolDone = null } = {}) {
   let workingMode = 'auto', activeController = null;
   const history = [];
   const secrets = environmentSecrets(process.env);
@@ -265,29 +315,48 @@ export function createCortexBrain({ getTools, adapter, playbook, capturePercepti
       phase = 'perceiving';
       status({ state: 'active', phase, label: 'Gathering context…', mode: workingMode });
       const perception = capturePerception ? await capturePerception({ needScreen, signal: turnSignal }) : { text: '', image: null, activeWindow: '' };
+      const runtime = typeof getRuntimeContext === 'function' ? (getRuntimeContext() || {}) : {};
       const userMessage = buildCortexUserMessage({
         utterance: text, workingMode, activeWindow: perception.activeWindow, xraySummary: perception.text,
         ledgerSummary: ledgerText(), playbookText: playbook?.formatForPrompt?.(12) ?? '', userTone, screen: perception.image,
+        now: runtime.now, workspace: runtime.workspace, allowActions: runtime.allowActions, skipAllow: runtime.skipAllow,
+        memorySummary: runtime.memorySummary, commitments: runtime.commitments,
       });
       const retryState = { used: 0 };
-      const gated = wrapGatedTools(getTools?.() ?? [], { turnIntent: intent.intent, workingMode, allowActions, retryState, onStatus: status });
+      const gated = wrapGatedTools(getTools?.() ?? [], { turnIntent: intent.intent, workingMode, allowActions, retryState, onStatus: status, onToolDone });
       phase = 'thinking';
       status({ state: 'active', phase, label: 'Cortex thinking…', mode: workingMode });
       const result = await adapter.completeTurn({ system: CORTEX_SYSTEM_PREFIX, history, userContent: userMessage.content, tools: gated, maxSteps, signal: turnSignal });
+      // Barge-in: Live already interrupted, so there is nothing honest to say and nothing to remember.
       if (result?.aborted) return { ok: false, aborted: true, spoken: '', mode: intent.intent, workingMode };
-      if (result?.error) {
+      // A timeout or provider error is an honest failure, never an empty success.
+      if (result?.timedOut || result?.error) {
         phase = 'error';
-        return { ok: false, mode: intent.intent, workingMode, spoken: result.text || 'Cortex could not finish that turn.' };
+        const reason = redactText(String(result?.timedOut ? (result?.error || 'timed out') : result?.error), { secrets }).replace(REDACTION_MARKER, '[REDACTED]').slice(0, 160);
+        const spoken = bangla(text)
+          ? `দুঃখিত — reasoning ধাপটা ব্যর্থ হয়েছে (${reason})। কিছুই নিশ্চিতভাবে সম্পন্ন হয়নি।`
+          : `The reasoning step failed: ${reason}. Nothing was confirmed done.`;
+        return { ok: false, timedOut: !!result?.timedOut, error: reason, mode: intent.intent, workingMode, spoken, toolSteps: Math.max(0, Number(result?.toolSteps) || 0) };
       }
       const parsed = parseCortexDirectives(result?.text ?? '');
       if (parsed.nextWorkingMode) setWorkingMode(parsed.nextWorkingMode);
       const learned = playbook?.maybeLearnFromTurn?.({ userUtterance: text, modelLearnTags: parsed.learnedLessons }) ?? { saved: [] };
       for (const lesson of learned.saved ?? []) { try { onLessonSaved(lesson.rule, lesson); } catch {} }
-      const spoken = parsed.spoken || String(result?.text ?? '').replace(/\[MODE:[^\]]+\]|\[WORKMODE:[^\]]+\]|\[LEARN:[^\]]+\]/gi, '').trim() || 'Done.';
+      const toolSteps = Math.max(0, Number(result?.toolSteps) || 0);
+      // Directives-only or empty model text is not an answer: say what actually happened instead of "Done.".
+      const spoken = parsed.spoken || String(result?.text ?? '').replace(/\[MODE:[^\]]+\]|\[WORKMODE:[^\]]+\]|\[LEARN:[^\]]+\]/gi, '').trim();
+      if (!spoken) {
+        const honest = toolSteps > 0
+          ? (bangla(text)
+            ? 'আমি ফলাফল যাচাই করার আগেই ধাপ শেষ হয়ে গেছে। দয়া করে একটু দেখো, বা বললে আবার চেষ্টা করি।'
+            : 'I ran out of steps before verifying the result. Please check or ask me to continue.')
+          : (bangla(text) ? 'দুঃখিত — কোনো যাচাই করা উত্তর তৈরি করতে পারিনি।' : "I couldn't produce a verified answer.");
+        return { ok: false, incomplete: true, mode: parsed.mode || intent.intent, workingMode, spoken: honest, learnedCount: learned.saved?.length ?? 0, toolSteps };
+      }
       history.push({ role: 'user', content: text }, { role: 'assistant', content: [{ type: 'text', text: spoken }] });
       if (history.length > 16) history.splice(0, Math.min(4, history.length - 12));
-      log('cortex_turn', { mode: parsed.mode || intent.intent, intent: intent.intent, ms: Date.now() - started, tools: result?.toolSteps ?? 0, learned: learned.saved?.length ?? 0, usage: result?.usage ?? null });
-      return { ok: true, mode: parsed.mode || intent.intent, workingMode, spoken, learnedCount: learned.saved?.length ?? 0, toolSteps: result?.toolSteps ?? 0 };
+      log('cortex_turn', { mode: parsed.mode || intent.intent, intent: intent.intent, ms: Date.now() - started, tools: toolSteps, learned: learned.saved?.length ?? 0, usage: result?.usage ?? null });
+      return { ok: true, mode: parsed.mode || intent.intent, workingMode, spoken, learnedCount: learned.saved?.length ?? 0, toolSteps };
     } catch (error) {
       if (turnSignal.aborted || /abort/i.test(String(error?.name ?? error?.message ?? ''))) {
         phase = 'done';
@@ -295,7 +364,8 @@ export function createCortexBrain({ getTools, adapter, playbook, capturePercepti
       }
       phase = 'error';
       const message = redactText(String(error?.message ?? error), { secrets }).replace(REDACTION_MARKER, '[REDACTED]').slice(0, 200);
-      return { ok: false, mode: 'CLARIFY', workingMode, spoken: `I couldn't finish that Cortex turn: ${message}` };
+      const spoken = bangla(text) ? `দুঃখিত — Cortex এই টার্নটা শেষ করতে পারেনি (${message})।` : `I couldn't finish that Cortex turn: ${message}`;
+      return { ok: false, mode: 'CLARIFY', workingMode, spoken, error: message };
     } finally {
       activeController = null;
       status({ state: 'idle', phase: phase === 'error' ? 'error' : (signal?.aborted ? 'cancelled' : 'done'), label: '', mode: workingMode });

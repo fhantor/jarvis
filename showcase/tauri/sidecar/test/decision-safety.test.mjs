@@ -135,7 +135,7 @@ function writer({ answer, decision = null }) {
 {
   const { tool, asked, workdir } = writer({ answer: 'no' }); // no decision config: unchanged behaviour
   const out = await tool.execute({ path: 'note.txt', content: 'hello' }, undefined);
-  assert.match(out, /Wrote 5 characters/);
+  assert.match(out, /Wrote 5 bytes \(overwrite\)/);
   assert.deepEqual(asked, [], 'a benign write with Skip Allow on stays silent');
   fs.rmSync(workdir, { recursive: true, force: true });
 }
@@ -191,7 +191,7 @@ const configFor = (layer) => ({ enabled: () => true, layer: () => layer, thresho
 {
   const seen = [];
   const h = harness({ answer: 'yes', decision: configFor(captureLayer(allNo(), seen)) });
-  assert.match(await h.tool('write_file').execute({ path: 'note.txt', content: 'hello' }), /Wrote 5 characters/);
+  assert.match(await h.tool('write_file').execute({ path: 'note.txt', content: 'hello' }), /Wrote 5 bytes \(overwrite\)/);
   assert.equal(seen.length, 1, 'a non-_raw write_file gets the batched check too');
 }
 {

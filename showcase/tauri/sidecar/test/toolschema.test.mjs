@@ -10,6 +10,23 @@ assert.ok(tools.some((t) => t.name === 'start_focus') && tools.some((t) => t.nam
 
 // Scheduled jobs' tools are there when the chat runs jobs (jobs given), and checked below with the rest.
 for (const n of ['schedule_job', 'update_job', 'list_jobs', 'use_skill', 'save_skill', 'forget_skill', 'install_skill']) assert.ok(tools.some((t) => t.name === n), n);
+// Track 5.2: the persistent problem log is declared with its four actions.
+{
+  const log = tools.find((t) => t.name === 'problem_log');
+  assert.ok(log, 'problem_log is a tool');
+  const schema = resolveToolSchema(log);
+  assert.deepEqual(schema.properties.action.enum, ['append', 'read', 'list', 'resolve']);
+  assert.ok(schema.properties.entry && schema.properties.id, 'append takes an entry and resolve takes an id');
+  assert.deepEqual(schema.required, ['action']);
+  // write_file can append as well as overwrite (Track 5.1).
+  const write = tools.find((t) => t.name === 'write_file');
+  const writeSchema = resolveToolSchema(write);
+  assert.deepEqual(writeSchema.properties.mode.enum, ['overwrite', 'append']);
+  assert.deepEqual(writeSchema.required, ['path', 'content']);
+  // act_on_mark can type and append into a field, not only fill/choose (present where a hands helper is).
+  const markTool = tools.find((t) => t.name === 'act_on_mark');
+  if (markTool) assert.deepEqual(resolveToolSchema(markTool).properties.do.enum, ['click', 'fill', 'type', 'append', 'choose']);
+}
 assert.ok(!createTools({ allowActions: false, ui: () => {}, ask: async () => false, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Test' }).tools.some((t) => t.name === 'schedule_job'), 'no job tools without jobs (background agents)');
 
 // Connections' tools (mcp.mjs) are checked with the rest.

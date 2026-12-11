@@ -164,6 +164,28 @@ for (const { skipAllow, answer, runs, asks } of [
   brain.stop();
 }
 
+{ // The caller hears which running tools a cancel stopped, so its status card can end instead of hanging; an id
+  // that is not running reports nothing.
+  let seen = null;
+  const cancelled = [];
+  const slowTool = { name: 'web_fetch', description: 'Fetch a page.', parameters: z.object({ url: z.string() }),
+    execute: (args, { signal }) => new Promise((_, rej) => { seen = signal; signal.addEventListener('abort', () => rej(new Error('aborted'))); }) };
+  const { t, out, brain } = setup({ tools: [slowTool], onToolCancel: (info) => cancelled.push(info) });
+  await brain.start();
+  const s = t.calls[0];
+  callTool(s, 'w9', 'web_fetch', { url: 'https://example.com' });
+  await until(() => seen);
+  s.server({ toolCallCancellation: { ids: ['w9'] } });
+  assert.equal(seen.aborted, true, 'the running tool is aborted on toolCancel');
+  assert.deepEqual(cancelled, [{ ids: ['w9'], names: ['web_fetch'] }]);
+  await until(() => out.some((e) => e.type === 'toolEnd' && e.id === 'w9'));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(responses(s), [], 'nothing answered for a cancelled call');
+  s.server({ toolCallCancellation: { ids: ['w9'] } });
+  assert.equal(cancelled.length, 1, 'an id that is no longer running reports nothing');
+  brain.stop();
+}
+
 { // A screenshot comes back to Gemini as a picture in the call, with its text as the tool's answer.
   const shot = { name: 'take_screenshot', description: 'Look at the screen.', parameters: z.object({}),
     execute: async () => ({ content: [{ type: 'text', text: 'Screenshot of the main display.' }, { type: 'image', mediaType: 'image/jpeg', data: 'SlBH' }] }) };

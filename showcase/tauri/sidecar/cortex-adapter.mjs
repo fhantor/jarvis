@@ -24,12 +24,13 @@ export function createCortexAdapter({
   log = () => {},
   runTurn = null,
   makeAgent = null,
+  toolCeilingMs = 180_000,
 } = {}) {
   if (typeof getModelConfig !== 'function') throw new Error('getModelConfig is required.');
   if (typeof credsFor !== 'function') throw new Error('credsFor is required.');
   const secrets = environmentSecrets(process.env);
 
-  async function completeOnce({ system, history, userContent, tools, maxSteps, timeoutMs, stepStallMs, signal, onToolStart, onToolEnd, disableImage = false }) {
+  async function completeOnce({ system, history, userContent, tools, maxSteps, timeoutMs, stepStallMs, toolCeilingMs: turnToolCeilingMs, signal, onToolStart, onToolEnd, disableImage = false }) {
     if (runTurn) {
       const out = await runTurn({ system, history, userContent, tools, signal, timeoutMs, maxSteps, disableImage });
       return {
@@ -44,14 +45,31 @@ export function createCortexAdapter({
     const model = String(cfg?.model ?? '');
     if (!provider || !model) throw new Error('A Cortex provider and model are required.');
     const controller = new AbortController();
-    const timeout = AbortSignal.timeout(Math.max(1000, Number(timeoutMs) || 35_000));
-    const turnSignal = AbortSignal.any([timeout, controller.signal, ...(signal ? [signal] : [])]);
+    // A manual timeout instead of AbortSignal.timeout: a running tool (an Allow prompt, a slow action) is not the
+    // turn going stale, so the budget pauses while tools run and re-arms with the full budget when they finish.
+    const timeoutBudgetMs = Math.max(1000, Number(timeoutMs) || 90_000);
+    const timeoutController = new AbortController();
+    // A legitimate tool may wait on the user's Allow, so the turn timer pauses while tools run; this separate hard
+    // ceiling bounds the whole tool-running window so one hung tool cannot stall the turn forever.
+    const toolCeilingBudgetMs = Math.max(1000, Number(turnToolCeilingMs ?? toolCeilingMs) || 180_000);
+    let timeoutTimer = null;
+    let toolCeilingTimer = null;
+    let internalAbortReason = '';
+    const armTimeout = () => {
+      clearTimeout(timeoutTimer);
+      timeoutTimer = setTimeout(() => {
+        timeoutTimer = null;
+        internalAbortReason ||= `Cortex turn timed out after ${Math.round(timeoutBudgetMs / 1000)}s.`;
+        timeoutController.abort();
+      }, timeoutBudgetMs);
+    };
+    const turnSignal = AbortSignal.any([timeoutController.signal, controller.signal, ...(signal ? [signal] : [])]);
     const cc = typeof claudeCodeRoute === 'function' ? await claudeCodeRoute(provider).catch(() => null) : null;
     const credentials = cc ? null : await credsFor(provider, model);
     if (!cc && provider !== 'local' && !credentials?.accessToken) throw new Error(`No credentials for ${provider}.`);
     const common = {
       provider, model, system, priorMessages: history,
-      tools: Array.isArray(tools) ? tools : [], maxTurns: Math.max(1, Number(maxSteps) || 5),
+      tools: Array.isArray(tools) ? tools : [], maxTurns: Math.max(1, Number(maxSteps) || 12),
       thinking: cfg.thinking, signal: turnSignal,
       ...(cfg.modelInfo ? { modelInfo: cfg.modelInfo } : {}),
       ...(disableImage ? { supportsImages: false } : {}),
@@ -73,32 +91,71 @@ export function createCortexAdapter({
       ? await makeAgent({ kind, options, config: cfg })
       : cc ? new ClaudeCodeAgent(options) : new Agent(options);
     if (!agent?.prompt) throw new Error('Cortex agent construction returned no prompt stream.');
-    let text = '', toolSteps = 0, usage = usageOf();
-    const watchdog = stallWatch(Math.max(1000, Number(stepStallMs) || 15_000), () => controller.abort(new Error('Cortex LLM step stalled')));
+    let text = '', toolSteps = 0, toolDepth = 0, usage = usageOf();
+    // Internal aborts are honest failures, not a user barge-in: the caller must never go silent for them.
+    const internalAbort = () => {
+      log('cortex_turn_aborted', { reason: internalAbortReason.slice(0, 160) });
+      return { text: '', usage, toolSteps, timedOut: true, error: internalAbortReason, imageFallbackUsed: false };
+    };
+    const watchdog = stallWatch(Math.max(1000, Number(stepStallMs) || 35_000), () => {
+      internalAbortReason ||= 'Cortex LLM step stalled';
+      controller.abort();
+    });
+    armTimeout();
     try {
       for await (const event of agentEvents(agent.prompt(userContent))) {
         watchdog.event(event);
         if (event.type === 'text_delta') text += String(event.text ?? '');
         else if (event.type === 'tool_call_start') {
+          // A tool may wait on the user's Allow, so it pauses the turn timeout (stallWatch pauses itself too).
+          toolDepth++;
+          clearTimeout(timeoutTimer); timeoutTimer = null;
+          // One ceiling covers the whole stretch with tools running: it fires only if back-to-back tools together
+          // exceed the ceiling, and is cleared as soon as the last tool ends.
+          if (!toolCeilingTimer) {
+            toolCeilingTimer = setTimeout(() => {
+              toolCeilingTimer = null;
+              if (toolDepth <= 0) return;
+              internalAbortReason ||= 'Cortex tool did not finish in time';
+              log('cortex_tool_ceiling', { ms: toolCeilingBudgetMs, tools: toolDepth });
+              controller.abort();
+            }, toolCeilingBudgetMs);
+          }
           toolSteps++;
           try { onToolStart?.(event.name, event.args); } catch {}
         } else if (event.type === 'tool_call_end') {
+          if (toolDepth > 0) toolDepth--;
+          if (toolDepth === 0) {
+            clearTimeout(toolCeilingTimer); toolCeilingTimer = null;
+            armTimeout(); // the full budget again once the last tool finished
+          }
           try { onToolEnd?.(event.result, event.isError); } catch {}
         } else if (event.type === 'turn_end') usage = usageOf(event.usage);
         else if (event.type === 'error') throw event.error;
       }
-    } finally { watchdog.stop(); }
+      if (internalAbortReason) return internalAbort();
+    } catch (error) {
+      if (internalAbortReason) return internalAbort();
+      throw error;
+    } finally {
+      watchdog.stop();
+      clearTimeout(timeoutTimer);
+      clearTimeout(toolCeilingTimer);
+      toolCeilingTimer = null;
+    }
     return { text, usage, toolSteps, imageFallbackUsed: disableImage };
   }
 
   async function completeTurn(opts = {}) {
-    if (opts.signal?.aborted) return { text: '', usage: usageOf(), toolSteps: 0, aborted: true, imageFallbackUsed: false };
+    if (opts.signal?.aborted) return { text: '', usage: usageOf(), toolSteps: 0, aborted: true, reason: 'user_abort', imageFallbackUsed: false };
     const hadImage = Array.isArray(opts.userContent) && opts.userContent.some((part) => part?.type === 'image');
     try {
       return { ...(await completeOnce({ ...opts, disableImage: false })), aborted: false };
     } catch (error) {
-      const aborted = !!opts.signal?.aborted || error?.name === 'AbortError' || /abort/i.test(String(error?.message ?? error));
-      if (aborted) return { text: '', usage: usageOf(), toolSteps: 0, aborted: true, imageFallbackUsed: false };
+      // Only the caller's own signal means the user cut in (barge-in / emergency abort). Internal timeouts and
+      // stalls come back from completeOnce as timedOut with honest error text, never as aborted, so the caller
+      // always has something to say instead of going silent.
+      if (opts.signal?.aborted) return { text: '', usage: usageOf(), toolSteps: 0, aborted: true, reason: 'user_abort', imageFallbackUsed: false };
       if (hadImage && VISION_REJECT.test(String(error?.message ?? error))) {
         const textContent = textOnly(opts.userContent);
         log('cortex_image_fallback', { reason: String(error?.message ?? error).slice(0, 160) });
@@ -108,6 +165,8 @@ export function createCortexAdapter({
           error = retryError;
         }
       }
+      // A barge-in that landed during the image-fallback retry is still a barge-in, not a fiction to speak.
+      if (opts.signal?.aborted) return { text: '', usage: usageOf(), toolSteps: 0, aborted: true, reason: 'user_abort', imageFallbackUsed: hadImage };
       const message = redactText(String(error?.message ?? error), { secrets }).slice(0, 500);
       return { text: `I couldn't finish that Cortex turn: ${message || 'provider error'}`, usage: usageOf(), toolSteps: 0, aborted: false, imageFallbackUsed: hadImage, error: message };
     }

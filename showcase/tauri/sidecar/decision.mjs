@@ -13,7 +13,10 @@
 //   ScoreAnswer { type:'score', score, probabilities, legend, confidence }
 
 export const DECISION_MODEL = 'gemini-decision-1';
-export const DEFAULT_DECISION_TIMEOUT = 650;
+// The model needs room for one real forward pass: at 650 ms live turns fell back while the answer was still coming.
+// The default budget is longer; a caller's explicit timeoutMs (stored settings, tests) still wins, clamped to the
+// fast 500–800 ms band so an old setting can never make a decision drag on.
+export const DEFAULT_DECISION_TIMEOUT = 1500;
 export const MIN_DECISION_TIMEOUT = 500;
 export const MAX_DECISION_TIMEOUT = 800;
 
@@ -162,7 +165,7 @@ const fallbackReasonFor = (err, aborted) => {
  * A decision layer: `await layer.decide({ input, questions, timeoutMs })` runs all questions in one request.
  * `enabled`, `model`, `key`/`getKey`, `timeoutMs`, `compact` and `load` are injectable so tests run fully offline.
  */
-export function createDecisionLayer({ enabled = true, model = DECISION_MODEL, key = null, getKey = null, timeoutMs = DEFAULT_DECISION_TIMEOUT, compact = {}, load = () => import('@google/genai'), apiVersion = 'v1alpha' } = {}) {
+export function createDecisionLayer({ enabled = true, model = DECISION_MODEL, key = null, getKey = null, timeoutMs = null, compact = {}, load = () => import('@google/genai'), apiVersion = 'v1alpha' } = {}) {
   const on = typeof enabled === 'function' ? enabled : () => !!enabled;
   const modelOf = typeof model === 'function' ? model : () => model;
   const timeoutOf = typeof timeoutMs === 'function' ? timeoutMs : () => timeoutMs;
@@ -173,9 +176,12 @@ export function createDecisionLayer({ enabled = true, model = DECISION_MODEL, ke
     /** Run one forward pass over an independent batch of questions. */
     async decide({ input, questions = {}, timeoutMs: override = null, signal = null } = {}) {
       const start = Date.now();
-      // A caller's explicit override is honoured exactly (tests, a one-off tight budget); stored settings are clamped.
+      // A caller's explicit override is honoured exactly (tests, a one-off tight budget); a concrete stored setting
+      // is clamped; with no setting at all the longer default budget applies (it is not run through the clamp).
+      const configured = timeoutOf();
       const ms = override != null && Number.isFinite(Number(override)) && Number(override) > 0
-        ? Math.round(Number(override)) : decisionTimeout(timeoutOf());
+        ? Math.round(Number(override))
+        : configured == null || !Number.isFinite(Number(configured)) ? DEFAULT_DECISION_TIMEOUT : decisionTimeout(configured);
       const done = (r) => ({ ...r, latencyMs: Date.now() - start, model: decisionModelName(modelOf()) });
       const fallback = (reason) => done(localDecide({ questions, input, reason }));
       if (!on()) return fallback('disabled');

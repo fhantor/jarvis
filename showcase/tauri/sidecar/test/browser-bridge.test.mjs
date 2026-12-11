@@ -15,13 +15,24 @@ const PAGE = {
 };
 const sockets = [];
 class FakeWS {
-  constructor(url) { this.url = url; this.sent = []; this.readyState = 1; sockets.push(this); }
+  constructor(url) { this.url = url; this.sent = []; this.readyState = 1; this.fieldValue = ''; this.selected = false; sockets.push(this); }
   send(json) {
     const m = JSON.parse(json); this.sent.push(m);
     const reply = (result) => queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: m.id, result }) }));
     if (m.method === 'Runtime.evaluate') {
-      if (String(m.params.expression).includes('querySelectorAll')) reply({ result: { value: PAGE } });
-      else reply({ result: { value: true } });
+      const expr = String(m.params.expression);
+      if (expr.includes('querySelectorAll')) reply({ result: { value: PAGE } });
+      else if (expr.includes('return String(e.value')) reply({ result: { value: this.fieldValue } });
+      else {
+        // A select-all placement makes the next insertText replace the mock field; elsewhere text is appended.
+        if (expr.includes('setSelectionRange(0') || (expr.includes('selectNodeContents') && !expr.includes('collapse'))) this.selected = true;
+        reply({ result: { value: true } });
+      }
+    } else if (m.method === 'Input.insertText') {
+      const text = String(m.params.text ?? '');
+      this.fieldValue = this.selected ? text : `${this.fieldValue}${text}`;
+      this.selected = false;
+      reply({});
     } else if (m.method === 'DOM.getDocument') reply({ root: { nodeId: 1 } });
     else if (m.method === 'DOM.querySelector') reply({ nodeId: 7 });
     else if (m.method === 'DOM.getBoxModel') reply({ model: { content: [100, 200, 300, 200, 300, 260, 100, 260] } });
@@ -96,10 +107,43 @@ console.log('CDP DOM extraction tests: passed');
 {
   const b = bridge();
   assert.deepEqual(await b.focus('#q'), { ok: true });
-  assert.deepEqual(await b.type('#q', 'hello'), { ok: true, chars: 5 });
+  const typed = await b.type('#q', 'hello');
+  assert.equal(typed.ok, true);
+  assert.equal(typed.verified, true);
+  assert.equal(typed.noChange, false);
+  assert.equal(typed.readback, 'hello');
   const ws = sockets.at(-1);
   assert.deepEqual(ws.sent.find((m) => m.method === 'Input.insertText').params, { text: 'hello' });
-  assert.equal(ws.sent.filter((m) => m.method === 'Runtime.evaluate').length, 2, 'type focuses first');
+  const expressions = ws.sent.filter((m) => m.method === 'Runtime.evaluate').map((m) => String(m.params.expression));
+  assert.equal(expressions.some((e) => e.includes('e.focus()')), true, 'type focuses the field first');
+  assert.equal(expressions.some((e) => e.includes('return String(e.value')), true, 'type verifies from its own read-back');
+  b.close();
+}
+{
+  const b = bridge();
+  assert.deepEqual(await b.act({ action: 'focus', selector: '#q' }), { ok: true });
+  const ws = sockets.at(-1);
+  assert.equal(ws.sent.some((m) => m.method === 'Runtime.evaluate' && String(m.params.expression).includes('e.focus()')), true, 'act focus focuses the selector');
+  const typed = await b.act({ action: 'type', selector: '#q', text: 'notes' });
+  assert.equal(typed.verified, true);
+  assert.equal(typed.noChange, false);
+  assert.equal(typed.readback, 'notes');
+  const appended = await b.act({ action: 'append', selector: '#q', text: '-more' });
+  assert.equal(appended.verified, true);
+  assert.equal(appended.readback, 'notes-more');
+  const filled = await b.act({ action: 'fill', selector: '#q', text: 'clean' });
+  assert.equal(filled.verified, true);
+  assert.equal(filled.readback, 'clean');
+  assert.deepEqual(ws.sent.filter((m) => m.method === 'Input.insertText').map((m) => m.params.text), ['notes', '-more', 'clean']);
+  const pressed = await b.act({ action: 'press', selector: '#q', text: 'Enter' });
+  assert.deepEqual(pressed, { ok: true });
+  const keys = ws.sent.filter((m) => m.method === 'Input.dispatchKeyEvent');
+  assert.equal(keys.length, 2, 'press sends keyDown and keyUp');
+  assert.deepEqual(keys.map((m) => m.params.type), ['keyDown', 'keyUp']);
+  assert.equal(keys[0].params.key, 'Enter');
+  assert.equal(keys[0].params.code, 'Enter');
+  assert.equal(keys[0].params.windowsVirtualKeyCode, 13);
+  assert.equal(ws.sent.filter((m) => m.method === 'Input.insertText').length, 3, 'press is never routed to typing');
   b.close();
 }
 {

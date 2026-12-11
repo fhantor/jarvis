@@ -52,15 +52,20 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-som-'));
 process.env.HOME = process.env.USERPROFILE = TMP;
 const actsLog = path.join(TMP, 'acts.log');
 process.env.FAKE_ACTS_LOG = actsLog;
+const handsCallsLog = path.join(TMP, 'hands-calls.log');
+process.env.FAKE_CALLS_LOG = handsCallsLog;
 const handsFile = path.join(TMP, 'hands.mjs');
 fs.writeFileSync(handsFile, `import fs from 'node:fs'; const a = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_CALLS_LOG, JSON.stringify(a) + '\\n');
 const win = { id: 7, app: 'Chrome', title: 'Cards', bounds: [0, 0, 1200, 800] };
 const controls = [{ id: 1, role: 'button', label: 'Delete', bounds: [200, 100, 120, 40] }, { id: 2, role: 'textbox', label: 'Search', bounds: [20, 20, 300, 30] }];
 let o = { ok: true, window: win, controls, texts: ['Delete card', 'Search results'] };
 if (a[0] === 'cursor') o = { ok: true, x: 260, y: 120, px: [260, 120], app: 'Chrome', title: process.env.FAKE_CURSOR_TITLE || 'Cards', near: [controls[0]] };
+if (a[0] === 'focus') o = { ok: true, app: 'Chrome', title: 'Cards', state: 'restore', window: win };
 if (a[0] === 'act') { const plan = JSON.parse(a[1]); fs.appendFileSync(process.env.FAKE_ACTS_LOG, JSON.stringify(plan) + '\\n'); o = { ok: true, done: plan.steps.map((s) => s.do), window: win, controls, texts: o.texts }; }
 console.log(JSON.stringify(o));
 `);
+fs.writeFileSync(handsCallsLog, '');
 process.env.JARVIS_HANDS = handsFile;
 const { createTools } = await import('../tools.mjs');
 
@@ -279,8 +284,99 @@ console.log(JSON.stringify(o));
   assert.equal(JSON.parse(actCall[1]).window, 42, 'UIA mark fallback retains lastRead.win even with DOM active');
   const sidekickSrc = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
   assert.match(sidekickSrc, /async function refreshCursorContext\(\) \{\s*const seq = \+\+cursorSeq;\s*lastCursorContext = '';/, 'Live/Classic refresh clears stale cursor context synchronously');
-  assert.match(sidekickSrc, /makeBrain: async \(emit\) => \{[\s\S]{0,400}await refreshCursorContext\(\);/, 'Live session open awaits fresh cursor context');
+  // The lead's Live open path adds a few pre-connect steps between these two lines, so allow a wider window while
+  // still asserting the call happens inside the brain construction, before the socket opens.
+  assert.match(sidekickSrc, /makeBrain: async \(emit\) => \{[\s\S]{0,1200}await refreshCursorContext\(\);/, 'Live session open awaits fresh cursor context');
   bridge.close();
   process.env.JARVIS_HANDS = prevHands;
 }
 console.log('mixed-DPI, allow-cache, freshness and operator tools tests: passed');
+
+// ---- Track 4.2: a browser form write succeeds only with the bridge's verified read-back ----
+{
+  const writeBridge = (result, calls = []) => ({ mode: 'extension', act: async (params) => { calls.push(params); return result; } });
+  const writeSom = (mark) => ({ list: () => [mark], find: (id) => Number(id) === mark.id ? mark : null, dom: () => ({ title: 'Chrome', url: 'https://example.org/' }), turn: 0, refresh: async () => [mark] });
+  const writeTool = (mark, bridge, extra = {}) => createTools({
+    allowActions: () => true, ui: () => {}, ask: async () => 'yes', openUrl: async () => {}, onCommitments: async () => {},
+    showList: () => {}, fmtWhen: String, commitmentsText: () => '', userName: 'Test', workdir: TMP,
+    skipAllow: () => true, som: writeSom(mark), browserBridge: bridge, decision: null, ...extra,
+  }).tools.find((t) => t.name === 'act_on_mark');
+  const fieldMark = (extra = {}) => ({ id: 9, role: 'textbox', label: 'Search', bounds: [20, 30, 200, 30], source: 'dom', selector: '#search', url: 'https://example.org/', turn: 0, ...extra });
+  const verifiedWrite = () => ({ ok: true, verified: true, noChange: false, readback: 'hello', mutationCount: 0, diff: { urlChanged: false, titleChanged: false, focusChanged: false, addedDialogs: 0, mutationCount: 0, noChange: true } });
+  const failedWrite = () => ({ ok: false, verified: false, noChange: true, readback: 'old', mutationCount: 0, diff: { urlChanged: false, titleChanged: false, focusChanged: false, addedDialogs: 0, mutationCount: 0, noChange: true } });
+  {
+    const calls = [];
+    const out = await writeTool(fieldMark(), writeBridge(verifiedWrite(), calls)).execute({ id: 9, do: 'fill', text: 'hello' });
+    assert.match(out, /Filled mark 9/);
+    assert.match(out, /Method: extension; Verified: readback "hello"/, 'the verified read-back is the evidence');
+    assert.deepEqual(calls[0], { action: 'fill', selector: '#search', target: 'current', text: 'hello' }, 'selector is authoritative');
+    assert.equal('id' in calls[0], false, 'the SoM number is never sent as the bridge id');
+  }
+  {
+    const calls = [];
+    const out = await writeTool(fieldMark(), writeBridge(verifiedWrite(), calls)).execute({ id: 9, do: 'type', text: 'hello' });
+    assert.match(out, /Typed mark 9/);
+    assert.equal(calls[0].action, 'type');
+  }
+  {
+    const calls = [];
+    const out = await writeTool(fieldMark(), writeBridge(verifiedWrite(), calls)).execute({ id: 9, do: 'append', text: ' more' });
+    assert.match(out, /Appended mark 9/);
+    assert.equal(calls[0].action, 'append');
+  }
+  {
+    const calls = [];
+    const out = await writeTool(fieldMark(), writeBridge({ ok: true, verified: true, noChange: false, readback: 'Blue', mutationCount: 0 }, calls)).execute({ id: 9, do: 'choose', option: 'Blue' });
+    assert.match(out, /Chose mark 9/);
+    assert.match(out, /Verified: readback "Blue"/);
+    assert.equal(calls[0].text, 'Blue');
+  }
+  {
+    // type/append need the text they are supposed to write.
+    await assert.rejects(writeTool(fieldMark(), writeBridge(verifiedWrite())).execute({ id: 9, do: 'append' }), /needs the text/);
+  }
+  {
+    // A failed DOM write with no native field id is an explicit, honest error (SELF-HEAL sees it).
+    await assert.rejects(writeTool(fieldMark(), writeBridge(failedWrite())).execute({ id: 9, do: 'type', text: 'hi' }), /ERROR: Write did not change target field content/);
+  }
+  {
+    // A failed DOM write falls back to the app's field (UIA id) and says the browser write did not land.
+    fs.rmSync(actsLog, { force: true });
+    const out = await writeTool(fieldMark({ uiaId: 3 }), writeBridge(failedWrite())).execute({ id: 9, do: 'type', text: 'hi' });
+    assert.match(out, /Method: uia/);
+    assert.match(out, /browser write did not change the field; typed through the app/);
+    assert.deepEqual(acts()[0].steps[0], { do: 'type', id: 3, text: 'hi' });
+  }
+  {
+    // An older transport result (ok with a positive diff, no verified flag) stays on the browser path.
+    fs.rmSync(actsLog, { force: true });
+    const legacy = { mode: 'extension', act: async () => ({ ok: true, diff: { urlChanged: false, titleChanged: false, focusChanged: false, addedDialogs: 0, mutationCount: 1, noChange: false } }) };
+    const out = await writeTool(fieldMark({ uiaId: 3 }), legacy).execute({ id: 9, do: 'fill', text: 'hello' });
+    assert.match(out, /Filled mark 9/);
+    assert.equal(acts().length, 0, 'a legacy ok result is not sent through the native path');
+  }
+  console.log('browser write verification tests: passed');
+}
+
+// ---- Track 5.3.3: after an actual Allow popup the target window is re-focused before native input ----
+{
+  fs.writeFileSync(handsCallsLog, '');
+  fs.rmSync(actsLog, { force: true });
+  const asking = harness({ answer: 'yes', decision: decisionOf(layer({ injection: no(0.9), destructive: yes(0.9), exfiltration: no(0.9) })) });
+  await asking.tool('read_window').execute({ target: 'front' });
+  const out = await asking.tool('act_on_mark').execute({ id: 3, do: 'fill', text: 'hello' });
+  assert.match(out, /Filled mark 3/);
+  assert.ok(asking.asked.some((q) => /Go ahead/.test(q)), 'the safety gate really asked');
+  const all = fs.readFileSync(handsCallsLog, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+  const focusAt = all.findIndex((a) => a[0] === 'focus');
+  const actAt = all.findIndex((a) => a[0] === 'act');
+  assert.ok(focusAt >= 0 && actAt > focusAt, 'focus restore runs after the popup and before the keystrokes');
+  assert.deepEqual(all[focusAt].slice(1), ['window:7'], 'the window read for this request is re-focused');
+  // No popup, no focus steal: a quiet action does not call focus.
+  fs.writeFileSync(handsCallsLog, '');
+  const quiet = harness({ answer: 'yes', decision: decisionOf(layer({ injection: no(0.9), destructive: no(0.9), exfiltration: no(0.9) })) });
+  await quiet.tool('act_on_mark').execute({ id: 3, do: 'fill', text: 'hello' });
+  const quietCalls = fs.readFileSync(handsCallsLog, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+  assert.equal(quietCalls.some((a) => a[0] === 'focus'), false, 'a quiet action never steals focus');
+  console.log('focus restore after Allow tests: passed');
+}
