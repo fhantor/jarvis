@@ -53,16 +53,11 @@ export function createCortexPerception({
 
   async function collectMarks(activeWindow) {
     if (marksCache && Date.now() - marksCache.at < 2000 && marksCache.window === activeWindow) return marksCache.marks;
-    const browser = /(?:brave|chrome|chromium|edge|firefox)/i.test(activeWindow);
     let refreshed = [];
-    if (browser && typeof browserBridge?.interactive === 'function') {
-      const page = await browserBridge.interactive();
-      refreshed = Array.isArray(page?.elements) ? page.elements : [];
-    }
-    if (!refreshed.length && typeof guiMarks?.refresh === 'function') {
+    if (typeof guiMarks?.refresh === 'function') {
       refreshed = await guiMarks.refresh({ turn: 0, controls: [], ocr: [], domMon: null, timeoutMs: 250 });
     }
-    if (!refreshed.length && !browser && typeof browserBridge?.interactive === 'function') {
+    if (!refreshed.length && typeof browserBridge?.interactive === 'function') {
       const page = await browserBridge.interactive();
       refreshed = Array.isArray(page?.elements) ? page.elements : [];
     }

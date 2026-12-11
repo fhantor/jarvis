@@ -43,6 +43,9 @@ const tool = (name, execute, parameters = z.object({})) => ({ name, description:
   assert.equal((await classifyTurnIntent({ utterance: 'ঠিক আছে, এবার লক খুলে করে ফেলো' })).nextWorkingMode, 'auto');
   assert.equal((await classifyTurnIntent({ utterance: 'এখন এই ফাইলটা লিখো', workingMode: 'brainstorm_locked' })).intent, 'DISCUSS');
   assert.equal((await classifyTurnIntent({ utterance: "Don't do it" })).intent, 'DISCUSS');
+  assert.equal((await classifyTurnIntent({ utterance: 'Stop doing that' })).intent, 'DISCUSS');
+  assert.equal((await classifyTurnIntent({ utterance: 'Cancel the coding task' })).intent, 'EXECUTE');
+  assert.equal((await classifyTurnIntent({ utterance: 'Stop the focus timer' })).intent, 'EXECUTE');
   assert.notEqual((await classifyTurnIntent({ utterance: 'Should we do it this way?' })).intent, 'EXECUTE');
   assert.equal((await classifyTurnIntent({ utterance: 'Explain how to fix this bug' })).intent, 'ADVISE');
   assert.equal((await classifyTurnIntent({ utterance: 'Why did npm run fail?' })).intent, 'ADVISE');
@@ -308,10 +311,16 @@ function tmpRoot() { return root; }
   assert.equal(secretPacket.image, null);
   assert.match(secretPacket.text, /sensitive credential screen/);
 
-  let windowTitle = 'First tab', browserCalls = 0, staleCalls = 0;
+  let windowTitle = 'First tab', browserCalls = 0, refreshCalls = 0, staleCalls = 0;
   const scoped = createCortexPerception({
     frontData: async () => ({ app: 'Brave', title: windowTitle, url: 'https://example.com' }),
-    guiMarks: { list: () => { staleCalls++; return [{ id: 'stale', role: 'button', label: 'stale mark', source: 'uia' }]; } },
+    guiMarks: {
+      refresh: async () => {
+        refreshCalls++;
+        return [{ id: `${windowTitle}-mark`, role: 'button', label: windowTitle, source: 'dom', bounds: [1, 2, 3, 4], state: { focused: false } }];
+      },
+      list: () => { staleCalls++; return [{ id: 'stale', role: 'button', label: 'stale mark', source: 'uia' }]; },
+    },
     browserBridge: { interactive: async () => {
       browserCalls++;
       return { elements: [{ id: `${windowTitle}-mark`, role: 'button', label: windowTitle, source: 'dom', bounds: [1, 2, 3, 4], state: { focused: false } }] };
@@ -323,11 +332,12 @@ function tmpRoot() { return root; }
   const sameMarks = await scoped.capturePerception({ needScreen: false });
   assert.match(firstMarks.text, /\[#First tab-mark\]/);
   assert.match(sameMarks.text, /\[#First tab-mark\]/);
-  assert.equal(browserCalls, 1, 'same active window reuses the two-second marks cache');
+  assert.equal(refreshCalls, 1, 'same active window reuses the two-second marks cache');
   windowTitle = 'Second tab';
   const changedMarks = await scoped.capturePerception({ needScreen: false });
   assert.match(changedMarks.text, /\[#Second tab-mark\]/);
-  assert.equal(browserCalls, 2, 'active-window changes force a fresh mark collection');
+  assert.equal(refreshCalls, 2, 'active-window changes force a fresh mark collection');
+  assert.equal(browserCalls, 0, 'guiMarks.refresh registers marks before direct browserBridge fallback');
   assert.equal(staleCalls, 0, 'stale guiMarks.list values are not preferred over a fresh browser snapshot');
 }
 

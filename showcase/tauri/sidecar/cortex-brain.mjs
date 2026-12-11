@@ -64,9 +64,9 @@ const MODE_UNLOCK = /(?:লক খুলে|এবার করে ফেলো|
 const EXECUTE_LOCK = /(?:execute mode on|শুধু এক্সিকিউট মোড|এক্সিকিউট লক)/i;
 const HYPOTHETICAL = /(?:এভাবেও|যদি\s+.*\s+করি|কেমন হবে|what if|could we|should i|মনে হয়)/i;
 const ADVISE = /(?:ব্যাখ্যা|কেন\b|কী হয়েছে|কি হয়েছে|how does|why\b|explain|diagnos|দেখো তো|check whether)/i;
-const DIRECT = /(?:^|\s)(?:open|click|go|run|fix|edit|write|send|delete|create|start|stop|করো|খুলে|চালাও|ঠিক করো|লিখো|বানাও)(?:\s|$|[।.!?])/i;
+const DIRECT = /(?:^|\s)(?:open|click|go|run|fix|edit|write|send|delete|create|start|stop|cancel|করো|খুলে|চালাও|ঠিক করো|লিখো|বানাও)(?:\s|$|[।.!?])/i;
 const DESTRUCTIVE = /(?:delete|remove|erase|overwrite|send|pay|format|uninstall|rm\s+-rf|মুছে|ডিলিট|পাঠাও|পেমেন্ট)/i;
-const NEGATION_GUARD = /\b(?:don't|do not|dont|never|stop|cancel)\b|(?:করিস না|করবেন না|কোরো না|না করে|এখন না)/i;
+const NEGATION_GUARD = /\b(?:don't|do not|dont|never|stop\s+(?:doing|editing|clicking|running|it|that))\b|(?:করিস না|করবেন না|কোরো না|না করে|এখন না)/i;
 const QUESTION_OR_EXPLAIN = /^(?:why|how|what|should|could|would|can you explain|explain)\b|(?:কেন|কীভাবে|কিভাবে|ব্যাখ্যা|বুঝিয়ে দাও|কি করা উচিত|কী করা উচিত)/i;
 const SAFE_READ_ONLY = /(?:check|inspect|read|show|explain|diagnose|দেখো|দেখাও|বলো)/i;
 
