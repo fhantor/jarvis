@@ -274,8 +274,8 @@ function fakeTransport() {
   assert.match(side, /effort:\s*null,\s*reconnectOnEffort:\s*false,\s*suppressMidCallContext:\s*true/);
   assert.match(side, /LIVE_CORE_TOOLS\s*=\s*new Set/);
   assert.match(side, /toolFilter:\s*\(t\)\s*=>\s*LIVE_CORE_TOOLS\.has\(t\.name\)/);
-  assert.match(side, /hands\('capture',\s*file,\s*'screen',\s*'768'\)/);
-  assert.match(side, /intervalMs:\s*0/);
+  assert.match(side, /hands\('capture',\s*file,\s*'screen',\s*'1024'\)/);
+  assert.match(side, /intervalMs:\s*4500/);
   assert.match(side, /announceLive:\s*\(note\)\s*=>\s*liveCall\.news\(note\)/);
   assert.match(side, /syncFrontContext\(\)/);
   assert.match(side, /anim:\s*\(name,\s*args\)\s*=>\s*anim\(name,\s*args\)/);

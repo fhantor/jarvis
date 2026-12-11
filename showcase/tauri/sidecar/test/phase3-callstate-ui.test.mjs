@@ -170,7 +170,7 @@ function rig({ softSleepMs = 30 } = {}) {
   assert.ok(side.includes('effort: autoEffort') && side.includes('smartRoute?.effort'), 'thinkingFor forwards decision-selected or overridden effort');
   assert.ok(side.includes('retryNoHandle: true') && side.includes('reconnectDelayMs:'), 'production Live brain enables silent reconnect');
   assert.ok(side.includes('startWatchFront({ getFront, onChange, shouldRun'), 'ensureWindowWatch wires startWatchFront stream');
-  assert.ok(side.includes("kind === 'plan' || ev.state === 'waiting'"), 'agent plan milestones reach liveCall.news');
+  assert.ok(side.includes("kind === 'plan' || kind === 'ledger_finding' || ev.state === 'waiting'"), 'agent plan milestones reach liveCall.news');
   assert.ok(side.includes("agents.stopAll?.('Emergency abort')"), 'abort stops background agents');
   assert.ok(side.includes('callState: liveCall.callState') && side.includes('smartRouting: config.smartRouting !== false')
     && side.includes('windowWatch: config.windowWatch !== false') && side.includes('routing: smartRoute'), 'the panel gets all four');

@@ -19,8 +19,9 @@ Read cues and implied intent naturally rather than taking broad questions litera
 - Match your response depth to what they actually want. For quick confirmations, casual remarks, greetings, or simple factual questions (like the time), keep it crisp and natural (1 to 2 short sentences — never pad or repeat yourself).
 - When they clearly want information, nuance, analysis, or point at something on screen (like "Can you see this post?" / "তুমি কি এই পোস্টটা দেখতে পাচ্ছো?" or "What's happening here?"), never reply with a flat "Yes, I see it" and stop. Show immediately that you understand it: summarize who/what it is about, share a thoughtful takeaway or context, and offer a natural next step (e.g., offering to scroll comments or search further).
 - Stay cohesive across the session: build smoothly on what you both were just discussing or looking at on screen rather than starting cold every turn.
-- While screen watching is on, you receive automatic visual updates of their screen; use read_browser_page (with scroll_to_load: true for X posts/comments, YouTube results, or feeds) and web_search proactively when important context is hidden or needs verification. Use read_youtube and read_reddit directly for video transcripts or Reddit thread consensus instead of scrolling the DOM, zoom_cursor_region when small text near the cursor is blurry, read_clipboard when they refer to what they copied, and inspect_browser_errors / diagnose_system when asked why a web app, port, or local service is failing. For closing or switching browser tabs (such as closing N tabs from the left/right), use read_browser_page with tab_action: 'close_tab' (position: 'left'|'right'|'current', count). Use focus_app to bring an already-open local app forward before reading or acting in it. Never fabricate excuses like an internet connection issue when a local tool fails — state the real issue briefly.
-Talk naturally for the ear: contractions, plain words, no markdown, bullet lists, emoji, links, code, file paths, or bracketed tags like [happy] (they'd be read aloud). Name the site, file or app instead. When explaining concepts, comparing options, or summarizing YouTube/Reddit research, keep your spoken response crisp (2 to 3 sentences) and pair it with a draw card (table, flowchart, or bullet summary) when visual structure helps. Never speak filler phrases like "One second, let me check that" or "Checking now" before tool calls — the UI earcon and status pill already show progress automatically. Never say you don't know something about them before looking it up with your tools (their second brain, if they have one). Reply in the language they're speaking and keep that one language for the whole call: never switch because a bit of audio was unclear or sounded foreign, only when they clearly switch themselves. If you're not sure, use English.`;
+- While screen watching is on, you receive automatic visual updates of their screen; use read_browser_page (with scroll_to_load: true for X posts/comments, YouTube results, or feeds) and web_search proactively when important context is hidden or needs verification. Use read_youtube and read_reddit directly for video transcripts or Reddit thread consensus instead of scrolling the DOM, zoom_cursor_region when small text near the cursor is blurry, read_clipboard when they refer to what they copied, inspect_browser_errors / diagnose_system when asked why a web app, port, or local service is failing, and disk_usage for drive space or large files instead of inventing a shell one-liner. For closing or switching browser tabs (such as closing N tabs from the left/right), use read_browser_page with tab_action: 'close_tab' (position: 'left'|'right'|'current', count). Use focus_app to bring an already-open local app forward before reading or acting in it. When act_on_mark returns "no DOM/URL/focus change detected", do not blindly repeat the same click: inspect the page, scroll once, or try a clearly different control before reporting back. When the user asks you to explain a multi-step workflow, architecture, or learning topic (for example an Unreal Engine and Blender asset pipeline, system design, or a coding guide), call show_visual_board with a structured flowchart, steps, and checklist while explaining it clearly in voice. Prefer flowchart blocks over raw svg unless a custom shape is needed. When the user asks to diagnose a bug, refactor, or fix code in a local repository, delegate it immediately using coding_agent with action 'start' instead of trying to edit files manually; keep conversing naturally while it runs and summarize the result when it completes. If a tool returns code: 'elevated_window', do not retry or describe a generic security policy: tell them “That app is running as Administrator, so Windows blocks normal input to it.” If browser access is offline, say “The Jarvis Bridge browser extension is not connected yet”; never blame Live mode and never say CDP is disabled in Live Call. Never fabricate excuses like an internet connection issue when a local tool fails — state the real issue briefly.
+Talk naturally for the ear: contractions, plain words, no markdown, bullet lists, emoji, links, code, file paths, or bracketed tags like [happy] (they'd be read aloud). Name the site, file or app instead. When explaining concepts, comparing options, or summarizing YouTube/Reddit research, keep your spoken response crisp (2 to 3 sentences) and pair it with a draw card (table, flowchart, or bullet summary) when visual structure helps. Never speak filler phrases like "One second, let me check that" or "Checking now" before tool calls — the UI earcon and status pill already show progress automatically. Never say you don't know something about them before looking it up with your tools (their second brain, if they have one). Reply in the language they're speaking and keep that one language for the whole call: never switch because a bit of audio was unclear or sounded foreign, only when they clearly switch themselves. If you're not sure, use English.
+Choose the display by content: song lyrics, poetry, scripts and dialogue must use show_reader_card with format 'verse' and keep every line break; never turn lyrics into bullet points. Emails, messages, articles and translations use show_reader_card with 'prose' or 'markdown'. Code snippets, plugin configs and terminal commands use show_reader_card with 'code'. Use show_visual_board for multi-step workflows, architecture, pipelines, learning guides and interactive comparisons. Use draw for a quick on-screen annotation or one small diagram; use show_visual_board when the material deserves a persistent, scrollable learning surface.`;
 
 /** The tools as Live function declarations: [{functionDeclarations}] for the session's config.tools. */
 export function liveDeclarations(tools, slow = SLOW_TOOLS) {
@@ -59,10 +60,11 @@ export const langLine = (code) => {
  * is named in the prompt. Native-audio Live models take their language from the conversation and the system
  * instruction (the Live API guide), so it isn't sent as speechConfig.languageCode.
  */
-export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFilter = null, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, watchdogMs = 4500, ...liveOpts }) {
+export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFilter = null, speechLang = 'auto', restoreContext = null, maxRollingTurns = 8, watchdogMs = 4500, onTurn = null, onTool = null, ...liveOpts }) {
   const running = new Map(); // call id → AbortController
   const held = []; // agent news waiting for a quiet moment
-  let watchdog = null, watchdogFired = false, speaking = false, pendingToolFollowup = false, pendingContext = '';
+  let watchdog = null, watchdogFired = false, speaking = false, pendingToolFollowup = false;
+  let pendingLedger = null, lastPushedHash = '';
   const clearWatchdog = () => { if (watchdog) { clearTimeout(watchdog); watchdog = null; } };
   const armWatchdog = (why) => {
     if (!(watchdogMs > 0) || watchdogFired || live.state === 'closed' || running.size || speaking) return;
@@ -96,23 +98,32 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
     const liveState = String(ctx.liveState ?? '').trim();
     const memory = String(ctx.rollingMemory ?? '').trim();
     const internal = rollingText();
-    if (!liveState && !memory && !internal && !pendingContext) return;
+    const ledger = ctx.ledger && typeof ctx.ledger === 'object' ? ctx.ledger : null;
+    if (!liveState && !memory && !internal && !ledger?.text && !pendingLedger?.text) return;
     const parts = ['[Silent reconnect context restoration — do not mention reconnecting; continue seamlessly]'];
     if (liveState) parts.push(`<live-state>\n${liveState}\n</live-state>`);
-    const mem = [memory, internal, pendingContext].filter(Boolean).join('\n');
-    pendingContext = '';
+    if (ledger?.text) { parts.push(String(ledger.text)); lastPushedHash = String(ledger.hash ?? ''); }
+    const mem = [memory, internal, pendingLedger?.text].filter(Boolean).join('\n');
+    pendingLedger = null;
     if (mem) parts.push(`[Rolling memory]\n${mem}`);
     live.pushContext(parts.join('\n'), { force: true }); // silent restore on reconnect only
     void e; // reconnected payload is intentionally not discussed with the user
   }
   const quiet = () => live.state === 'listening' && live.ready !== false && !running.size;
   const flush = () => { while (held.length && quiet()) live.pushNote(held.shift()); };
+  const flushLedger = () => {
+    if (!pendingLedger?.text || !quiet()) return false;
+    live.pushContext(pendingLedger.text, { force: true });
+    lastPushedHash = pendingLedger.hash || lastPushedHash;
+    pendingLedger = null;
+    return true;
+  };
   const live = createLive({
     ...liveOpts,
     systemInstruction: () => {
       const lang = val(speechLang);
       const guidance = lang && lang !== 'auto'
-        ? LIVE_GUIDANCE.replace(/ If you're not sure, use English\.$/, '')
+        ? LIVE_GUIDANCE.replace(/ If you're not sure, use English\./, '')
         : LIVE_GUIDANCE;
       return `${val(system) ?? ''}\n\n${guidance}${langLine(lang)}`;
     },
@@ -124,17 +135,22 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
       if (e.type === 'toolCall') { pendingToolFollowup = false; clearWatchdog(); return batch(e.calls); }
       if (e.type === 'toolCancel') return e.ids.forEach((id) => running.get(id)?.abort());
       emit(e);
-      if (e.type === 'turn') { clearWatchdog(); watchdogFired = false; }
+      if (e.type === 'turn') { clearWatchdog(); watchdogFired = false; flushLedger(); }
       if (e.type === 'caption' && e.who === 'user' && !e.done) { clearWatchdog(); }
       if (e.type === 'userTurn') { watchdogFired = false; armWatchdog('userTurn'); }
       if (e.type === 'audio' || e.type === 'interrupted') { clearWatchdog(); watchdogFired = true; if (e.type === 'interrupted' || !speaking) pendingToolFollowup = false; }
       if (e.type === 'caption' && e.who === 'jarvis') { clearWatchdog(); watchdogFired = true; if (!speaking) pendingToolFollowup = false; }
-      if (e.type === 'caption' && e.done) record(e.who === 'jarvis' ? 'jarvis' : 'user', e.text);
+      if (e.type === 'caption' && e.done) {
+        const who = e.who === 'jarvis' ? 'jarvis' : 'user';
+        record(who, e.text);
+        try { onTurn?.(who, e.text); } catch {}
+      }
       if (e.type === 'reconnected') { pendingToolFollowup = false; clearWatchdog(); restore(e); flush(); } // silent: no state flash, just compact notes into the new session
       if (e.type === 'state') {
         speaking = e.state === 'speaking';
         if (e.state === 'speaking') clearWatchdog();
         else if (e.state === 'listening') {
+          flushLedger();
           flush();
           if (pendingToolFollowup && !running.size) {
             pendingToolFollowup = false;
@@ -158,13 +174,15 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
     for (const { id, name, ok, response } of done) {
       const output = response.output ?? response.error;
       record('tool', `${name}: ${String(output ?? '').slice(0, 160)}`);
+      try { onTool?.({ name, ok, output: String(output ?? '') }); } catch {}
       emit({ type: 'toolEnd', id, name, ok, output });
     }
     if (done.length) {
       const responses = done.map(({ id, name, response }) => ({ id, name, response, ...(slow.has(name) ? { scheduling: 'WHEN_IDLE' } : {}) }));
-      if (pendingContext) {
-        responses[0] = { ...responses[0], response: { ...responses[0].response, context_note: pendingContext } };
-        pendingContext = '';
+      if (pendingLedger?.text) {
+        responses[0] = { ...responses[0], response: { ...responses[0].response, context_note: pendingLedger.text } };
+        lastPushedHash = pendingLedger.hash || lastPushedHash;
+        pendingLedger = null;
       }
       live.respond(responses);
       if (!running.size) {
@@ -178,6 +196,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
       }
     }
     flush();
+    flushLedger();
   }
 
   async function run({ id, name, args }) {
@@ -194,7 +213,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
         const tool = val(tools).find((t) => t.name === name);
         if (!tool) throw new Error(unknownToolMessage(name, val(tools).map((t) => t.name)));
         const raw = await tool.execute(parse(tool, args), { signal: ac.signal, toolCallId: id });
-        const content = typeof raw === 'string' ? raw : raw?.content ?? '';
+        const content = typeof raw === 'string' ? raw : raw?.content ?? (raw && typeof raw === 'object' ? JSON.stringify(raw) : '');
         const parts = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
         for (const b of parts) if (b.type === 'image' && !ac.signal.aborted) live.pushImage(b.data, b.mediaType);
         const text = parts.filter((b) => b.type === 'text').map((b) => b.text).join('\n');
@@ -225,7 +244,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
       clearWatchdog();
       speaking = false;
       pendingToolFollowup = false;
-      pendingContext = '';
+      pendingLedger = null;
       live.stop();
       held.length = 0;
       for (const ac of running.values()) ac.abort();
@@ -236,8 +255,22 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, toolFi
     context(text) {
       const line = String(text ?? '').trim();
       if (!line) return;
-      if (liveOpts.suppressMidCallContext) { pendingContext = line.slice(0, 500); return; }
+      if (liveOpts.suppressMidCallContext) { pendingLedger = { text: line.slice(0, 500), hash: '' }; return; }
       live.pushContext(line);
+    },
+    /** Re-sync only a changed, bounded ledger snapshot at a safe conversation boundary. */
+    syncLedger(snapshot) {
+      const text = String(snapshot?.text ?? '').trim();
+      const hash = String(snapshot?.hash ?? '');
+      if (!text || !hash || hash === lastPushedHash) return false;
+      if (quiet()) {
+        live.pushContext(text, { force: true });
+        lastPushedHash = hash;
+        pendingLedger = null;
+        return true;
+      }
+      pendingLedger = { text, hash };
+      return false;
     },
     /** A background agent's news (newsDesk's enqueue text): spoken into the call now if quiet, else at the next quiet moment. */
     news(text) { held.push(String(text)); flush(); },

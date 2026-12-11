@@ -21,10 +21,11 @@ const returnsOf = (a) => (RETURNS.includes(a?.returns) ? a.returns : DEFAULT_RET
 // the exception: a long task in other apps, handed over from a Live call, with the chat's own screen tools (their
 // allowActions and Allow prompts come with them, through agentrun.mjs) and nothing else.
 const WORK_TOOLS = ['read_file', 'list_files', 'search_files', 'write_file', 'run_command', 'web_search', 'web_fetch', 'read_youtube', 'read_reddit', 'diagnose_system', 'rollback_fix'];
-export const OPERATOR_TOOLS = ['take_screenshot', 'list_windows', 'read_window', 'act_in_app', 'open', 'focus_app', 'read_browser_page', 'list_marks', 'act_on_mark', 'context_at_cursor', 'inspect_browser_errors', 'zoom_cursor_region', 'diagnose_system'];
+export const OPERATOR_TOOLS = ['take_screenshot', 'list_windows', 'read_window', 'act_in_app', 'open', 'focus_app', 'read_browser_page', 'list_marks', 'act_on_mark', 'context_at_cursor', 'inspect_browser_errors', 'zoom_cursor_region', 'diagnose_system', 'disk_usage', 'web_search', 'web_fetch', 'read_youtube', 'read_reddit', 'read_file', 'pin_session_note'];
 export const TYPE_TOOLS = { maker: WORK_TOOLS, researcher: WORK_TOOLS, organizer: WORK_TOOLS, operator: OPERATOR_TOOLS };
 export const SCREEN_TOOLS = ['take_screenshot', 'list_windows', 'read_window', 'act_in_app', 'draw', 'open', 'see_photo',
   'remember_commitment', 'update_commitment', 'forget_fact', 'plan_steps', 'show_list', 'list_commitments', 'about_jarvis'];
+const EXT_BRIDGE_METHODS = new Set(['available', 'listTabs', 'readPage', 'interactive', 'act', 'switchTab', 'closeTab', 'openUrl']);
 /** The tools an agent of this type gets, from the full set createTools made. */
 export const toolsFor = (type, all) => all.filter((t) => (TYPE_TOOLS[type] ?? []).includes(t.name) && (type === 'operator' || !SCREEN_TOOLS.includes(t.name)));
 
@@ -221,7 +222,7 @@ export function agentSystem(type, { dir, userName = 'the user', deliverTo = null
     researcher: answer
       ? 'You find things out. Search the web and read pages, then finish with the answer in report: the answer first, then the key points, then the sources as links. Keep it short and specific. The outcome you finish with is the one-line answer itself.'
       : 'You find things out. Search the web and read pages, then write the answer to files/notes.md: the answer first, then the key points, then the sources as links. Keep it short and specific. The outcome you finish with is the one-line answer itself.',
-    operator: `You work other apps on ${userName}'s screen for them: the task in the brief, start to finish, with read_window, act_in_app, open and take_screenshot. Look before you act (read_window or take_screenshot), and take_screenshot after each step to check it really happened before the next one. Nothing changed? Don't repeat the step: look at what's actually on screen and try a different one (open the menu or control first, scroll the panel the item is in, pick another button). Never submit payments, send messages or delete things unless the brief clearly asks for exactly that. If you're stuck after a few different tries, stop and say what's in the way in report.`,
+    operator: `You are one unified desktop operator for ${userName}. Follow Observe -> Ground -> one action -> Verify. Research first when configuration steps are unknown: use web_search, web_fetch, read_youtube or read_reddit, read relevant local documentation with read_file, then pin the key finding with pin_session_note. Read the target with read_window/list_marks, or take an annotated screenshot with list_marks({annotated:true}) when a control is icon-only or an Electron menu hides its label. Use act_on_mark by number for visually grounded controls. Take exactly one navigation step at a time and verify the screen changed before the next step; never blindly chain speculative clicks. If an action returns elevated_window, tell ${userName} it needs Administrator access and stop that path instead of retrying. Nothing changed? Do not repeat it; ground the control again and try one different route. Never submit payments, send messages or delete things unless the brief clearly asks for exactly that. If stuck after a few different attempts, stop and state what is blocking in report.`,
     organizer: `You tidy files and folders. Look first, then write every move or rename you plan to work/plan.md, then do the whole batch in one run_command (one mv -n per line), so ${userName} gives one yes for all of it. Never delete anything: put duplicates and junk in a folder named "To check" instead. ${answer ? 'Your report says what moved where; place is the folder you tidied.' : 'Write what you did to files/changes.md.'}`,
   }[type] ?? '';
   const mode = answer
@@ -252,7 +253,8 @@ const exists = (p) => fs.promises.stat(p).then(() => true, () => false);
 /**
  * deps: fork (node:child_process's), ui (to the overlay), root (~/Jarvis), userName, runner (agentrun.mjs),
  * config: { model() → what to run on, creds(model) → { apiKey, accountId }, allowActions(), image() → this request's
- * snap or null, open(path), reveal(path) }, safety: { checkRead, checkWrite, checkOpen } from safety.mjs, home.
+ * snap or null, open(path), reveal(path), extBridge → the sidecar's local extension hub }, safety: { checkRead,
+ * checkWrite, checkOpen } from safety.mjs, home.
  */
 export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now(), onProgress = () => {} }) {
   const dirOf = path.join(root, 'Agents'), launchAt = now();
@@ -399,9 +401,33 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
   function onMessage(a, p, m) {
     if (!m || typeof m !== 'object') return;
     p.beat = now();
+    if (m.type === 'ext_bridge_rpc') {
+      const reqId = String(m.reqId ?? '');
+      const method = String(m.method ?? '');
+      const params = m.params && typeof m.params === 'object' ? m.params : {};
+      const reply = (ok, value) => {
+        if (!reqId || !p.child.connected) return;
+        try { p.child.send({ type: 'ext_bridge_res', reqId, ok, ...(ok ? { result: value } : { error: String(value?.message ?? value).slice(0, 300), code: value?.code ?? null }) }); } catch {}
+      };
+      let task;
+      if (!config.extBridge || !EXT_BRIDGE_METHODS.has(method)) {
+        task = Promise.reject(Object.assign(new Error(!config.extBridge ? 'Jarvis Bridge hub is unavailable' : `Unsupported bridge method ${method}`), { code: 'offline' }));
+      } else {
+        task = Promise.resolve().then(() => method === 'available'
+          ? config.extBridge.available()
+          : config.extBridge.call(method, params, { browserHint: params?.browserHint ?? '' }));
+      }
+      task.then((value) => reply(true, value), (error) => reply(false, error));
+      return;
+    }
+    if (m.type === 'ledger_finding') {
+      const detail = String(m.text ?? '').slice(0, 280);
+      onProgress({ id: a.id, title: a.title, type: a.type, state: a.state, kind: 'ledger_finding', ledgerKind: m.kind ?? 'finding', detail });
+      return;
+    }
     if (m.t === 'tick') p.event = now();
     else if (m.t === 'tool') { p.event = now(); a.tool = GLYPH[m.name] ?? null; update(a); }
-    else if (m.t === 'ui' && m.m?.kind === 'hands') ui(m.m); // an operator acting: clicks go through the overlay
+    else if (m.t === 'ui' && (m.m?.kind === 'hands' || m.m?.kind === 'ghost_cursor' || m.m?.kind === 'highlight_target')) ui(m.m); // operator cursor/action feedback
     else if (m.t === 'turn') {
       p.event = now(); a.turns++; a.tokens.in += m.usage?.in ?? 0; a.tokens.out += m.usage?.out ?? 0;
       if (a.turns > LIMITS.turns) stop(a.id, { state: 'failed', reason: `Used all its ${LIMITS.turns} turns` });
@@ -421,7 +447,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       }
       const detail = m.detail ?? a.step ?? '';
       ui({ kind: 'agents', e: { type: 'progress', agent: pub(a), detail } });
-      onProgress({ id: a.id, title: a.title, type: a.type, state: a.state, step: a.step, tool: a.tool, kind: m.kind ?? 'progress', detail });
+      onProgress({ id: a.id, title: a.title, type: a.type, state: a.state, step: a.step, tool: a.tool, kind: m.kind ?? 'progress', ledgerKind: m.ledgerKind, detail });
     }
     else if (m.t === 'steered') {
       p.event = now();
@@ -619,6 +645,10 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     tools, loaded, check, stop, cancel, answer, openFile, openFolder, dismiss, steer, report,
     start, get: (id) => agents.get(String(id)), list: () => [...agents.values()],
     running: () => running().length,
+    yieldOperator: (reason = 'User moved mouse — paused action.') => {
+      const a = running().find((x) => x.type === 'operator');
+      return a ? stop(a.id, { state: 'stopped', reason }) : false;
+    },
     news: () => agentNews([...agents.values()], { launchAt }),
     markTold: (ids) => { for (const id of ids ?? []) { const a = agents.get(String(id)); if (a && a.told === false) { a.told = true; saveState(a); } } },
     liveText: () => liveAgentsText([...agents.values()], { now: now(), userName }),

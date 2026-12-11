@@ -27,7 +27,7 @@ use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem,
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
 
-use sidecar::spawn_sidecar;
+use sidecar::{restart_sidecar, spawn_sidecar, stop_sidecar};
 use voice::{init_hotkeys, set_esc, set_hotkey, start_voice, stop_voice, to_voice, voice_binary};
 
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
@@ -54,7 +54,12 @@ fn panel_open_js() -> String {
     format!("window.__panelOpen&&__panelOpen({})", PANEL_FROM_BOTTOM.load(Ordering::SeqCst))
 }
 
-struct Sidecar(Mutex<Option<ChildStdin>>);
+pub(crate) struct SidecarHandle {
+    pub(crate) stdin: ChildStdin,
+    pub(crate) pid: u32,
+    pub(crate) generation: usize,
+}
+pub(crate) struct Sidecar(pub(crate) Mutex<Option<SidecarHandle>>);
 struct Roster(Mutex<Vec<String>>);
 /// The voice helper and how many times it has died on its own since it was last wanted.
 struct Voice(Mutex<Option<Child>>, AtomicUsize);
@@ -94,8 +99,8 @@ fn is_overlay(label: &str) -> bool {
 }
 
 fn to_sidecar(app: &AppHandle, msg: &Value) {
-    if let Some(stdin) = app.state::<Sidecar>().0.lock().unwrap().as_mut() {
-        let _ = writeln!(stdin, "{msg}");
+    if let Some(handle) = app.state::<Sidecar>().0.lock().unwrap().as_mut() {
+        let _ = writeln!(handle.stdin, "{msg}");
     }
 }
 
@@ -1967,8 +1972,12 @@ fn main() {
         .manage(PermGuide(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, pick_folder, esc_watch, relaunch, focus_guide, guide_aside, drag_window])
         .on_menu_event(|app, e| match e.id.as_ref() {
-            "quit" => app.exit(0),
-            "restart" => spawn_sidecar(app),
+            "quit" => {
+                sidecar::QUITTING.store(true, Ordering::SeqCst);
+                stop_sidecar(app, 1000);
+                app.exit(0);
+            }
+            "restart" => restart_sidecar(app),
             id => to_sidecar(app, &json!({ "type": "menu", "id": id })),
         })
         .setup(|app| {

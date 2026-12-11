@@ -241,7 +241,7 @@ assert.ok(!block.includes(`${path.join(notes, '_raw')}/: raw`), 'not the _raw it
   const tool = (n) => made.tools.find((t) => t.name === n);
   await assert.rejects(tool('write_file').execute({ path: path.join(evidence, 'x.md'), content: 'x' }, {}), /raw evidence in your second brain/, 'no writing in the custom raw folder');
   await assert.rejects(tool('run_command').execute({ command: `rm -rf ${evidence}` }, {}), /raw evidence/, 'no removing it');
-  assert.match(await tool('write_file').execute({ path: '_raw/x.md', content: 'x' }, {}), /Wrote/, "root's _raw isn't the raw folder here");
+  await assert.rejects(tool('write_file').execute({ path: '_raw/x.md', content: 'x' }, {}), /Blocked for safety/, 'every _raw folder is hard-blocked');
   assert.equal(checkWrite(path.join(evidence, 'a.md'), HOME, { readOnly: [use.raw] }).level, BLOCK);
 }
 // Skills from a custom agents folder, followed as the setting changes.

@@ -102,7 +102,7 @@ const c = await mgr.start({ type: 'operator', title: 'YouTube info cards', brief
 const endC = await doneC;
 const logC = fs.readFileSync(process.env.FAKE_LOG, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 assert.equal(endC.type, 'done', `${endC.agent.reason}\n${JSON.stringify(logC, null, 1)}`);
-assert.deepEqual([...logC[0].tools].sort(), ['act_in_app', 'act_on_mark', 'context_at_cursor', 'diagnose_system', 'finish', 'focus_app', 'inspect_browser_errors', 'list_marks', 'list_windows', 'open', 'plan', 'read_browser_page', 'read_window', 'take_screenshot', 'zoom_cursor_region']);
+assert.deepEqual([...logC[0].tools].sort(), ['act_in_app', 'act_on_mark', 'context_at_cursor', 'diagnose_system', 'disk_usage', 'finish', 'focus_app', 'inspect_browser_errors', 'list_marks', 'list_windows', 'open', 'pin_session_note', 'plan', 'read_browser_page', 'read_file', 'read_reddit', 'read_window', 'read_youtube', 'take_screenshot', 'web_fetch', 'web_search', 'zoom_cursor_region']);
 const acts = logC.filter((l) => l.name === 'act_in_app');
 assert.deepEqual(acts.slice(0, 4).map((l) => l.isError), [false, false, false, true], 'the fourth identical scroll is refused');
 // Regression: the operator's tools never start a new request, so one Allow on a Send used to cover every later Send in

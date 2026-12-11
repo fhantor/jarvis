@@ -217,7 +217,7 @@ else {
   await assert.rejects(send.execute({ type: 'operator', title: 'Other', brief: 'Click things.' }), /An operator is already working on the screen/, 'CP-8 a second operator is refused');
   assert.equal(children.length, 2, 'CP-8 the refused operator forked nothing');
   assert.deepEqual(toolsFor('operator', raw).map((t) => t.name).sort(), [...OPERATOR_TOOLS].filter((n) => raw.some((t) => t.name === n)).sort(), 'CP-8 operator tools');
-  assert.ok(!toolsFor('researcher', raw).some((t) => OPERATOR_TOOLS.includes(t.name) && !['open', 'diagnose_system'].includes(t.name)), 'CP-8 a researcher gets no screen-only tools');
+  assert.ok(!toolsFor('researcher', raw).some((t) => OPERATOR_TOOLS.includes(t.name) && !['open', 'diagnose_system', 'web_search', 'web_fetch', 'read_file', 'read_youtube', 'read_reddit'].includes(t.name)), 'CP-8 a researcher gets no screen-only tools');
 
   // CP-8 with actions off, send_agent is refused with the Allow message.
   allow = false;

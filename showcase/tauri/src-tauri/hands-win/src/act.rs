@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos, WindowFromPoint};
 
 fn ms(n: u64) {
     sleep(Duration::from_millis(n));
@@ -84,6 +84,47 @@ pub fn click_mon(x: f64, y: f64, mon: Option<usize>) {
     ms(40);
     send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
     ms(40);
+}
+
+/// One atomic physical click: borrow the cursor for a few milliseconds, click at a screen point, restore it.
+pub fn borrow_click(x: f64, y: f64, kind: &str) -> Value {
+    let (px, py) = pt_to_px(x, y, None);
+    let hit = unsafe { WindowFromPoint(POINT { x: px, y: py }) };
+    if !hit.0.is_null() && is_window_elevated(hit) {
+        let (app, title) = window_label(hit);
+        return json!({
+            "ok": false, "code": "elevated_window", "app": app, "title": title,
+            "message": "Target window is running as Administrator (UIPI blocks input)."
+        });
+    }
+    let mut orig = POINT::default();
+    if unsafe { GetCursorPos(&mut orig) }.is_err() {
+        return json!({ "ok": false, "error": "Could not read the current cursor position." });
+    }
+    progress(json!({ "ev": "borrow" }));
+    let _ = unsafe { SetCursorPos(px, py) };
+    ms(10);
+    match kind {
+        "right" => {
+            send(&[mouse_input(MOUSEEVENTF_RIGHTDOWN, 0)]);
+            send(&[mouse_input(MOUSEEVENTF_RIGHTUP, 0)]);
+        }
+        "double" => {
+            for _ in 0..2 {
+                send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
+                send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
+                ms(6);
+            }
+        }
+        _ => {
+            send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
+            send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
+        }
+    }
+    ms(12);
+    let _ = unsafe { SetCursorPos(orig.x, orig.y) };
+    progress(json!({ "ev": "return" }));
+    json!({ "ok": true, "borrowed": true, "x": x, "y": y, "kind": kind })
 }
 
 /// Turns the wheel at a spot on the target window's monitor: notches up (positive) or down, and right or left.
@@ -942,7 +983,7 @@ pub fn act(arg: &str) -> ! {
         crate::fail(&format!("Blocked for safety: I can point at things in {name}, but I never type or click in it. Show the user where to click instead."));
     }
     if elevated_above_me(w.pid) {
-        crate::fail(&format!("{} is running as administrator, so Windows doesn't let Jarvis type or click in it. Show the user where to click instead.", w.app));
+        crate::out(crate::win::elevated_error(&w));
     }
     let bg = std::env::var("JARVIS_BG").as_deref() != Ok("0");
     {

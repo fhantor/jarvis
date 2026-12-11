@@ -18,10 +18,11 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, SW_RESTORE, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetForegroundWindow, ShowWindow, ShowWindowAsync, GWL_EXSTYLE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, WS_EX_TOOLWINDOW,
 };
 
 pub fn hwnd(id: i64) -> HWND {
@@ -244,6 +245,20 @@ pub fn elevated_above_me(pid: u32) -> bool {
     el == Some(true)
 }
 
+pub fn is_window_elevated(h: HWND) -> bool {
+    elevated_above_me(pid_of(h))
+}
+
+/// App and title for a window handle, without restoring or changing it.
+pub fn window_label(h: HWND) -> (String, String) {
+    let mut pid = pid_of(h);
+    if class_of(h) == "ApplicationFrameWindow" {
+        pid = real_pid(h, pid);
+    }
+    let (app, _) = proc_names(pid);
+    (app, text_of(h))
+}
+
 /// Never point at Jarvis itself (its overlay windows cover every screen).
 pub fn is_jarvis(pid: u32, exe: &str) -> bool {
     static ME: OnceLock<(u32, Option<u32>)> = OnceLock::new();
@@ -322,9 +337,10 @@ fn top_level() -> Vec<HWND> {
 
 const SHELL: &[&str] = &["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"];
 
-fn win_of(h: HWND, min: bool) -> Option<Win> {
+fn win_of(h: HWND, _min: bool) -> Option<Win> {
+    let (iconic, zoomed) = unsafe { (IsIconic(h).as_bool(), IsZoomed(h).as_bool()) };
     unsafe {
-        if !IsWindowVisible(h).as_bool() || (!min && IsIconic(h).as_bool()) || cloaked(h) {
+        if !IsWindowVisible(h).as_bool() || cloaked(h) {
             return None;
         }
         if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
@@ -336,11 +352,14 @@ fn win_of(h: HWND, min: bool) -> Option<Win> {
         return None;
     }
     let r = px_to_pt(frame_px(h));
-    if !min && (r.w <= 80.0 || r.h <= 60.0) {
+    if !iconic && (r.w <= 80.0 || r.h <= 60.0) {
         return None;
     }
     let mut pid = pid_of(h);
     let title = text_of(h);
+    if title.trim().is_empty() {
+        return None;
+    }
     if class == "ApplicationFrameWindow" {
         pid = real_pid(h, pid);
     }
@@ -351,10 +370,11 @@ fn win_of(h: HWND, min: bool) -> Option<Win> {
     if exe.eq_ignore_ascii_case("ApplicationFrameHost") && !title.is_empty() {
         app = title.clone();
     }
-    Some(Win { id: h.0 as isize as i64, pid, app, exe, title, r })
+    let state = if iconic { "minimized" } else if zoomed { "maximized" } else { "normal" };
+    Some(Win { id: h.0 as isize as i64, pid, app, exe, title, r, state: state.into() })
 }
 
-/// Visible app windows, front to back.
+/// Visible app windows, including minimized apps, front to back.
 pub fn windows() -> Vec<Win> {
     top_level().into_iter().filter_map(|h| win_of(h, false)).collect()
 }
@@ -395,7 +415,8 @@ pub fn front_hands_off() -> Option<&'static str> {
 }
 
 pub fn win_info(w: &Win) -> Value {
-    json!({ "id": w.id, "app": w.app, "title": w.title, "bounds": w.r.ints() })
+    json!({ "id": w.id, "app": w.app, "title": w.title, "bounds": w.r.ints(), "state": w.state,
+        "minimized": w.state == "minimized", "maximized": w.state == "maximized" })
 }
 
 pub fn no_window(target: &str) -> String {
@@ -422,15 +443,7 @@ pub fn resolve(target: &str) -> Option<Win> {
     if let Some(w) = main_window(&mine) {
         return Some(w.clone());
     }
-    // Running but minimised: bring it back and look again.
-    let h = top_level().into_iter().find(|&h| unsafe { IsIconic(h).as_bool() } && win_of(h, true).is_some_and(|w| app_matches(&w.app, &w.exe, name)))?;
-    let pid = win_of(h, true)?.pid;
-    unsafe {
-        let _ = ShowWindow(h, SW_RESTORE);
-    }
-    force_front(h);
-    sleep(Duration::from_millis(600));
-    windows().into_iter().find(|w| w.pid == pid)
+    None
 }
 
 fn alt_tap() {
@@ -451,16 +464,63 @@ pub fn force_front(h: HWND) {
         let fg = GetForegroundWindow();
         let (me, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(fg, None));
         let attached = them != 0 && them != me && AttachThreadInput(me, them, true).as_bool();
-        let ok = SetForegroundWindow(h).as_bool();
         let _ = BringWindowToTop(h);
+        let ok = SetForegroundWindow(h).as_bool();
+        let _ = SetFocus(Some(h));
         if attached {
             let _ = AttachThreadInput(me, them, false);
         }
         if !ok || GetForegroundWindow() != h {
             alt_tap();
             let _ = SetForegroundWindow(h);
+            let _ = SetFocus(Some(h));
         }
     }
+}
+
+pub fn elevated_error(w: &Win) -> Value {
+    json!({
+        "ok": false,
+        "code": "elevated_window",
+        "app": w.app,
+        "title": w.title,
+        "message": "Target window is running as Administrator (UIPI blocks input)."
+    })
+}
+
+/// Restore, maximize or minimize one app window and report the resulting lifecycle state.
+pub fn focus_window(w: &Win, mode: &str) -> Value {
+    let h = hwnd(w.id);
+    let mode = if ["restore", "maximize", "minimize"].contains(&mode) { mode } else { "restore" };
+    let was_minimized = unsafe { IsIconic(h).as_bool() };
+    if mode == "minimize" {
+        unsafe { let _ = ShowWindowAsync(h, SW_MINIMIZE); }
+        sleep(Duration::from_millis(70));
+        return json!({
+            "ok": true, "hwnd": w.id, "app": w.app, "title": w.title, "state": "minimized",
+            "restored": false, "maximized": false
+        });
+    }
+    unsafe {
+        if mode == "maximize" {
+            let _ = ShowWindowAsync(h, SW_SHOWMAXIMIZED);
+        } else if was_minimized {
+            let _ = ShowWindowAsync(h, SW_RESTORE);
+        }
+    }
+    if was_minimized || mode == "maximize" {
+        sleep(Duration::from_millis(70));
+    }
+    force_front(h);
+    sleep(Duration::from_millis(40));
+    let iconic = unsafe { IsIconic(h).as_bool() };
+    let zoomed = unsafe { IsZoomed(h).as_bool() };
+    let state = if iconic { "minimized" } else if zoomed { "maximized" } else { "normal" };
+    let focused = front_pid() == Some(w.pid) || unsafe { GetForegroundWindow() == h };
+    json!({
+        "ok": focused, "hwnd": w.id, "app": w.app, "title": w.title, "state": state,
+        "restored": was_minimized && !iconic, "maximized": zoomed
+    })
 }
 
 /// Brings the window's app forward and waits until Windows reports it in front (up to ~1.2 s).

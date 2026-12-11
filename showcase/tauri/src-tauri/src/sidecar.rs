@@ -2,6 +2,7 @@
 
 use super::*;
 use std::io::{BufRead, BufReader};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 
 fn find_node() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("JARVIS_NODE") {
@@ -37,9 +38,77 @@ pub(crate) static QUITTING: AtomicBool = AtomicBool::new(false);
 // Bumped per spawn, so a process replaced by a manual restart doesn't trigger an automatic one.
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
 static CRASHES: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+static RESTARTING: AtomicBool = AtomicBool::new(false);
 const BACKOFF_SECS: [u64; 3] = [1, 3, 10];
+const BRIDGE_PORT: u16 = 17373;
+
+fn wait_for_exit(pid: u32, wait_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    while Instant::now() < deadline {
+        if !process_alive(pid) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    !process_alive(pid)
+}
+
+fn wait_for_port_release(wait_ms: u64) -> bool {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, BRIDGE_PORT));
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    while Instant::now() < deadline {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_err() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    false
+}
+
+fn clear_generation(current: Option<usize>, exiting: usize) -> bool {
+    current == Some(exiting)
+}
+
+pub(crate) fn stop_sidecar(app: &AppHandle, wait_ms: u64) {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    let old = app.state::<Sidecar>().0.lock().unwrap().take();
+    let Some(SidecarHandle { stdin, pid, .. }) = old else {
+        return;
+    };
+    drop(stdin);
+    if !wait_for_exit(pid, wait_ms) {
+        force_terminate(pid);
+        let _ = wait_for_exit(pid, 500);
+    }
+    let _ = wait_for_port_release(500);
+}
+
+pub(crate) fn restart_sidecar(app: &AppHandle) {
+    if RESTARTING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    let app = app.clone();
+    thread::spawn(move || {
+        stop_sidecar(&app, 1500);
+        if QUITTING.load(Ordering::SeqCst) {
+            RESTARTING.store(false, Ordering::SeqCst);
+            return;
+        }
+        let app2 = app.clone();
+        if app.run_on_main_thread(move || {
+            spawn_sidecar(&app2);
+            RESTARTING.store(false, Ordering::SeqCst);
+        }).is_err() {
+            RESTARTING.store(false, Ordering::SeqCst);
+        }
+    });
+}
 
 pub(crate) fn spawn_sidecar(app: &AppHandle) {
+    if app.state::<Sidecar>().0.lock().unwrap().is_some() {
+        fallback_menu(app, "Jarvis is already running a sidecar; restart it instead");
+        return;
+    }
     let Some(node) = find_node() else {
         fallback_menu(app, "Jarvis is missing a part; reinstall it");
         return;
@@ -75,18 +144,34 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) {
             return;
         }
     };
-    *app.state::<Sidecar>().0.lock().unwrap() = child.stdin.take();
-    let stdout = child.stdout.take().expect("piped stdout");
+    #[cfg(windows)]
+    windows_job::assign(&child);
     let pid = child.id();
+    let Some(stdin) = child.stdin.take() else {
+        force_terminate(pid);
+        fallback_menu(app, "Jarvis failed to open the sidecar input channel");
+        return;
+    };
+    *app.state::<Sidecar>().0.lock().unwrap() = Some(SidecarHandle { stdin, pid, generation });
+    let stdout = child.stdout.take().expect("piped stdout");
     let app = app.clone();
     thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if GENERATION.load(Ordering::SeqCst) != generation {
+                continue;
+            }
             let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
             let app2 = app.clone();
             let _ = app.run_on_main_thread(move || handle_sidecar(&app2, msg));
         }
         end_orphans(pid, child.wait().ok());
-        *app.state::<Sidecar>().0.lock().unwrap() = None;
+        {
+            let state = app.state::<Sidecar>();
+            let mut slot = state.0.lock().unwrap();
+            if clear_generation(slot.as_ref().map(|h| h.generation), generation) {
+                *slot = None;
+            }
+        }
         if QUITTING.load(Ordering::SeqCst) || GENERATION.load(Ordering::SeqCst) != generation {
             return;
         }
@@ -128,6 +213,160 @@ fn end_orphans(pid: u32, status: Option<std::process::ExitStatus>) {
     let _ = (pid, status);
 }
 
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    windows_job::process_alive(pid)
+}
+
+#[cfg(not(windows))]
+fn process_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn force_terminate(pid: u32) {
+    let mut cmd = Command::new("taskkill");
+    hide_console(&mut cmd);
+    let _ = cmd
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(windows))]
+fn force_terminate(pid: u32) {
+    let target = if cfg!(target_os = "macos") { format!("-{pid}") } else { pid.to_string() };
+    let _ = Command::new("kill")
+        .args(["-TERM", &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use super::Child;
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+    type Dword = u32;
+    type SizeT = usize;
+    type UlongPtr = usize;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: Dword,
+        minimum_working_set_size: SizeT,
+        maximum_working_set_size: SizeT,
+        active_process_limit: Dword,
+        affinity: UlongPtr,
+        priority_class: Dword,
+        scheduling_class: Dword,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimitInformation {
+        basic_limit_information: BasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: SizeT,
+        job_memory_limit: SizeT,
+        peak_process_memory_used: SizeT,
+        peak_job_memory_used: SizeT,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, len: Dword) -> Bool;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
+        fn OpenProcess(access: Dword, inherit: Bool, pid: Dword) -> Handle;
+        fn GetExitCodeProcess(process: Handle, code: *mut Dword) -> Bool;
+        fn CloseHandle(handle: Handle) -> Bool;
+    }
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Dword = 0x0000_2000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: Dword = 0x1000;
+    const STILL_ACTIVE: Dword = 259;
+    static JOB: OnceLock<isize> = OnceLock::new();
+
+    fn job_handle() -> Option<Handle> {
+        let raw = *JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return 0;
+            }
+            let mut info = ExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<ExtendedLimitInformation>() as Dword,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                0
+            } else {
+                job as isize
+            }
+        });
+        (raw != 0).then_some(raw as Handle)
+    }
+
+    pub(super) fn assign(child: &Child) {
+        let Some(job) = job_handle() else {
+            eprintln!("could not create the Jarvis sidecar job object");
+            return;
+        };
+        let process = child.as_raw_handle() as Handle;
+        if unsafe { AssignProcessToJobObject(job, process) } == 0 {
+            eprintln!("could not assign the Jarvis sidecar to its job object");
+        }
+    }
+
+    pub(super) fn process_alive(pid: u32) -> bool {
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return false;
+            }
+            let mut code = 0;
+            let ok = GetExitCodeProcess(process, &mut code);
+            CloseHandle(process);
+            ok != 0 && code == STILL_ACTIVE
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
@@ -164,5 +403,18 @@ mod tests {
         let alive = Command::new("/bin/kill").args(["-0", &kid]).status().unwrap().success();
         let _ = Command::new("/bin/kill").args(["-KILL", &kid]).status();
         assert!(alive, "only a sidecar killed by a signal has its group ended");
+    }
+
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::clear_generation;
+
+    #[test]
+    fn older_generation_cleanup_never_clears_a_newer_handle() {
+        assert!(clear_generation(Some(7), 7));
+        assert!(!clear_generation(Some(8), 7));
+        assert!(!clear_generation(None, 7));
     }
 }

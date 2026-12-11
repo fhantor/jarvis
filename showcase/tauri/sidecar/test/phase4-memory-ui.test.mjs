@@ -209,10 +209,12 @@ const asExpr = (src) => `(${src.replace(/^const \w+ = /, '').replace(/;\s*$/, ''
     prepareTurnMemory: async (...a) => { calls.push(a); },
     lastFrontApp: 'Safari', turnWords: 'hello',
     livePrompt: () => ({ turn: 'TURN', memory: 'FACTS + HANDOFF' }),
+    liveLedger: { snapshot: () => ({ text: 'LEDGER', hash: 'ledger-hash' }) },
     session: { id: 's1', messages: [{ role: 'user', content: 'hello there friend' }, { role: 'assistant', content: 'hi' }] },
   });
   const out = await fn();
   assert.equal(out.liveState, 'TURN\nFACTS + HANDOFF', 'reconnect restores memory inside <live-state>');
+  assert.equal(out.ledger.text, 'LEDGER', 'reconnect restores the active Live ledger');
   assert.equal(calls[0][0], 'Safari');
   assert.equal(calls[0][1].id, 's1', 'the reconnect refresh is session-scoped');
   assert.match(out.rollingMemory, /user: hello there friend/);

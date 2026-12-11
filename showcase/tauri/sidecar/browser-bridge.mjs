@@ -95,13 +95,15 @@ const EXTRACT = `(() => {
 /**
  * A CDP bridge. `fetchImpl`, `WebSocketImpl`, `port` and `timeoutMs` are injectable so tests run offline.
  */
-export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketImpl = null, timeoutMs = 3000, now = () => Date.now(), urlGuard = null } = {}) {
+export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketImpl = null, timeoutMs = 3000, now = () => Date.now(), urlGuard = null, onTargetChange = null, extBridge = null } = {}) {
   const get = fetchImpl || ((...a) => fetch(...a));
   const WS = WebSocketImpl || (() => WebSocket);
-  const portOf = () => Number(port ?? process.env.JARVIS_CDP_PORT ?? DEFAULT_CDP_PORT) || DEFAULT_CDP_PORT;
+  const portOf = () => Number(typeof port === 'function' ? port() : port ?? process.env.JARVIS_CDP_PORT ?? DEFAULT_CDP_PORT) || DEFAULT_CDP_PORT;
   const MAX_DEVTOOLS_EVENTS = 80;
-  let socket = null, pending = new Map(), seq = 0, closed = false, disposed = false, selectorsById = new Map(), connectedTarget = null;
+  let socket = null, pending = new Map(), seq = 0, closed = false, disposed = false, selectorsById = new Map(), elementIdsById = new Map(), connectedTarget = null;
   let devtoolsEvents = [], devtoolsEnabled = false;
+  let availableCache = false, availableAt = -Infinity;
+  let extensionCache = false, extensionAt = -Infinity;
   function pushDevtoolsEvent(ev) {
     devtoolsEvents.push({ ts: now(), ...ev });
     if (devtoolsEvents.length > MAX_DEVTOOLS_EVENTS) {
@@ -153,6 +155,7 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
   }
 
   const targetsUrl = () => `${cdpBase(portOf())}/json/list`;
+  const versionUrl = () => `${cdpBase(portOf())}/json/version`;
   const drop = () => {
     const old = socket; socket = null; connectedTarget = null;
     devtoolsEvents = []; devtoolsEnabled = false;
@@ -162,6 +165,41 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
   };
   /** Terminal shutdown: a closed bridge never silently reconnects behind the caller's back. */
   const close = () => { disposed = true; drop(); };
+
+  /** Extension first, a short cache because the same page may ask for several controls in one action. */
+  async function extensionReady() {
+    const inProcessHub = !!extBridge && 'listening' in extBridge;
+    if (inProcessHub) {
+      extensionCache = !!extBridge.connected;
+      extensionAt = now();
+      return extensionCache;
+    }
+    if (extBridge?.connected) {
+      extensionCache = true;
+      extensionAt = now();
+      return true;
+    }
+    if (!extBridge || typeof extBridge.available !== 'function') return false;
+    const at = now();
+    if (extensionCache && at - extensionAt < 500) return true;
+    try { extensionCache = !!(await extBridge.available()); }
+    catch { extensionCache = false; }
+    extensionAt = at;
+    return extensionCache;
+  }
+
+  async function available({ timeoutMs: probeMs = 200 } = {}) {
+    if (await extensionReady()) return true;
+    if (disposed) return false;
+    const at = now();
+    if (at - availableAt < 3000) return availableCache;
+    try {
+      const r = await get(versionUrl(), { signal: AbortSignal.timeout(Math.max(25, Number(probeMs) || 200)) });
+      availableCache = !!r?.ok;
+    } catch { availableCache = false; }
+    availableAt = at;
+    return availableCache;
+  }
 
   async function targets({ allowLocal = false } = {}) {
     if (disposed) return null;
@@ -219,7 +257,7 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
       ws.onerror = onError;
       ws.onclose = () => failPending('CDP socket closed'); // a command in flight must not hang on a dead socket
       socket = ws; connectedTarget = target;
-      if (ws.readyState === 1 && ws.send) return ws;
+      if (ws.readyState === 1 && ws.send) { try { onTargetChange?.({ title: target.title, url: target.url }); } catch {} return ws; }
       // Bound the open handshake: a browser that accepts the TCP socket but never opens must not stall a turn.
       await new Promise((resolve, reject) => {
         let done = false;
@@ -239,6 +277,7 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
         else { ws.onopen = opened; ws.onerror = errored; }
       });
       if (ws !== socket) { try { ws.close?.(); } catch {} return null; }
+      try { onTargetChange?.({ title: target.title, url: target.url }); } catch {}
       return ws;
     } catch { if (ws === socket) drop(); return null; }
   }
@@ -249,6 +288,46 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
       return ua.origin === ub.origin && ua.pathname === ub.pathname;
     } catch { return String(a ?? '') === String(b ?? ''); }
   };
+
+  const cleanFrontTitle = (title) => String(title ?? '').trim()
+    .replace(/\s+[-–—]\s+(?:Brave|Google Chrome|Microsoft Edge|Mozilla Firefox)\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const titleKey = (title) => cleanFrontTitle(title).toLocaleLowerCase();
+
+  function probeTabVisible(target) {
+    return new Promise((resolve) => {
+      let settled = false, ws = null;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { ws?.close?.(); } catch {}
+        resolve(!!value);
+      };
+      const timer = setTimeout(() => finish(false), 250);
+      const ask = () => {
+        try {
+          ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: {
+            expression: "document.visibilityState === 'visible' && document.hasFocus()", returnByValue: true,
+          } }));
+        } catch { finish(false); }
+      };
+      try { ws = new (typeof WS === 'function' ? WS : WebSocket)(target.ws); }
+      catch { finish(false); return; }
+      ws.onmessage = (ev) => {
+        try {
+          const m = JSON.parse(ev.data);
+          if (m.id === 1) finish(m.result?.result?.value === true);
+        } catch {}
+      };
+      ws.onerror = () => finish(false);
+      ws.onclose = () => finish(false);
+      if (ws.readyState === 1 && ws.send) ask();
+      else if (typeof ws.addEventListener === 'function') ws.addEventListener('open', ask, { once: true });
+      else ws.onopen = ask;
+    });
+  }
 
   const isLocalDevUrl = (raw) => {
     try {
@@ -300,16 +379,64 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
   const pickTarget = (list, target = null, { fallbackFirst = true } = {}) => {
     if (!Array.isArray(list) || !list.length) return null;
     if (target && typeof target === 'object') return target;
-    if (target == null || target === '' || target === 'browser' || target === 'front') return fallbackFirst ? list[0] : null;
+    if (target == null || target === '' || target === 'browser' || target === 'front' || target === 'current') {
+      return list.find((t) => t.active === true) ?? (fallbackFirst ? list[0] : null);
+    }
     const needle = String(target).toLowerCase();
     return list.find((t) => t.id === String(target))
       ?? list.find((t) => String(t.url ?? '').toLowerCase().includes(needle) || String(t.title ?? '').toLowerCase().includes(needle))
       ?? (fallbackFirst ? list[0] : null);
   };
 
-  async function interactive(target = null) {
-    const list = await targets();
+  async function interactive(target = null, { frontTitle = '', browserHint = '' } = {}) {
+    if (await extensionReady()) {
+      const data = await extBridge.interactive({ target, frontTitle, browserHint });
+      const controls = Array.isArray(data?.controls) ? data.controls : Array.isArray(data?.elements) ? data.elements : null;
+      if (!data || !controls) return data;
+      const [ox, oy] = data.offset ?? [0, 0], dpr = data.dpr || 1;
+      selectorsById = new Map(controls.map((e, i) => [i + 1, e.selector]).filter(([, selector]) => !!selector));
+      elementIdsById = new Map(controls.map((e, i) => [i + 1, e.id]).filter(([, id]) => id != null));
+      const elements = controls.map((e, i) => {
+        const box = e.bounds;
+        const objectBox = box && !Array.isArray(box) && typeof box === 'object' ? box : null;
+        const absolute = Array.isArray(e.screen)
+          ? [...e.screen]
+          : objectBox
+            ? [Number(objectBox.x) || 0, Number(objectBox.y) || 0, Number(objectBox.w ?? objectBox.width) || 0, Number(objectBox.h ?? objectBox.height) || 0]
+            : [(Number(box?.[0]) || 0) + ox, (Number(box?.[1]) || 0) + oy, Number(box?.[2]) || 0, Number(box?.[3]) || 0];
+        const viewport = Array.isArray(e.cssBounds)
+          ? [...e.cssBounds]
+          : objectBox
+            ? [Number(objectBox.vpX ?? objectBox.x) || 0, Number(objectBox.vpY ?? objectBox.y) || 0, Number(objectBox.w ?? objectBox.width) || 0, Number(objectBox.h ?? objectBox.height) || 0]
+            : [Number(box?.[0]) || 0, Number(box?.[1]) || 0, Number(box?.[2]) || 0, Number(box?.[3]) || 0];
+        const elementDpr = Number(objectBox?.dpr) || dpr;
+        return {
+          ...e,
+          id: i + 1,
+          label: e.label ?? e.name ?? '',
+          state: e.state ?? {},
+          dpr: elementDpr,
+          cssBounds: viewport,
+          screen: absolute,
+          screenPx: absolute.map((value) => value * elementDpr),
+        };
+      });
+      return {
+        ...data,
+        dpr,
+        viewport: data.viewport ?? [0, 0],
+        offset: data.offset ?? [0, 0],
+        elements,
+        controls: elements,
+      };
+    }
+    let list = await targets();
     if (!list?.length) return null;
+    if (target == null || ['', 'front', 'browser', 'current'].includes(target)) {
+      const tabs = await listTabs({ frontTitle });
+      const byId = new Map((tabs ?? []).map((t) => [t.id, t]));
+      list = list.map((t) => ({ ...t, ...(byId.get(t.id) ?? {}) }));
+    }
     const page = pickTarget(list, target);
     const conn = await connect(page);
     if (!conn) return null;
@@ -357,7 +484,15 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
 
   const mouse = (type, x, y) => send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
 
+  const selOf = (idOrSelector) => typeof idOrSelector === 'number'
+    ? (selectorsById.get(idOrSelector) ?? `[data-jarvis-cdp="${idOrSelector}"]`) : idOrSelector;
+  const extensionSelOf = (idOrSelector) => typeof idOrSelector === 'string'
+    ? idOrSelector
+    : (selectorsById.get(Number(idOrSelector)) ?? (Number.isFinite(Number(idOrSelector)) && Number(idOrSelector) > 0 ? `[data-jarvis-id="j${Number(idOrSelector)}"]` : null));
+  const extensionIdOf = (idOrSelector) => typeof idOrSelector === 'number' ? elementIdsById.get(idOrSelector) ?? null : null;
+
   async function click(idOrSelector) {
+    if (await extensionReady()) return extBridge.act({ action: 'click', selector: extensionSelOf(idOrSelector), id: extensionIdOf(idOrSelector), target: 'current' });
     if (!(await ensure()) || !(await safe())) return null;
     const box = await boxFor(idOrSelector);
     if (!box) return null;
@@ -368,9 +503,6 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     return { ok: true, x, y, bounds: box };
   }
 
-  const selOf = (idOrSelector) => typeof idOrSelector === 'number'
-    ? (selectorsById.get(idOrSelector) ?? `[data-jarvis-cdp="${idOrSelector}"]`) : idOrSelector;
-
   async function focusRaw(idOrSelector) {
     const sel = selOf(idOrSelector);
     const r = await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) return false; e.focus(); return true; })()`);
@@ -378,11 +510,13 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
   }
 
   async function focus(idOrSelector) {
+    if (await extensionReady()) return extBridge.act({ action: 'focus', selector: extensionSelOf(idOrSelector), id: extensionIdOf(idOrSelector), target: 'current' });
     if (!(await ensure()) || !(await safe())) return null;
     return focusRaw(idOrSelector);
   }
 
   async function type(idOrSelector, text) {
+    if (await extensionReady()) return extBridge.act({ action: 'type', selector: extensionSelOf(idOrSelector), id: extensionIdOf(idOrSelector), text: String(text ?? ''), target: 'current' });
     if (!(await ensure()) || !(await safe()) || !(await focusRaw(idOrSelector))) return null;
     const r = await send('Input.insertText', { text: String(text ?? '') });
     return r ? { ok: true, chars: String(text ?? '').length } : null;
@@ -390,6 +524,7 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
 
   /** Replace a field's existing value (select-all first) and fire the events a user typing would fire. */
   async function fill(idOrSelector, text) {
+    if (await extensionReady()) return extBridge.act({ action: 'fill', selector: extensionSelOf(idOrSelector), id: extensionIdOf(idOrSelector), text: String(text ?? ''), target: 'current' });
     if (!(await ensure()) || !(await safe()) || !(await focusRaw(idOrSelector))) return null;
     const sel = JSON.stringify(selOf(idOrSelector));
     const ready = await evaluate(`(() => { const e=document.querySelector(${sel}); if(!e) return false; e.focus();
@@ -405,6 +540,7 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
 
   /** Pick an option in a <select> or an ARIA listbox and fire input/change so the page sees a real choice. */
   async function choose(idOrSelector, option) {
+    if (await extensionReady()) return extBridge.act({ action: 'choose', selector: extensionSelOf(idOrSelector), id: extensionIdOf(idOrSelector), text: String(option ?? ''), target: 'current' });
     if (!(await ensure()) || !(await safe())) return null;
     const sel = JSON.stringify(selOf(idOrSelector)), want = JSON.stringify(String(option ?? ''));
     const r = await evaluate(`(() => { const e=document.querySelector(${sel}); if(!e) return false; const want=${want};
@@ -460,6 +596,7 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
   })()`;
 
   async function scroll(direction = 'down', amount = 800) {
+    if (await extensionReady()) return extBridge.act({ action: 'scroll', direction, amount, target: 'current' });
     if (!(await ensure()) || !(await safe())) return null;
     const mag = Math.max(100, Math.min(4000, Number(amount) || 800));
     const dir = String(direction || 'down').toLowerCase();
@@ -469,9 +606,15 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     return r && typeof r.scrollY === 'number' ? { ok: true, ...r } : null;
   }
 
-  async function readPage({ target = null, scrollToLoad = false, maxScrolls = 4, scrollDelayMs = 600, maxChars = 16000 } = {}) {
-    const list = await targets();
+  async function readPage({ target = null, frontTitle = '', browserHint = '', scrollToLoad = false, maxScrolls = 4, scrollDelayMs = 600, maxChars = 16000 } = {}) {
+    if (await extensionReady()) return extBridge.readPage({ target, frontTitle, browserHint, scrollToLoad, maxScrolls, maxChars });
+    let list = await targets();
     if (!list?.length) return null;
+    if (target == null || ['', 'front', 'browser', 'current'].includes(target)) {
+      const tabs = await listTabs({ frontTitle });
+      const byId = new Map((tabs ?? []).map((t) => [t.id, t]));
+      list = list.map((t) => ({ ...t, ...(byId.get(t.id) ?? {}) }));
+    }
     const page = pickTarget(list, target);
     const conn = await connect(page);
     if (!conn) return null;
@@ -534,16 +677,35 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     };
   }
 
-  async function listTabs() {
+  async function listTabs({ frontTitle = '', browserHint = '' } = {}) {
+    if (await extensionReady()) return extBridge.listTabs({ frontTitle, browserHint });
     const list = await targets();
     if (!list) return null;
-    return list.map(({ id, title, url }) => ({ id, title, url }));
+    const front = titleKey(frontTitle);
+    let matches = [];
+    if (front) {
+      matches = list.filter((t) => titleKey(t.title) === front);
+      if (!matches.length) matches = list.filter((t) => {
+        const key = titleKey(t.title);
+        return key.includes(front) || front.includes(key);
+      });
+    }
+    let active = matches.length === 1 ? matches[0] : null;
+    if (!active) {
+      const candidates = (matches.length ? matches : list).slice(0, 6);
+      const seen = await Promise.all(candidates.map(probeTabVisible));
+      active = candidates[seen.findIndex(Boolean)] ?? null;
+    }
+    return list.map(({ id, title, url }) => ({ id, title, url, active: active?.id === id }));
   }
 
-  async function switchTab(idOrQuery) {
+  async function switchTab(idOrQuery, { frontTitle = '', browserHint = '' } = {}) {
+    if (await extensionReady()) return extBridge.switchTab({ tabId: /^\d+$/.test(String(idOrQuery ?? '')) ? Number(idOrQuery) : undefined, query: idOrQuery, browserHint });
     const list = await targets();
     if (!list?.length) return null;
-    const tab = pickTarget(list, idOrQuery, { fallbackFirst: false });
+    const active = idOrQuery == null || ['', 'browser', 'front', 'current'].includes(idOrQuery) ? await listTabs({ frontTitle }) : null;
+    const byId = new Map((active ?? []).map((t) => [t.id, t]));
+    const tab = pickTarget(list.map((t) => ({ ...t, ...(byId.get(t.id) ?? {}) })), idOrQuery, { fallbackFirst: false });
     if (!tab) return null;
     const conn = await connect(tab);
     if (!conn) return null;
@@ -552,11 +714,14 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     return { ok: true, id: tab.id, title: tab.title, url: tab.url };
   }
 
-  async function closeTab(idOrMatch) {
+  async function closeTab(idOrMatch, { frontTitle = '', browserHint = '' } = {}) {
+    if (await extensionReady()) return extBridge.closeTab({ tabId: /^\d+$/.test(String(idOrMatch ?? '')) ? Number(idOrMatch) : idOrMatch, browserHint });
     if (!idOrMatch) return { ok: false };
     const list = await targets();
     if (!list?.length) return { ok: false };
-    const tab = pickTarget(list, idOrMatch, { fallbackFirst: false });
+    const active = idOrMatch == null || ['', 'browser', 'front', 'current'].includes(idOrMatch) ? await listTabs({ frontTitle }) : null;
+    const byId = new Map((active ?? []).map((t) => [t.id, t]));
+    const tab = pickTarget(list.map((t) => ({ ...t, ...(byId.get(t.id) ?? {}) })), idOrMatch, { fallbackFirst: false });
     if (!tab) return { ok: false };
     const res = await get(`${cdpBase(portOf())}/json/close/${encodeURIComponent(tab.id)}`, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res?.ok) return { ok: false };
@@ -586,6 +751,28 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     return { ok: true, tab, count: errors.length, errors };
   }
 
+  async function act(params = {}) {
+    if (await extensionReady()) {
+      const next = { ...params };
+      if (typeof next.id === 'number') {
+        next.selector = next.selector ?? extensionSelOf(next.id);
+        next.id = extensionIdOf(next.id);
+      }
+      return extBridge.act(next);
+    }
+    if (params.action === 'click') return click(params.selector ?? params.id);
+    if (params.action === 'fill') return fill(params.selector ?? params.id, params.text ?? '');
+    if (params.action === 'choose') return choose(params.selector ?? params.id, params.text ?? '');
+    if (params.action === 'press') return type(params.selector ?? params.id, params.text ?? '');
+    if (params.action === 'scroll') return scroll(params.direction ?? 'down', params.amount ?? 640);
+    return null;
+  }
+
+  async function openUrl({ url, active = true, browserHint = '' } = {}) {
+    if (await extensionReady()) return extBridge.openUrl({ url, active, browserHint });
+    return null;
+  }
+
   // A stalled/closed socket rejects in-flight CDP calls; public methods stay null-returning so list_marks and
   // act_on_mark can fall back to UIA/OCR without special-casing a transport error.
   const guarded = (fn) => async (...args) => { try { return await fn(...args); } catch { return null; } };
@@ -596,8 +783,15 @@ export function createBrowserBridge({ port = null, fetchImpl = null, WebSocketIm
     inspectErrors: guarded(inspectErrors),
     close,
     /** Drop the socket and use the (possibly changed) port again, without retiring the bridge. */
-    reset: () => { drop(); closed = false; disposed = false; selectorsById = new Map(); },
-    available: async () => !!(await targets())?.length,
+    reset: () => { drop(); closed = false; disposed = false; selectorsById = new Map(); elementIdsById = new Map(); availableAt = -Infinity; },
+    available,
+    get mode() {
+      const extension = !!extBridge && 'listening' in extBridge ? !!extBridge.connected : !!(extBridge?.connected || extensionCache);
+      return extension ? 'extension' : (availableCache || socket ? 'cdp' : 'offline');
+    },
+    get bindError() { return extBridge?.bindError ?? null; },
+    get hubId() { return extBridge?.hubId ?? null; },
+    act, openUrl,
     get connected() { return !!socket; },
   };
 }

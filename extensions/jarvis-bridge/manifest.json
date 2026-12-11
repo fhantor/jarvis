@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Jarvis Bridge",
+  "version": "1.0.0",
+  "description": "Local-only bridge connecting Chromium browsers to Jarvis sidecar.",
+  "permissions": ["tabs", "scripting", "alarms", "storage"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Jarvis Bridge"
+  }
+}

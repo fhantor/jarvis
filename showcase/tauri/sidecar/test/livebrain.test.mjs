@@ -122,12 +122,12 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'livebrain-'));
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
-// A risky tool (run_command with rm, an ASK step) raises the same Allow prompt as in Classic: Allow runs it, a no
-// refuses it and tells Gemini so; with skipAllow on, it runs without asking.
+// A Tier 3 tool (run_command with rm) raises the same forced Allow prompt as in Classic: Allow runs it, a no refuses
+// it and tells Gemini so. Skip Allow cannot bypass a file mutation.
 for (const { skipAllow, answer, runs, asks } of [
   { skipAllow: false, answer: 'Allow', runs: true, asks: 1 },
   { skipAllow: false, answer: null, runs: false, asks: 1 },
-  { skipAllow: true, answer: null, runs: true, asks: 0 },
+  { skipAllow: true, answer: 'Allow', runs: true, asks: 1 },
 ]) {
   const dir = tmp();
   fs.writeFileSync(path.join(dir, 'x.txt'), 'hi');
@@ -136,7 +136,7 @@ for (const { skipAllow, answer, runs, asks } of [
   const { t, brain } = setup({ tools });
   await brain.start();
   const s = t.calls[0];
-  callTool(s, 'rm1', 'run_command', { command: 'rm -f x.txt' });
+  callTool(s, 'rm1', 'run_command', { command: process.platform === 'win32' ? 'del /q x.txt' : 'rm -f x.txt' });
   await until(() => responses(s).length);
   const [r] = responses(s);
   assert.equal(r.id, 'rm1');

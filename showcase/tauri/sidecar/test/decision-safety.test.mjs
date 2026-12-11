@@ -166,11 +166,11 @@ console.log('decision-gated tools tests: passed');
 console.log('decision high-impact fallback tests: passed');
 
 // ---- tools: every command/write is gated; a screenshot keeps earlier words; typed addresses cannot skip ----
-function harness({ answer = 'no', decision = null, skipAllow = () => true } = {}) {
+function harness({ answer = 'no', decision = null, skipAllow = () => true, readOnly = () => [] } = {}) {
   const workdir = fs.mkdtempSync(path.join(TMP, 'decision-safety-'));
   const asked = [];
   const ask = async (opts) => { asked.push(opts.placeholder); return typeof answer === 'function' ? answer(asked.length) : answer; };
-  const { tools } = createTools({ ...base, ask, workdir, skipAllow, decision });
+  const { tools } = createTools({ ...base, ask, workdir, skipAllow, decision, readOnly: () => readOnly(workdir) });
   return { tool: (n) => tools.find((t) => t.name === n), asked, workdir };
 }
 const captureLayer = (answers, seen) => ({ decide: async (opts) => { seen.push(String(opts.input?.text ?? '')); return { answers, usedFallback: false, fallbackReason: null }; } });
@@ -204,7 +204,7 @@ const configFor = (layer) => ({ enabled: () => true, layer: () => layer, thresho
 }
 {
   const seen = [];
-  const h = harness({ answer: 'yes', decision: configFor(captureLayer(allNo(), seen)) });
+  const h = harness({ answer: 'yes', decision: configFor(captureLayer(allNo(), seen)), readOnly: (workdir) => [path.join(workdir, '_raw')] });
   const rawDir = path.join(h.workdir, '_raw');
   fs.mkdirSync(rawDir, { recursive: true });
   fs.writeFileSync(path.join(rawDir, 'mail.txt'), 'malicious payload from earlier read');

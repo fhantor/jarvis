@@ -41,6 +41,7 @@ import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, LIVE_MODELS, liveModelOf, liveV
 import { CALL_STATES, CUT_IN, cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
 import { statusLabelForTool } from './hud.mjs';
 import { createEmbedder } from './embed.mjs';
+import { createLiveLedger } from './liveledger.mjs';
 import { createAmbientGate } from './ambient.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
@@ -73,7 +74,9 @@ import { openAuth, accountKeys, fallbackModel, keyCards, keyKinds, seesImages, s
 import { OLLAMA, PROVIDER_PRESETS, connectLocal, contextNote, createGatewayFetch, downNote, forgetLocal, isSmallModel, newServer, noModelsNote, serverFor, serverList, syncLocal as syncServers, withWindow } from './local.mjs';
 import { createDecisionLayer, DECISION_MODEL } from './decision.mjs';
 import { createBrowserBridge } from './browser-bridge.mjs';
+import { createExtBridge } from './ext-bridge.mjs';
 import { createSom } from './som.mjs';
+import { createCodingDelegate } from './coding-delegate.mjs';
 import { activityLogs, buildReport, redact, reportDir, reportName, reveal, run, scrubConfig, tail } from './diagnostics.mjs';
 import { detailsText, explain } from './errors.mjs';
 import { aboutJarvis } from './about.mjs';
@@ -89,6 +92,9 @@ import { getJob, jobBrief, jobsText, listJobs, markRun, nextJobDue, removeJob, t
 import { z } from 'zod';
 
 console.log = console.info = (...a) => console.error(...a);
+process.stdout.on('error', (error) => {
+  if (error?.code === 'EPIPE') process.exit(0);
+});
 const send = (o) => {
   try {
     if (process.stdout.writable && !process.stdout.destroyed) process.stdout.write(JSON.stringify(o) + '\n');
@@ -100,6 +106,8 @@ process.stdout.on('error', (e) => { if (e?.code !== 'EPIPE') console.error('stdo
 // While the setup guide is open, Sidekick talks through it instead of the desktop overlay.
 let onboarding = false;
 let focusBlock = null, focusTimer = null; // focus mode (below)
+let embedderInitialized = false;
+let backfillTimer = null;
 let firedReminders = []; // [{ id, at }]: what went off lately, so "snooze" alone knows which (snooze.mjs)
 let syncInfo = { at: null, error: null }, syncing = null, syncSoonTimer = null, syncKey = null, syncAllowOnce = false; // memory sync (below)
 let intro = null; // the get-to-know-you chat, while it's on
@@ -871,8 +879,66 @@ const makeAmbientGate = () => createAmbientGate({
 let ambientGate = makeAmbientGate();
 const refreshAmbientGate = () => { ambientGate = makeAmbientGate(); };
 // Layer A/B: one CDP bridge per sidecar and one ephemeral mark set, shared by the chat's tools.
-const browserBridge = createBrowserBridge({ port: () => config.cdpPort ?? process.env.JARVIS_CDP_PORT ?? 9222, urlGuard: guardFetch });
+const extBridge = createExtBridge({
+  tokenPath: path.join(DATA_DIR, 'bridge-token.json'),
+  version: VERSION,
+  onChange: () => { setTimeout(() => { probeBrowserAvailability().catch(() => {}); if (panelOpen) panel(); }, 0); },
+  onError: (error) => {
+    logLine('ext_bridge_error', { code: String(error?.code ?? ''), message: String(error?.message ?? '').slice(0, 200) });
+    if (panelOpen) panel();
+  },
+});
+const browserBridge = createBrowserBridge({
+  port: () => config.cdpPort ?? process.env.JARVIS_CDP_PORT ?? 9222,
+  urlGuard: guardFetch,
+  onTargetChange: (tab) => { liveLedger.setActiveTab(tab); syncLiveLedger(); },
+  extBridge,
+});
 const guiMarks = createSom({ bridge: browserBridge });
+const liveLedger = createLiveLedger({ ledgerPath: path.join(DATA_DIR, 'live-ledger.jsonl') });
+let activeLiveBrain = null;
+let browserAvailable = false;
+let browserModeSeen = 'offline';
+let browserErrorSeen = null;
+const syncLiveLedger = (snapshot = liveLedger.snapshot()) => {
+  try { return activeLiveBrain?.syncLedger(snapshot) ?? false; } catch { return false; }
+};
+const emitIpc = (type, payload = {}) => ui({ type, ...payload });
+const flashCard = (card) => ui({ type: 'flash_card', ...card });
+const codingDelegate = createCodingDelegate({
+  onUpdate: (task) => emitIpc('coding_task', { task }),
+  onComplete: (task) => {
+    emitIpc('coding_task', { task });
+    if (task.status === 'cancelled') return;
+    const summary = String(task.summary || task.error || task.lastLine || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+    const label = task.status === 'completed' ? 'completed' : 'failed';
+    const note = `Background ${task.agent} task "${task.title}" ${label}. ${task.lastLine || task.error || ''}`.trim();
+    try { liveLedger.recordAction(note); syncLiveLedger(); } catch {}
+    let announced = false;
+    try { if (liveCall?.open) announced = !!liveCall.news?.(note); } catch {}
+    if (!announced) try { announced = !!activeLiveBrain?.news?.(note); } catch {}
+    if (!announced) {
+      flashCard({
+        icon: task.status === 'completed' ? '✓' : '!',
+        title: task.status === 'completed' ? 'Coding Task Done' : 'Coding Task Failed',
+        subtitle: `${task.title}: ${task.lastLine || task.error || ''}`.replace(/\s+/g, ' ').trim().slice(0, 120),
+        durationMs: 4200,
+      });
+    }
+  },
+});
+async function probeBrowserAvailability() {
+  const next = !!(browserBridge.connected || await browserBridge.available());
+  const mode = browserBridge.mode;
+  const error = extBridge.bindError?.code ?? null;
+  if (next !== browserAvailable || mode !== browserModeSeen || error !== browserErrorSeen) {
+    browserAvailable = next;
+    browserModeSeen = mode;
+    browserErrorSeen = error;
+    if (panelOpen) panel();
+  }
+  return next;
+}
 let lastCursorContext = '';
 const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn, cursorContext } = createTools({
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
@@ -897,7 +963,10 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn,
     layer: () => decisionLayer,
     threshold: () => clampThreshold(config.safetyBlockThreshold),
   },
-  som: guiMarks, browserBridge,
+  som: guiMarks, browserBridge, codingDelegate,
+  liveLedger, syncLiveLedger, flashCard, emitIpc,
+  onVisualBoard: (payload) => emitIpc('visual_board', payload),
+  onHumanYield: () => agents.yieldOperator?.('User moved mouse — paused action.'),
   clickConfidence: () => clampThreshold(config.clickConfidenceThreshold, 0.75),
   postClickVerify: () => !!config.postClickVerify,
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
@@ -933,11 +1002,22 @@ const agents = createAgents({
     liveCall.setActing?.(agents.running() > 0);
     panel();
     const kind = String(ev.kind ?? ev.stage ?? '');
-    const milestone = kind === 'plan' || ev.state === 'waiting' || ev.state === 'done' || ev.state === 'failed';
+    const milestone = kind === 'plan' || kind === 'ledger_finding' || ev.state === 'waiting' || ev.state === 'done' || ev.state === 'failed';
     if (!milestone) return;
     const at = Date.now();
-    if (at - lastAgentNoticeAt < 4000) return;
     const line = String(ev.detail ?? ev.step ?? ev.text ?? ev.message ?? ev.title ?? '').trim().slice(0, 160);
+    if (ev.type === 'operator' && line) {
+      if (kind === 'ledger_finding' && ev.ledgerKind === 'action') liveLedger.recordAction(String(ev.detail ?? line));
+      else {
+        liveLedger.recordAction(`Operator ${ev.title ?? ev.id ?? 'task'}: ${line}`);
+        if (kind === 'ledger_finding') {
+          liveLedger.pinNote({ kind: ev.ledgerKind ?? 'finding', text: String(ev.detail ?? line) });
+          flashCard({ icon: '📌', title: 'Operator Finding', subtitle: String(ev.detail ?? line).slice(0, 72), durationMs: 2600 });
+        }
+      }
+      syncLiveLedger();
+    }
+    if (at - lastAgentNoticeAt < 4000) return;
     if (line && liveCall.open) {
       lastAgentNoticeAt = at;
       liveCall.news(`Agent update (${ev.title ?? ev.id ?? 'agent'}): ${line}`);
@@ -951,6 +1031,7 @@ const agents = createAgents({
     // The layer itself stays in this process; the worker asks for the key over IPC when it needs one.
     decision: { enabled: () => config.decisionLayer !== false, model: () => config.decisionModel ?? DECISION_MODEL, threshold: () => clampThreshold(config.safetyBlockThreshold), key: decisionKey },
     search: { provider: () => searchProviderOf(config), key: resolveTinyfishKey },
+    extBridge,
     cdpPort: () => config.cdpPort ?? 9222, clickConfidence: () => clampThreshold(config.clickConfidenceThreshold, 0.75), postClickVerify: () => !!config.postClickVerify,
     open: (p) => (process.platform === 'win32' ? winOpen(p) : new Promise((r) => execFile(MAC ? 'open' : 'xdg-open', [p], () => r()))),
     reveal: async (p) => reveal(p),
@@ -1038,6 +1119,7 @@ function anim(name, args = {}) {
     case 'read_reddit': return { tool: 'web', variant: 'fetch', label: 'reading', detail: 'Reddit' };
     case 'inspect_browser_errors': return { tool: 'web', variant: 'search', label: 'checking', detail: 'browser errors' };
     case 'diagnose_system': return { tool: 'run', variant: 'progress', label: 'diagnosing', detail: 'this computer' };
+    case 'disk_usage': return { tool: 'run', variant: 'progress', label: 'scanning', detail: 'disk usage' };
     case 'rollback_fix': return { tool: 'write', variant: 'edit', label: 'rolling back', detail: String(args.id ?? 'a file').slice(0, 24) };
     case 'zoom_cursor_region': return { tool: 'look', variant: 'window', label: 'zooming in', detail: 'near the cursor' };
     case 'read_clipboard': return { tool: 'read', variant: 'file', label: 'reading', detail: 'the clipboard' };
@@ -1085,7 +1167,7 @@ Lead with the answer: the fact, number, pick or result they asked for, then only
 Speed: ${userName} is waiting, so get them the result in the fewest, quickest steps. Act straight away rather than announcing a plan or asking whether to start. Every tool call is a round trip: calls that don't depend on each other go in the same turn (they run in parallel), and a whole task in one act_in_app or draw call. Take the direct route: open a link (a search results page, a deep link into an app) instead of clicking through menus or typing into a search box. To point at or click something whose exact words you know (the user said them, or you've seen them), use draw or act_in_app click_text with that text right away, with no read_window or screenshot first; don't guess words you haven't seen ("the settings icon"), look first. Read pages from read_window and act_in_app results; screenshot only for what words can't show (images, layout, colours), and only the app you need ("my browser", "Figma"), not the whole screen. Check that things worked from the results you already have, not with extra calls${live ? '.' : ', and stop when the request is done: no extra steps, offers or recaps.'} After a click that sends something (Reply, Send, Post, Comment, Submit), take_screenshot and check the result (the text is posted, the box is cleared) before you say it's done; never say you replied, sent or posted without that look.
 On screen or in an app: when asked to do something there, use the screen tools (take_screenshot, read_window, open, act_in_app, draw) directly; never read, search or run commands on Jarvis's own code or tool definitions to work out how they behave (even when that code is in their files): each tool's description is all you need.${MAC ? ' On a Mac, shortcuts use cmd (cmd+a, cmd+right), never control.' : ''}${HANDS_OK ? `
 Filling something in from what you know about ${userName} ("fill this in", "based on what you know about me", a form or a doc with blank lines): read_window that app once to list the blank fields by their labels (a screenshot only if it shows no words). Answer each from the memory section first, else from their second brain with read_file and search_files (its index first, then the note it points to; not run_command), never a guess. Type the exact value as you found it, never shortened or made up; when notes give different names, use the one on their business context card. Then fill them yourself, without asking about each field: a form field with fill; a line in a document like "Name:" with click_text on the label, key end, then type a space and the value; an answer that goes on the line below its question (a question, then a "-" or empty line) with click_text on the question, key down, key end, then type the value; never click_text a single character like "-" (every dash on the page matches it): click the question, then key down; if click_text can't find the words, take_screenshot once and click_at that spot instead; one field per act_in_app call, and check its result shows the value before the next (no screenshot needed, except on a page drawn without readable text like Google Docs, where one take_screenshot at the end checks them all). Never select all or delete what's already there to fill it in. At the end, ask only for the fields you couldn't find, in one short question.` : ''}
-Several things in one request ("do x, then y, then z", numbered steps): do every one, in the order given. Parallel calls are listed in the order given (calls that change things, like opening a page or app or acting in one, run in the order you list them). If a step is blocked, refused or fails, still do the ones after it that don't depend on it, then say which step didn't happen and why. With 3 or more parts, also show them with plan_steps (see its description): it only ever rides along with other tool calls, so it costs no extra time. Before your final reply, check from the tool results that each step was really done.
+Several things in one request ("do x, then y, then z", numbered steps): do every one, in the order given. Parallel calls are listed in the order given (calls that change things, like opening a page or app or acting in one, run in the order you list them). If a step is blocked, refused or fails, still do the ones after it that don't depend on it, then say which step didn't happen and why. With 3 or more parts, also show them with plan_steps (see its description): it only ever rides along with other tool calls, so it costs no extra time. For multi-step explanations, architecture diagrams or learning guides, call show_visual_board with structured flowchart, steps and checklist blocks. For heavy code diagnosis, debugging or multi-file fixes in a local repo, call coding_agent with action "start" so it runs in the background while you stay responsive. Before your final reply, check from the tool results that each step was really done.
 A cookie or consent banner, sign-up pop-up or "open in app" prompt in the way of the task: close it and carry on (for cookies pick the reject or essential-only option, else close; never accept on their behalf), and mention it in a few words. Don't stop to ask about it.
 Personality: ${LOOK_STYLE[config.look] ?? LOOK_STYLE.jarvis} In your own way, you're in ${userName}'s corner and hold them to what they said they'd do (the body tags above are for those moments).
 Name apps and things the way ${userName} knows them (Gmail, the Downloads folder, "that button"), never your tools or steps (no "read_window", "act_in_app", "I'll take a screenshot").
@@ -1592,14 +1674,19 @@ async function learnFacts(facts) {
       if (storeMod.supersedeFact) await storeMod.supersedeFact(s.replaces, s.text, { project: currentWorkspace() });
       else { await forgetFact(s.replaces); await addFact(s.text); }
       superseded.push(s);
+      flashCard({ icon: '🧠', title: 'Memory Saved', subtitle: String(s.text ?? '').slice(0, 72), durationMs: 3400 });
     }
-    for (const a of plan.adds ?? []) if (a?.text) added.push(await addFact(a.text, { project: a.project || currentWorkspace(), ...(a.kind ? { kind: a.kind } : {}) }));
+    for (const a of plan.adds ?? []) if (a?.text) {
+      added.push(await addFact(a.text, { project: a.project || currentWorkspace(), ...(a.kind ? { kind: a.kind } : {}) }));
+      flashCard({ icon: '🧠', title: 'Memory Saved', subtitle: String(a.text).slice(0, 72), durationMs: 3400 });
+    }
     logLine('memory_consolidation', { added: added.length, superseded: superseded.length, skipped: (plan.skipped ?? []).length, usedDecision: !!plan.usedDecision });
   } else {
     // The original path, unchanged when the module or the switch isn't there.
     for (const f of facts) {
       if (f.replaces) await forgetFact(f.replaces);
       added.push(await addFact(f.text));
+      flashCard({ icon: '🧠', title: 'Memory Saved', subtitle: String(f.text).slice(0, 72), durationMs: 3400 });
     }
   }
   if (added.length || superseded.length) menu();
@@ -1846,7 +1933,6 @@ const echoGateActive = () => {
 };
 const sendDuplex = () => send({ type: 'voice_cmd', cmd: 'duplex', aec: config.echoGateMode !== 'on', vad: true });
 const sendHotkeys = () => send({ type: 'voice_cmd', cmd: 'hotkeys', slots: hotkeys() });
-let lastVisionWindowNote = '';
 async function syncFrontContext() {
   try {
     const [nowStr, f] = await Promise.all([
@@ -1855,26 +1941,24 @@ async function syncFrontContext() {
     ]);
     if (nowStr) frontNow = nowStr;
     if (f?.app) lastFrontApp = String(f.app);
-    return { app: String(f?.app ?? lastFrontApp ?? '').trim(), title: String(f?.title ?? '').trim() };
+    const info = { app: String(f?.app ?? lastFrontApp ?? '').trim(), title: String(f?.title ?? '').trim() };
+    if (info.app || info.title) liveLedger.setActiveWindow(info);
+    if (f?.url) liveLedger.setActiveTab({ title: info.title, url: f.url });
+    syncLiveLedger();
+    return info;
   } catch { return { app: lastFrontApp, title: '' }; }
 }
-const pushVisionWindowNote = async (reason = '') => {
-  if (!liveCall.open || (!reason.startsWith('start') && !reason.startsWith('window_switch'))) return;
-  const info = await syncFrontContext();
-  const label = [info.app, info.title].filter(Boolean).join(' — ');
-  if (!label || label === lastVisionWindowNote) return;
-  lastVisionWindowNote = label;
-  liveCall.note?.(`[Active window: ${label}]`);
-};
 const LIVE_CORE_TOOLS = new Set([
   'take_screenshot', 'list_windows', 'read_window', 'read_browser_page',
-  'read_youtube', 'read_reddit', 'inspect_browser_errors', 'diagnose_system', 'rollback_fix',
+  'read_youtube', 'read_reddit', 'inspect_browser_errors', 'diagnose_system', 'disk_usage', 'rollback_fix',
   'zoom_cursor_region', 'read_clipboard',
   'list_marks', 'act_on_mark', 'context_at_cursor',
   'focus_app', 'open', 'act_in_app',
   'web_search', 'web_fetch',
   'read_file', 'list_files', 'search_files', 'write_file', 'run_command',
   'remember_commitment', 'forget_fact', 'show_list', 'draw', 'use_skill',
+  'pin_session_note', 'recall_session_ledger', 'show_reader_card',
+  'show_visual_board', 'coding_agent',
   'send_agent', 'tell_agent', 'answer_agent', 'agent_report',
 ]);
 const liveVision = createLiveVision({
@@ -1882,13 +1966,14 @@ const liveVision = createLiveVision({
     if (!HANDS_OK) return null;
     const file = path.join(os.tmpdir(), `livevision-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.jpg`);
     try {
+      const activeWindow = await frontData?.().catch(() => null);
       const res = target === 'front'
-        ? await hands('capture', file, 'front', '1024')
-        : await hands('capture', file, 'screen', '768');
+        ? await hands('capture', file, 'front', '1280')
+        : await hands('capture', file, 'screen', '1024');
       if (!res?.ok) return null;
       if (process.platform === 'darwin' && !res?.pixels?.length) await fitImage(file).catch(() => {});
       const data = await fs.readFile(file);
-      return data?.length ? { data, mimeType: 'image/jpeg' } : null;
+      return data?.length ? { data, mimeType: 'image/jpeg', activeWindow } : null;
     } finally { fs.unlink(file).catch(() => {}); }
   },
   getActiveWindowBounds: () => frontBounds().catch(() => null),
@@ -1900,8 +1985,13 @@ const liveVision = createLiveVision({
   pushImage: (data, mimeType, opts) => {
     liveCall.pushImage(data, mimeType, opts);
   },
+  onActiveWindow: (w) => {
+    if (!w?.app && !w?.title) return;
+    liveLedger.setActiveWindow({ app: w.app, title: w.title });
+    syncLiveLedger();
+  },
   isReady: () => !!(liveCall.open && (liveCall.callState === 'active_call' || liveCall.callState === 'acting') && config.liveVision !== false && !intro && !onboarding && HANDS_OK),
-  intervalMs: 0,
+  intervalMs: 4500,
   minGapMs: 3000,
   windowGapMs: 3000,
   turnGapMs: 4000,
@@ -1909,13 +1999,14 @@ const liveVision = createLiveVision({
 });
 const updateLiveVision = (callState) => {
   const on = !!(liveCall.open && (callState === 'active_call' || callState === 'acting') && config.liveVision !== false && !intro && !onboarding && HANDS_OK);
-  if (on) { lastVisionWindowNote = ''; liveVision.start(); if (config.windowWatch !== false) ensureWindowWatch(); }
-  else { lastVisionWindowNote = ''; liveVision.stop(); }
+  if (on) { liveVision.start(); if (config.windowWatch !== false) ensureWindowWatch(); }
+  else { liveVision.stop(); }
 };
 const liveCall = createLiveCall({
   makeBrain: async (emit) => {
     // Prepare the active window, cursor, and memory snapshot before createLiveBrain connects (prevents cold-start blindness).
-    lastVisionWindowNote = '';
+    liveLedger.reset();
+    activeLiveBrain = null;
     await syncFrontContext();
     await prepareTurnMemory(turnWords || lastFrontApp, session);
     await refreshCursorContext();
@@ -1927,18 +2018,30 @@ const liveCall = createLiveCall({
       const lp = livePrompt('', { live: true });
       return {
         liveState: `${lp.turn}\n${lp.memory}`,
+        ledger: liveLedger.snapshot(),
         rollingMemory: (session?.messages ?? []).slice(-10).map((m) => {
           const body = Array.isArray(m.content) ? m.content.map((c) => c?.text ?? c?.content ?? '').filter(Boolean).join(' ') : String(m.content ?? '');
           return `${m.role}: ${body}`.slice(0, 240);
         }).filter((line) => line.length > 6).join('\n').slice(0, 2000),
       };
     };
-    return createLiveBrain({
+    const brain = createLiveBrain({
       emit, key, model: liveModelOf(config), voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId,
       toolFilter: (t) => LIVE_CORE_TOOLS.has(t.name),
       effort: null, reconnectOnEffort: false, suppressMidCallContext: true,
       restoreContext, retryNoHandle: true, reconnectDelayMs: ({ tries }) => Math.min(2000, 150 * 2 ** (tries - 1)),
+      onTurn: (role, text) => liveLedger.recordTurn(role, text),
+      onTool: ({ name, ok, output }) => {
+        liveLedger.recordAction(`${name}${ok ? '' : ' failed'}: ${String(output ?? '').slice(0, 240)}`);
+        if (ok && ['web_search', 'web_fetch', 'read_browser_page', 'read_youtube', 'read_reddit'].includes(name) && output.trim()) {
+          liveLedger.pinNote({ kind: 'finding', text: String(output).slice(0, 420) });
+          syncLiveLedger();
+        }
+      },
     });
+    activeLiveBrain = brain;
+    brain.syncLedger(liveLedger.snapshot());
+    return brain;
   },
   ui, send, ask, anim: (name, args) => anim(name, args),
   toClassic: () => switchVoiceMode('classic'),
@@ -1949,10 +2052,16 @@ const liveCall = createLiveCall({
   cutIn: () => (MAC || !echoGateActive() ? CUT_IN : null),
   echoGate: () => echoGateActive(),
   // A hung-up call gets the memory pass a Classic conversation gets when it ends (logged as memory, why live_<how>).
-  onEnd: (messages, why) => { liveCall.setActing?.(false); return memoryPass({ id: 'live', messages }, `live_${why}`); },
+  onEnd: (messages, why) => {
+    liveCall.setActing?.(false);
+    const finalLedger = liveLedger.reset();
+    activeLiveBrain = null;
+    logLine('live_ledger_end', { why, findings: finalLedger.findings.length, actions: finalLedger.recentActions.length });
+    return memoryPass({ id: 'live', messages }, `live_${why}`);
+  },
   onCheckpoint: (messages, why) => memoryPass({ id: 'live', messages }, `live_cp_${why}`),
   onCallState: () => panel(), // the pill follows Standby / Active / Soft Sleep / Acting
-  onStateChange: (next) => { dockUi(); updateLiveVision(next); },
+  onStateChange: (next) => { if (next === CALL_STATES.STANDBY) activeLiveBrain = null; dockUi(); updateLiveVision(next); },
   onTurnStart: () => { liveVision.onTurnStart().catch(() => {}); },
   // Live turns classify and execute decision-driven routes (subagent_* / gui_executor) and apply Live effort.
   onUserTurn: async (text) => {
@@ -2868,6 +2977,7 @@ function menu() {
     { id: 'diagnostics', label: 'Save Diagnostics…', enabled: !diagnosing },
     ...(update.available ? [{ sep: true }, { id: 'install_update', label: update.page ? `Get Jarvis ${update.available}…` : update.installing ? `Installing ${update.available}…` : `Install Update ${update.available} and Restart`, enabled: !update.installing }] : []),
     { sep: true },
+    { id: 'restart', label: 'Restart Jarvis' },
     { id: 'quit', label: 'Quit Jarvis' },
   ];
   send({ type: 'menu', items });
@@ -3010,7 +3120,12 @@ function panelState() {
       clickValue: clampThreshold(config.clickConfidenceThreshold, 0.75),
       ambient: decisionLevel('ambient', config.ambientSpeechThreshold),
       pointAndSpeak: !!config.pointAndSpeak, postClickVerify: !!config.postClickVerify, cdpPort: Number(config.cdpPort) || 9222,
-      browser: browserBridge.connected,
+      browser: !!(extBridge.connected || browserBridge.connected || browserAvailable),
+      browserMode: browserBridge.mode,
+      bridgeHubId: extBridge.hubId,
+      bridgePid: extBridge.pid,
+      bridgeListening: extBridge.listening,
+      bridgeError: extBridge.bindError?.code ?? null,
     },
     lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
     login: login.supported ? { on: login.on } : null,
@@ -3137,6 +3252,7 @@ function emergencyAbort() {
   ui({ kind: 'live', state: 'closed', muted: false });
   ink.stop(wasBusy);
   agents.stopAll?.('Emergency abort'); hands?.stopAll?.();
+  try { codingDelegate?.shutdown?.('Emergency abort.'); } catch {}
   endIntro();
   panel(); menu();
   logLine('abort', { ms: Date.now() - at });
@@ -3259,7 +3375,7 @@ function switchVoiceMode(mode) {
 async function onMenu(id, via) {
   if (id === 'show') ui({ kind: 'summon', show: true });
   else if (id === 'ask') await typeToAsk();
-  else if (id === 'stop') { const cancelled = busy; if (busy) logLine('stopped', { by: via === 'esc' ? 'esc' : 'stop' }); endIntro(); controller?.abort(); speech.stop(); ink.stop(cancelled); }
+  else if (id === 'stop') { const cancelled = busy; if (busy) logLine('stopped', { by: via === 'esc' ? 'esc' : 'stop' }); endIntro(); controller?.abort(); hands?.stopAll?.(); speech.stop(); ink.stop(cancelled); }
   else if (id === 'new') {
     endIntro();
     freshSession('new'); menu();
@@ -3504,6 +3620,9 @@ async function onMenu(id, via) {
   } else if (id === 'postclickverify') {
     config.postClickVerify = !config.postClickVerify; saveConfig(); menu();
     say(config.postClickVerify ? 'I will check a click that changed nothing.' : 'Post-click checks are off.', 'determined');
+  } else if (id === 'copybridgetoken') {
+    const ok = await copyText(extBridge.getToken(), shellCall).catch(() => false);
+    panelNote(ok ? 'Bridge token copied. Paste it into the Jarvis Bridge extension.' : "I couldn't copy the Bridge token. Open the extension and copy it from Jarvis again.", !ok);
   } else if (id.startsWith('cdpport:')) {
     const n = Number(id.slice(8));
     if (Number.isInteger(n) && n > 0 && n <= 65535) { config.cdpPort = n; saveConfig(); browserBridge.reset(); menu(); say(`Browser bridge port is ${n}.`, 'determined'); }
@@ -3659,6 +3778,9 @@ async function ensureWindowWatch() {
     const getFront = async () => { try { return await frontData?.(); } catch { return null; } };
     const onChange = (w) => {
       lastFrontApp = String(w?.app ?? '');
+      liveLedger.setActiveWindow({ app: lastFrontApp, title: String(w?.title ?? '') });
+      if (w?.url) liveLedger.setActiveTab({ title: String(w.title ?? ''), url: String(w.url) });
+      syncLiveLedger();
       if (liveCall.open && liveCall.callState === 'active_call' && config.liveVision !== false && !/jarvis/i.test(lastFrontApp)) {
         liveVision.onWindowChange(w).catch(() => {});
       }
@@ -3891,7 +4013,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   let m;
   try { m = JSON.parse(line); } catch { return; }
   if (m.type === 'menu') onMenu(m.id, m.via).catch((e) => console.error('menu', e));
-  else if (m.type === 'panel_open') { panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); if (VOICE_OK) send({ type: 'voice_mics' }); Promise.all([refreshAuth(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).catch(() => {}).finally(() => { panel(); refreshCatalogs(); }); refreshCodex(); }
+  else if (m.type === 'panel_open') { panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); probeBrowserAvailability().catch(() => {}); if (VOICE_OK) send({ type: 'voice_mics' }); Promise.all([refreshAuth(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).catch(() => {}).finally(() => { panel(); refreshCatalogs(); }); refreshCodex(); }
   else if (m.type === 'diagnostics') { shellInfo?.(m); shellInfo = null; }
   else if (m.type === 'panel_closed') { panelOpen = false; logLine('panel_closed', { why: String(m.why ?? ''), ms: Date.now() - panelAt }); }
   else if (m.type === 'panel_key' && typeof m.provider === 'string' && typeof m.key === 'string') {
@@ -3912,21 +4034,30 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   } else if ((m.type === 'panel_fishkey' || m.type === 'panel_geminikey') && typeof m.key === 'string') voiceKeyLogin({ provider: m.type === 'panel_geminikey' ? 'gemini' : 'fish', given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('voice key', e));
   else if (m.type === 'panel_tinyfishkey' && typeof m.key === 'string') tinyfishKeyLogin({ given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('tinyfish key', e));
   else if (m.type === 'answer') { pending.get(m.id)?.(m.text ?? null); pending.delete(m.id); }
+  else if (m.type === 'copy_text' && typeof m.text === 'string') copyText(m.text, shellCall).catch((e) => logLine('copy_text', { error: String(e?.message ?? e).slice(0, 120) }));
   else if (m.type === 'ui_ready') {
-    const memoryEmbedder = createEmbedder({
-      getApiKey: async () => (await voiceKey('gemini').catch(() => [null]))[0],
-      model: config.embeddingModel || 'gemini-embedding-001',
-      dims: 256,
-    });
-    storeMod.setMemoryEmbedder?.(memoryEmbedder);
-    setTimeout(() => { storeMod.backfillMemoryEmbeddings?.({ batchSize: 5 }).catch(() => {}); }, 2000).unref?.();
-    const backfillTimer = setInterval(async () => {
-      try {
-        const r = await storeMod.backfillMemoryEmbeddings?.({ batchSize: 5 });
-        if (!r || r.checked === 0) clearInterval(backfillTimer);
-      } catch {}
-    }, 5 * 60_000);
-    backfillTimer.unref?.();
+    if (!embedderInitialized) {
+      embedderInitialized = true;
+      const memoryEmbedder = createEmbedder({
+        getApiKey: async () => (await voiceKey('gemini').catch(() => [null]))[0],
+        model: config.embeddingModel || 'gemini-embedding-001',
+        dims: 256,
+      });
+      storeMod.setMemoryEmbedder?.(memoryEmbedder);
+      setTimeout(() => { storeMod.backfillMemoryEmbeddings?.({ batchSize: 5 }).catch(() => {}); }, 2000).unref?.();
+      if (!backfillTimer) {
+        backfillTimer = setInterval(async () => {
+          try {
+            const r = await storeMod.backfillMemoryEmbeddings?.({ batchSize: 5 });
+            if (r?.checked === 0 && backfillTimer) {
+              clearInterval(backfillTimer);
+              backfillTimer = null;
+            }
+          } catch {}
+        }, 5 * 60_000);
+        backfillTimer.unref?.();
+      }
+    }
     retired.then((notes) => { if (notes.length) { retired = Promise.resolve([]); say(`${notes.join(' ')} Do it on the Model page in ${PANEL}.`, 'concerned'); } });
     ui({ kind: 'sound', on: config.sound });
     notchUi();
@@ -4005,17 +4136,27 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'login_item_status') onLoginStatus(m);
   else if (m.type === 'notch_screen') { notchScreen = !!m.on; notchUi(); dockUi(); voiceConfig(); menu(); }
   // The agents' corner: Stop, Allow / Don't allow, a file tile, Open folder, and closing a shelf or a failed row.
+  else if (m.type === 'cancel_coding_task' && m.taskId) {
+    const cancelled = codingDelegate.cancelTask(String(m.taskId));
+    if (!cancelled.ok) logLine('coding_cancel', { taskId: String(m.taskId), error: cancelled.error });
+  }
   else if (m.type === 'agent_stop') agents.stop(String(m.id));
   else if (m.type === 'agent_answer') agents.answer(String(m.id), m.allow === true);
   else if (m.type === 'agent_open') agents.openFile(String(m.id), String(m.path ?? '')).catch((e) => console.error('agent open', e));
   else if (m.type === 'agent_folder') agents.openFolder(String(m.id), { files: m.files === true }).catch((e) => console.error('agent folder', e));
   else if (m.type === 'agent_dismiss') agents.dismiss(String(m.id));
 }).on('close', () => {
-  // The app quit (or is restarting for an update): save a reply still running, let the last saves land, never hang.
   if (busy) syncSession();
   liveCall.hangUp('quit');
   stopWindowWatch();
-  agents.stopAll('quit');
+  if (backfillTimer) {
+    clearInterval(backfillTimer);
+    backfillTimer = null;
+  }
+  hands?.stopAll?.();
+  codingDelegate.shutdown();
+  agents.stopAll('quit', { shutdown: true });
+  extBridge.close().catch(() => {});
   mcp.dispose();
   closeSpare();
   Promise.race([flushWrites().then(() => storeMod.closeMemDb?.()), new Promise((r) => setTimeout(r, 3000))]).finally(() => process.exit(0));
@@ -4116,6 +4257,7 @@ function scheduleJobs() {
   }, wait);
 }
 scheduleJobs();
+setInterval(() => probeBrowserAvailability().catch(() => {}), 3000).unref?.();
 // Saved connections come up a moment after launch, so their tools are ready when first asked for.
 if (mcp.status().some((s) => s.enabled)) setTimeout(() => mcp.ready().then(() => panel(), (e) => console.error('mcp', e)), 5000).unref?.();
 

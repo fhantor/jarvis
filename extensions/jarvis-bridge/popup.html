@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Jarvis Bridge</title>
+  <style>
+    :root { color-scheme: dark; --bg:#071415; --panel:#0d2223; --line:#28535a; --ink:#e6fff8; --muted:#91b8b0; --ok:#78ffe2; --bad:#ff9984; }
+    * { box-sizing:border-box } body { margin:0; width:320px; background:var(--bg); color:var(--ink); font:12px/1.45 ui-monospace,Menlo,monospace }
+    main { padding:16px } h1 { margin:0 0 10px; font-size:15px; letter-spacing:.04em } .badge { display:inline-flex; align-items:center; gap:6px; padding:5px 9px; border:1px solid var(--line); border-radius:999px; color:var(--muted) }
+    .dot { width:7px; height:7px; border-radius:50%; background:var(--bad) }.badge.on .dot { background:var(--ok); box-shadow:0 0 8px var(--ok) }
+    label { display:block; margin:12px 0 5px; color:var(--muted) } input { width:100%; padding:8px 9px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--ink); font:inherit }
+    button { width:100%; margin-top:12px; padding:9px; border:1px solid var(--ok); border-radius:6px; background:#123c39; color:var(--ink); font:700 12px inherit; cursor:pointer }
+    p { margin:10px 0 0; color:var(--muted); font-size:10.5px } #msg { min-height:16px; color:var(--ok) }
+  </style>
+</head>
+<body><main>
+  <h1>Jarvis Bridge</h1>
+  <span id="badge" class="badge"><span class="dot"></span><span id="status">Disconnected</span></span>
+  <label for="token">Bridge Token</label><input id="token" type="password" autocomplete="off" placeholder="Paste Jarvis Bridge token">
+  <label for="port">Port</label><input id="port" type="number" min="1" max="65535" value="17373">
+  <button id="save">Save &amp; Connect</button>
+  <p>Copy the Bridge Token from Jarvis Panel and paste it here once.</p><div id="msg"></div>
+</main><script src="popup.js"></script></body></html>

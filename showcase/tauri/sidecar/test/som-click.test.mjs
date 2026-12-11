@@ -39,7 +39,7 @@ assert.ok(Math.abs(iou([0, 0, 10, 10], [5, 0, 10, 10]) - 1 / 3) < 0.001);
   assert.match(svg, /<svg[^>]*width="1000"/);
   assert.match(svg, />1</, 'the mark numbers are drawn into the in-memory buffer');
   const som = createSom();
-  await som.refresh({ turn: 4, controls: [{ id: 1, role: 'button', label: 'OK', bounds: [1, 2, 3, 4] }] });
+  await som.refresh({ turn: 4, controls: [{ id: 1, role: 'button', label: 'OK', bounds: [1, 2, 24, 24] }] });
   assert.equal(som.find(1).label, 'OK');
   assert.equal(som.find(99), null);
   som.clear();
@@ -78,18 +78,28 @@ const yes = (c) => ({ type: 'noul', value: true, noul: c, confidence: c });
 const choice = (id, c) => ({ type: 'choice', value: String(id), choice: String(id), probabilities: {}, confidence: c });
 const safeLayer = () => layer({ injection: no(0.9), destructive: no(0.9), exfiltration: no(0.9), landed: no(0.9) });
 const decisionOf = (l) => ({ enabled: () => true, layer: () => l, threshold: () => 0.7 });
-function harness({ answer = 'no', decision = null, allow = true, skipAllow = () => true, clickConfidence = () => 0.75, postClickVerify = () => false, ui = () => {} } = {}) {
+function harness({ answer = 'no', decision = null, allow = true, skipAllow = () => true, clickConfidence = () => 0.75, postClickVerify = () => false, ui = () => {}, browserBridge = null } = {}) {
   const asked = [];
   const ask = async (o) => { asked.push(o.placeholder); return typeof answer === 'function' ? answer(asked.length) : answer; };
   const { tools, cursorContext } = createTools({
     allowActions: () => allow, ui, ask, openUrl: async () => {}, onCommitments: async () => {}, showList: () => {}, fmtWhen: String,
     commitmentsText: () => '', userName: 'Test', workdir: TMP, skipAllow,
-    som: fakeSom(), decision, clickConfidence, postClickVerify,
+    som: fakeSom(), decision, clickConfidence, postClickVerify, browserBridge,
   });
   return { tool: (n) => tools.find((t) => t.name === n), asked, cursorContext };
 }
+
 const acts = () => (fs.existsSync(actsLog) ? fs.readFileSync(actsLog, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : []);
 fs.rmSync(actsLog, { force: true });
+{
+  // A browser bridge result is not success merely because the object exists: ok:false must fall through to UIA.
+  const failingBridge = { mode: 'extension', click: async () => ({ ok: false, error: 'Target control is gone' }) };
+  const h = harness({ answer: 'yes', decision: decisionOf(safeLayer()), browserBridge: failingBridge });
+  const out = await h.tool('act_on_mark').execute({ id: 4 });
+  assert.match(out, /Method: (?:uia|borrow-click)/);
+  assert.equal(acts().length, 1, 'UIA fallback ran after the extension reported failure');
+  fs.rmSync(actsLog, { force: true });
+}
 {
   const h = harness({ allow: false, decision: decisionOf(safeLayer()) });
   await assert.rejects(h.tool('act_on_mark').execute({ id: 1 }), /Allow File Edits/);
@@ -215,7 +225,7 @@ console.log('preview ring overlay tests: passed');
 }
 {
   // End-to-end tool path: read_window → list_marks preserves OCR + mon, dedupes DPR 1.5 DOM with UIA in points,
-  // act_on_mark keeps lastRead.win for UIA marks even with DOM active, and skips screenSample when postClickVerify is off.
+  // act_on_mark keeps lastRead.win for UIA marks even with DOM active and uses closed-loop fingerprints.
   const callsLog = path.join(TMP, 'calls.log');
   const prevHands = process.env.JARVIS_HANDS;
   const ocrHands = path.join(TMP, 'hands-ocr.mjs');
@@ -264,7 +274,7 @@ console.log(JSON.stringify(o));
   assert.ok(saveMark, 'non-overlapping UIA mark present');
   await tools.find((t) => t.name === 'act_on_mark').execute({ id: saveMark.id });
   const helperCalls = fs.readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  assert.equal(helperCalls.some((a) => a[0] === 'ui' && a[1] === 'front'), false, 'no extra ui read when postClickVerify is off');
+  assert.ok(helperCalls.filter((a) => a[0] === 'ui' && a[1] === 'front').length >= 2, 'pre/post fingerprints read the controls');
   const actCall = helperCalls.find((a) => a[0] === 'act');
   assert.equal(JSON.parse(actCall[1]).window, 42, 'UIA mark fallback retains lastRead.win even with DOM active');
   const sidekickSrc = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');

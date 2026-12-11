@@ -174,7 +174,7 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(args) + '\\n');
 const win = { id: 42, app: 'Brave', title: 'X / Home', bounds: [0, 0, 1280, 800] };
-if (args[0] === 'focus') console.log(JSON.stringify({ ok: true, window: win }));
+if (args[0] === 'focus') console.log(JSON.stringify({ ok: true, hwnd: 42, app: 'Brave', title: 'X / Home', state: 'restore', restored: true, maximized: false }));
 else if (args[0] === 'ui') console.log(JSON.stringify({ ok: true, window: win, controls: [{ id: 1, role: 'heading', label: 'Post 1' }], texts: ['Hello from UIA fallback'], elsewhere: [] }));
 else if (args[0] === 'act') console.log(JSON.stringify({ ok: true, window: win, done: ['scroll'] }));
 else if (args[0] === 'windows') console.log(JSON.stringify({ ok: true, windows: [win] }));

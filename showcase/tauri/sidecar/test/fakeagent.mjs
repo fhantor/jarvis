@@ -17,6 +17,15 @@ const ANSWER = [
   ['finish', { outcome: 'GPT-6 and Claude 6 came out this week.' }],
   ['finish', { outcome: 'GPT-6 and Claude 6 came out this week.', report: 'GPT-6 and Claude 6 both came out this week.\nSources: https://example.com/news', place: 'https://example.com/news' }],
 ];
+const BRIDGE = [
+  ['read_browser_page', { target: 'Cards' }],
+  ['finish', { outcome: 'Read the page through Jarvis Bridge.', report: 'The extension bridge reached the browser.' }],
+];
+const BRIDGE_OFFLINE = [
+  ['read_browser_page', { target: 'Cards' }],
+  ['read_browser_page', { target: 'Cards' }],
+  ['finish', { outcome: 'Checked the offline bridge.', report: 'The unavailable extension did not claim a page action.' }],
+];
 
 // An operator (a long task in other apps, from a Live call): the same scroll four times on a window that never
 // changes, so the loop guard refuses the fourth, then a look, two sends and a report.
@@ -40,7 +49,8 @@ export default class FakeAgent {
     async function* run() {
       o.running = true;
       let i = 0;
-      for (const [name, args] of /You work other apps/.test(o.o.system) ? OPERATOR : /wants an answer, not a file/.test(o.o.system) ? ANSWER : STEPS) {
+      const steps = (process.env.JARVIS_FAKE_BRIDGE_OFFLINE || process.env.JARVIS_FAKE_BRIDGE_TIMEOUT) ? BRIDGE_OFFLINE : process.env.JARVIS_FAKE_BRIDGE ? BRIDGE : /(You work other apps|unified desktop operator)/.test(o.o.system) ? OPERATOR : /wants an answer, not a file/.test(o.o.system) ? ANSWER : STEPS;
+      for (const [name, args] of steps) {
         const id = `t${++i}`;
         yield { type: 'tool_call_start', toolCallId: id, name, args };
         let isError = false, result;

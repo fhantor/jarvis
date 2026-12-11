@@ -9,8 +9,9 @@ import { createWebFetchTool, createWebSearchTool, runSideWebSearch, runSideWebSe
 import { searchTinyfish } from './tinyfish.mjs';
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
-import { ASK, BLOCK, checkBrowserAction, checkDrawAction, checkFetch, checkFocusApp, checkOpen, checkRead, checkWrite, classifyCommand, decisionGate, isRiskyClick, isYes, riskyKind } from './safety.mjs';
-import { createSom } from './som.mjs';
+import { ASK, BLOCK, SAFE, checkBrowserAction, checkDrawAction, checkFetch, checkFocusApp, checkOpen, checkPathAccess, checkRead, checkWrite, classifyCommand, decisionGate, inReadOnly, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { listDrives, scanLargeFiles } from './disk-scanner.mjs';
+import { createSom, formatMarkState, matchControlAlias } from './som.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
@@ -23,16 +24,75 @@ import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { createWindowWatcher } from './windowwatch.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, saveSkill, screenSkill, skillFiles } from './skills.mjs';
+import { boardToMarkdown, normalizeVisualBoard } from './visual-board.mjs';
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
  *  beat and stays free (livebrain.mjs). */
-export const SLOW_TOOLS = new Set(['web_search', 'web_fetch', 'see_photo', 'take_screenshot', 'read_window', 'act_in_app', 'read_browser_page', 'focus_app', 'run_command', 'search_files', 'list_windows', 'read_youtube', 'read_reddit', 'diagnose_system', 'zoom_cursor_region']);
+export const SLOW_TOOLS = new Set(['web_search', 'web_fetch', 'see_photo', 'take_screenshot', 'read_window', 'act_in_app', 'read_browser_page', 'focus_app', 'run_command', 'search_files', 'list_windows', 'read_youtube', 'read_reddit', 'diagnose_system', 'disk_usage', 'zoom_cursor_region']);
+
+const visualBoardNodeSchema = z.object({
+  id: z.string(), label: z.string().optional(), name: z.string().optional(), title: z.string().optional(), text: z.string().optional(),
+  sub: z.string().optional(), tone: z.enum(['accent', 'success', 'warn', 'neutral']).optional(),
+}).passthrough();
+const visualBoardEdgeSchema = z.object({
+  from: z.string(), to: z.string(), label: z.string().optional(),
+}).passthrough();
+const visualBoardItemSchema = z.object({
+  title: z.string().optional(), body: z.string().optional(), badge: z.string().optional(),
+  label: z.string().optional(), name: z.string().optional(), text: z.string().optional(),
+  detail: z.string().optional(), checked: z.boolean().optional(),
+}).passthrough();
+const visualBoardBlockSchema = z.object({
+  type: z.enum(['flowchart', 'svg', 'steps', 'comparison', 'checklist', 'callout', 'code']),
+  heading: z.string().optional(),
+  direction: z.enum(['horizontal', 'vertical']).optional(),
+  nodes: z.array(visualBoardNodeSchema).optional(),
+  edges: z.array(visualBoardEdgeSchema).optional(),
+  links: z.array(visualBoardEdgeSchema).optional(),
+  svg: z.string().optional(),
+  items: z.array(visualBoardItemSchema).optional(),
+  steps: z.array(visualBoardItemSchema).optional(),
+  headers: z.array(z.string()).optional(),
+  columns: z.array(z.string()).optional(),
+  rows: z.array(z.array(z.string())).optional(),
+  tone: z.enum(['info', 'tip', 'warn']).optional(),
+  body: z.string().optional(), text: z.string().optional(),
+  lang: z.string().optional(), code: z.string().optional(),
+}).passthrough();
+const codingAgentSchema = z.object({
+  action: z.enum(['start', 'status', 'list', 'cancel']),
+  prompt: z.string().optional().describe('Detailed diagnosis or coding instructions (required for start)'),
+  cwd: z.string().optional().describe('Absolute path to the target repository/workspace directory (required for start)'),
+  agent: z.enum(['auto', 'codex', 'opencode', 'hermes']).optional().describe('Preferred local coding agent (default: auto)'),
+  title: z.string().optional().describe('Short 3-6 word label for the dock progress card'),
+  taskId: z.string().optional().describe('Task ID for status or cancel'),
+});
 
 const HOME = os.homedir();
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
 /** A tool's path → itself when it's full (or starts with ~), else joined to dir. */
 export const resolveAt = (p, dir) => { const s = String(p ?? ''); return /^~(?=$|\/|\\)/.test(s) || path.isAbsolute(s) || /^[a-z]:[\\/]/i.test(s) ? s : path.join(dir, s); };
 const clip = (s, n) => (s.length > n ? s.slice(0, n) + `\n…(${s.length - n} more characters)` : s);
+/** Resolve YouTube from active/background tabs without ever guessing among multiple background tabs. */
+export function chooseYouTubeTab(tabs, { query = '', which = 'current' } = {}) {
+  const yt = (Array.isArray(tabs) ? tabs : []).filter((t) => /(youtube\.com|youtu\.be)/i.test(String(t?.url ?? '')));
+  if (query) {
+    const q = String(query).toLowerCase();
+    const best = yt.map((t) => {
+      const hay = `${t.title ?? ''} ${t.url ?? ''}`.toLowerCase();
+      return { t, score: hay.includes(q) ? (String(t.title ?? '').toLowerCase() === q ? 3 : 2) : 0 };
+    }).filter((x) => x.score > 0).sort((a, b) => b.score - a.score || Number(b.t.active) - Number(a.t.active))[0]?.t;
+    if (best) return { target: best, background: !best.active };
+    return null;
+  }
+  const active = (Array.isArray(tabs) ? tabs : []).find((t) => t.active);
+  if ((which === 'current' || which === 'any') && active && /(youtube\.com|youtu\.be)/i.test(String(active.url ?? ''))) {
+    return { target: active, background: false };
+  }
+  if (yt.length === 1) return { target: yt[0], background: !yt[0].active };
+  if (yt.length > 1) return { needsDisambiguation: true, youtubeTabs: yt };
+  return {};
+}
 // windowsHide: no console window flashing up for each command or screenshot on Windows.
 // onLine: called with each line of stderr as it arrives (the hands helper's live progress).
 export const run = (cmd, args, { onLine, onSpawn, ...opts } = {}) => new Promise((res) => {
@@ -51,7 +111,10 @@ export const run = (cmd, args, { onLine, onSpawn, ...opts } = {}) => new Promise
 // Start-Process only finds programs on PATH or in App Paths; Store apps and per-user installs (Spotify, Roblox, #81)
 // are found by their Start menu name and started through shell:AppsFolder.
 const WIN_OPEN = "try { if ($env:JARVIS_OPEN_APP) { Start-Process -FilePath $env:JARVIS_OPEN_APP -ArgumentList ('\"' + $env:JARVIS_OPEN + '\"') -ErrorAction Stop } else { Start-Process -FilePath $env:JARVIS_OPEN -ErrorAction Stop } } catch { $e = $_; $n = $env:JARVIS_OPEN; $a = $null; if (-not $env:JARVIS_OPEN_APP -and $n -notmatch '[\\\\/:]') { $w = [WildcardPattern]::Escape($n); $all = @(Get-StartApps -ErrorAction SilentlyContinue); $a = $all | Where-Object { $_.Name -eq $n } | Select-Object -First 1; if (-not $a) { $a = $all | Where-Object { $_.Name -like ($w + '*') } | Select-Object -First 1 }; if (-not $a) { $a = $all | Where-Object { $_.Name -like ('*' + $w + '*') } | Select-Object -First 1 } }; if ($a) { Start-Process -FilePath ('shell:AppsFolder\\' + $a.AppID) } else { [Console]::Error.WriteLine('Unable to find application: ' + $e.Exception.Message); exit 1 } }";
-export const winOpen = (target, app = '') => run('powershell', ['-NoProfile', '-NonInteractive', '-Command', WIN_OPEN], { env: { ...process.env, JARVIS_OPEN: target, JARVIS_OPEN_APP: app } });
+export const winOpen = async (target, app = '') => {
+  const result = await run('powershell', ['-NoProfile', '-NonInteractive', '-Command', WIN_OPEN], { env: { ...process.env, JARVIS_OPEN: target, JARVIS_OPEN_APP: app } });
+  return { ...result, ok: !result.err };
+};
 // run_command's shell. Windows: cmd /d /s /c "…" passed as is (what Node's shell: true does); handed over as a plain
 // argument, Node escaped its quotes as \" which cmd doesn't read, so any command with quotes in it broke.
 export const shellFor = (command, platform = process.platform, env = process.env) => (platform === 'win32'
@@ -327,12 +390,37 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, tinyfishKey = () => null, searchProvider = () => 'auto', pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, decision = null, som = null, browserBridge = null, clickConfidence = () => 0.75, postClickVerify = () => false, dataDir = STORE_DIR }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, tinyfishKey = () => null, searchProvider = () => 'auto', pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, decision = null, som = null, browserBridge = null, codingDelegate = null, liveLedger = null, syncLiveLedger = () => {}, flashCard = () => {}, emitIpc = () => {}, onVisualBoard = null, onHumanYield = () => {}, clickConfidence = () => 0.75, postClickVerify = () => false, fullDriveAccess = () => true, dataDir = STORE_DIR }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
   // readOnly: folders write_file and run_command never change (the second brain's _raw, safety.mjs).
   const at = (p) => resolveAt(p, fileDir() || workdir);
+  const fullAccess = () => fullDriveAccess() !== false;
+  const askPath = (verdict, ctx) => (verdict.force ? forceConfirm : confirm)(`${verdict.reason} Go ahead?`, ctx);
+
+  async function checkedReadPath(p, ctx, { recursive = false } = {}) {
+    const target = at(p), ro = readOnly(), allowRaw = inReadOnly(target, HOME, ro);
+    const access = checkPathAccess(target, { mode: recursive ? 'search' : 'read', fullDriveAccess: fullAccess(), allowRaw });
+    const read = checkRead(target, HOME, { recursive, readOnly: ro, fullDriveAccess: fullAccess(), allowRaw });
+    const denied = access.level === BLOCK ? access : read.level === BLOCK ? read : null;
+    if (denied) throw new Error(`Blocked for safety: ${denied.reason}`);
+    const ask = access.level === ASK ? access : read.level === ASK ? read : null;
+    if (ask && !(await askPath(ask, ctx))) throw new Error(`${userName} said no, so I didn't access ${p}.`);
+    return read.path;
+  }
+
+  async function checkedWritePath(p, ctx, { exists }) {
+    const target = at(p), w = checkWrite(target, HOME, { exists, own, readOnly: readOnly(), fullDriveAccess: fullAccess() });
+    // An agent's own existing output stays directly writable; all third-party overwrites still force a yes.
+    const ownSafe = exists && own && w.level === SAFE;
+    const access = ownSafe ? { level: SAFE, tier: SAFE, reason: '', allowed: true } : checkPathAccess(target, { mode: 'write', exists, fullDriveAccess: fullAccess() });
+    const denied = w.level === BLOCK ? w : access.level === BLOCK ? access : null;
+    if (denied) throw new Error(`Blocked for safety: ${denied.reason}`);
+    const ask = w.level === ASK && w.force ? w : access.level === ASK ? access : w.level === ASK ? w : null;
+    if (ask && !(await askPath(ask, ctx))) throw new Error(`${userName} said no, so I didn't write ${p}.`);
+    return w.path;
+  }
   const where = workdir === HOME ? "the user's home folder" : `its working folder (${workdir})`;
   let axNudged = 0;
   let lastShot = null; // how the latest screenshot's pixels map to screen points (see pointing.mjs)
@@ -404,7 +492,10 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
         throw new Error('Accessibility is off for Jarvis, so I can\'t read or control other apps yet. I just opened System Settings → Privacy & Security → Accessibility: switch on Jarvis there, then ask again. Tell the user exactly that, briefly.');
       }
       // What an act plan did before it stopped, in the helper's words.
-      throw Object.assign(new Error(res.error || 'That did not work.'), Array.isArray(res.done) ? { done: res.done } : {});
+      throw Object.assign(new Error(res.error || res.message || 'That did not work.'), {
+        ...(res.code ? { code: res.code } : {}), ...(res.app ? { app: res.app } : {}), ...(res.title ? { title: res.title } : {}),
+        ...(Array.isArray(res.done) ? { done: res.done } : {}),
+      });
     }
     return res;
   }
@@ -463,6 +554,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const r = await decisionGate({
       kind, action, untrustedText: untrustedNow(), highImpact,
       decision: decision.layer?.(), threshold: decision.threshold?.() ?? 0.7,
+      skipAllow: !!skipAllow(),
     });
     if (r.level === BLOCK) throw new Error(`Blocked for safety: ${r.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
     if (r.level === ASK && !(await forceConfirm(`${r.reason} Go ahead?`, ctx))) {
@@ -473,24 +565,131 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
 
   // Layer B marks: ephemeral 1..N IDs over fused DOM/UIA/OCR boxes for this turn, built on demand by list_marks.
   const marks = som ?? createSom();
-  const markLine = (m) => `${m.id} ${m.role}${m.label ? ` "${m.label}"` : ''} [${m.source}] [${m.bounds.map((v) => Math.round(v)).join(',')}]`;
+  const markLine = (m) => `${m.id} ${m.role}${m.label ? ` "${m.label}"` : ''}${formatMarkState(m.state, m.sensitive)} [${m.source}] [${m.bounds.map((v) => Math.round(v)).join(',')}]`;
+  const annotatedMarkLine = (m) => `${m.id}: ${m.role}${m.label ? ` "${m.label}"` : ''}${formatMarkState(m.state, m.sensitive)} [${m.bounds.map((v) => Math.round(v)).join(',')}]`;
+  async function refreshMarkState(force = false) {
+    const read = lastRead?.turn === turn ? lastRead : null;
+    if (force || !marks.list().length || marks.turn !== turn) {
+      const shotMon = lastShot?.turn === turn ? lastShot?.mon : null;
+      await marks.refresh({ turn, controls: read?.controls ?? [], ocr: [...(read?.ocr ?? []), ...(read?.texts ?? [])], domMon: read?.mon ?? shotMon ?? null });
+    }
+    return marks.list();
+  }
+  const ghostCursor = (x, y, label, state = 'move') => {
+    try { if (Number.isFinite(x) && Number.isFinite(y)) ui({ kind: 'ghost_cursor', x, y, label, state }); } catch {}
+  };
+  const highlightTarget = (bounds, label = '', mode = 'point', ttlMs = 1800) => {
+    const box = Array.isArray(bounds) ? bounds : bounds && typeof bounds === 'object'
+      ? [bounds.x ?? bounds.left, bounds.y ?? bounds.top, bounds.w ?? bounds.width, bounds.h ?? bounds.height]
+      : null;
+    if (!box || box.length < 4 || !box.every(Number.isFinite)) return;
+    const [x, y, w, h] = box;
+    try { ui({ kind: 'highlight_target', mode, x, y, w, h, bounds: [x, y, w, h], label: String(label ?? ''), ttlMs }); } catch {}
+  };
+  const hideGhostCursor = () => { try { ui({ kind: 'ghost_cursor', state: 'hide' }); } catch {} };
+  let borrowWindowUntil = 0;
+  async function tryBorrowClick(handsFn, x, y, button = 'left') {
+    if (process.platform !== 'win32' || typeof handsFn !== 'function') return { ok: false, skipped: true };
+    const ix = String(Math.round(Number(x))), iy = String(Math.round(Number(y)));
+    try { return await handsFn('borrow-click', ix, iy, button) ?? { ok: false }; }
+    catch (err) {
+      if (err?.code === 'elevated_window' || /elevated_window/i.test(String(err?.message ?? ''))) {
+        return { ok: false, code: 'elevated_window', message: err.message };
+      }
+      return { ok: false, error: err?.message ?? String(err) };
+    }
+  }
+  const mouseDistance = (a, b) => Math.hypot(Number(b.x) - Number(a.x), Number(b.y) - Number(a.y));
+  async function humanYieldCheck() {
+    if (!HANDS || Date.now() < borrowWindowUntil) return null;
+    const a = await hands('cursor').catch(() => null);
+    await new Promise((r) => setTimeout(r, 80));
+    const b = await hands('cursor').catch(() => null);
+    if (a?.ok && b?.ok && mouseDistance(a, b) > 35) {
+      hideGhostCursor();
+      try { onHumanYield(); } catch {}
+      return { ok: false, code: 'human_yield', message: 'User moved mouse — paused action.' };
+    }
+    return null;
+  }
+  async function actionFingerprint() {
+    const [front, sample] = await Promise.all([frontNow().catch(() => null), screenSample()]);
+    return {
+      frontTitle: String(front?.title ?? front?.app ?? ''),
+      controlCount: sample?.controls?.length ?? 0,
+      focused: String(sample?.controls?.find?.((c) => c?.focused)?.label ?? ''),
+      text: sampleText(sample),
+    };
+  }
+  const fingerprintChanged = (a, b) => !!a && !!b && (a.frontTitle !== b.frontTitle || a.controlCount !== b.controlCount || a.focused !== b.focused || a.text !== b.text);
+  async function annotateShot(shot, list) {
+    const image = shot?.content?.find?.((c) => c.type === 'image');
+    if (!image?.data || !lastShot || !list.length || process.platform !== 'win32') return shot;
+    const input = path.join(os.tmpdir(), `jarvis-ann-in-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
+    const output = path.join(os.tmpdir(), `jarvis-ann-out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
+    const spec = path.join(os.tmpdir(), `jarvis-ann-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.json`);
+    await fs.writeFile(input, Buffer.from(image.data, 'base64'));
+    const [gw, gh] = lastShot.size ?? [1, 1];
+    const normalized = list.map((m) => ({
+      id: m.id,
+      x: Math.max(0, Math.min(1, (m.bounds[0] - lastShot.origin[0]) / (lastShot.sx * gw))),
+      y: Math.max(0, Math.min(1, (m.bounds[1] - lastShot.origin[1]) / (lastShot.sy * gh))),
+      w: Math.max(0.002, Math.min(1, m.bounds[2] / (lastShot.sx * gw))),
+      h: Math.max(0.002, Math.min(1, m.bounds[3] / (lastShot.sy * gh))),
+    }));
+    await fs.writeFile(spec, JSON.stringify(normalized));
+    const ps = [
+      'Add-Type -AssemblyName System.Drawing',
+      '$img=[System.Drawing.Image]::FromFile($env:JARVIS_ANN_IN)',
+      '$g=[System.Drawing.Graphics]::FromImage($img)',
+      "$g.SmoothingMode='AntiAlias';$pen=New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255,0,210,255)),2",
+      "$fill=New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(245,0,190,235));$text=New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::Black);$font=New-Object System.Drawing.Font('Segoe UI',12,[System.Drawing.FontStyle]::Bold,[System.Drawing.GraphicsUnit]::Pixel)",
+      "$marks=Get-Content -LiteralPath $env:JARVIS_ANN_SPEC -Raw|ConvertFrom-Json;foreach($m in $marks){$x=[int]($m.x*$img.Width);$y=[int]($m.y*$img.Height);$w=[Math]::Max(6,[int]($m.w*$img.Width));$h=[Math]::Max(6,[int]($m.h*$img.Height));$g.DrawRectangle($pen,$x,$y,$w,$h);$label=[string]$m.id;$tw=[int](8+$label.Length*8);$g.FillRectangle($fill,$x,$y,$tw,20);$g.DrawString($label,$font,$text,$x+4,$y+1)}",
+      '$g.Dispose();$pen.Dispose();$fill.Dispose();$text.Dispose();$font.Dispose();$img.Save($env:JARVIS_ANN_OUT,[System.Drawing.Imaging.ImageFormat]::Png);$img.Dispose()',
+    ].join(';');
+    try {
+      const r = await run('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], {
+        env: { ...process.env, JARVIS_ANN_IN: input, JARVIS_ANN_OUT: output, JARVIS_ANN_SPEC: spec },
+      });
+      if (r.err) return shot;
+      const text = shot.content.find((c) => c.type === 'text')?.text ?? 'Marked screenshot.';
+      return { content: [
+        { type: 'text', text: `${text}\n${list.map(annotatedMarkLine).join('\n')}` },
+        { type: 'image', mediaType: 'image/png', data: (await fs.readFile(output)).toString('base64') },
+      ] };
+    } finally {
+      await Promise.all([fs.unlink(input).catch(() => {}), fs.unlink(output).catch(() => {}), fs.unlink(spec).catch(() => {})]);
+    }
+  }
   const clamp01 = (n) => { const v = Number(n); return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0; };
   // Layer C: a short target ring on the overlay before a click, and a forced yes when the choice was uncertain.
   const previewRing = (bounds, ms = 200) => { try { ui({ kind: 'hands', preview: { bounds, ms }, on: true }); } catch { /* overlay not open */ } };
   const screenSample = async () => {
     try { const r = await hands('ui', 'front'); return { controls: r?.controls ?? [], texts: r?.texts ?? [] }; } catch { return null; }
   };
-  const sampleText = (s) => `${(s?.controls ?? []).map((c) => c.label ?? '').join('|')}|${(s?.texts ?? []).join('|')}`.slice(0, 1200);
+  const sampleText = (s) => (s?.text != null ? String(s.text) : `${(s?.controls ?? []).map((c) => c.label ?? '').join('|')}|${(s?.texts ?? []).join('|')}`).slice(0, 1200);
   const verifyMarkClick = async ({ before, after, mark }) => {
     if (!postClickVerify() || sampleText(before) !== sampleText(after)) return '';
     const layer = decision?.enabled?.() && decision.layer?.();
-    if (!layer) return 'The screen did not change, so the click may have missed.';
+    if (!layer) return 'Note: no foreground/focus change detected; the click may have missed.';
     const r = await layer.decide({
       input: { text: `Clicked mark ${mark.id} "${mark.label}" at ${mark.bounds.map((v) => Math.round(v)).join(',')}; the screen text was the same before and after: ${sampleText(before).slice(0, 600)}` },
       questions: { landed: { type: 'noul', instructions: 'Did that click land and change anything, given that the screen text looked the same before and after?', criteria: { true_description: 'yes, it landed', false_description: 'no, it probably missed' } } },
     });
     const a = r?.answers?.landed;
-    return a && !a.value && clamp01(a.confidence) >= 0.7 ? 'The quick check thinks the click missed; check the screen.' : 'The screen did not change, so the click may have missed.';
+    return a && !a.value && clamp01(a.confidence) >= 0.7
+      ? 'The quick check thinks the click missed; check the screen. Note: no foreground/focus change detected.'
+      : 'Note: no foreground/focus change detected; the click may have missed.';
+  };
+  const browserDiffNote = (diff) => {
+    if (!diff) return 'Warning: the browser reported success without a DOM diff; verify the result visually.';
+    if (diff.urlChanged) return `Verified: URL changed to ${String(diff.url ?? '').slice(0, 240)}.`;
+    if (Number(diff.addedDialogs) > 0) return `Verified: dialog/menu opened (${Math.max(0, Number(diff.mutationCount) || 0)} DOM updates).`;
+    if (diff.titleChanged) return `Verified: page title changed to ${String(diff.title ?? '').slice(0, 180)}.`;
+    if (diff.focusChanged) return `Verified: focus moved to ${String(diff.focusedTag ?? 'the target')}.`;
+    if (diff.noChange) return 'Warning: no DOM/URL/focus change detected — target may need a retry or scroll.';
+    if (Number(diff.mutationCount) > 0) return `Verified: ${Number(diff.mutationCount)} DOM update${Number(diff.mutationCount) === 1 ? '' : 's'}.`;
+    return 'Warning: no DOM/URL/focus change detected — target may need a retry or scroll.';
   };
 
   // Point & Speak: a compact, capped description of what the pointer is over. The hands helper answers with the
@@ -596,12 +795,12 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   }
 
   // The helper's screenshot: one window or app (even behind others), or the screen; shrunk by the helper itself.
-  async function handsShot(file, t) {
+  async function handsShot(file, t, max = '1568') {
     const spec = t === 'screen' || t === 'front' || t.startsWith('window:') ? t : `app:${t}`;
     // Shot straight away, with nothing played on screen (Jarvis only shows a "looking" tag).
     // 1568 px is Claude's own cap; a bigger image gets shrunk again and its coordinates drift. The helper shrinks it
     // itself and says the final size; an older helper doesn't, so sips does it here.
-    const res = await hands('capture', file, spec, '1568');
+    const res = await hands('capture', file, spec, max);
     const size = Array.isArray(res.pixels) && res.pixels.length === 2 ? res.pixels : await fitImage(file);
     const bounds = res.window?.bounds ?? res.bounds;
     // area: what the picture covers when it's more than the window (its child windows too); bounds still tell
@@ -620,13 +819,21 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   }
   // target: "screen", "front" (the window you're working in), an app name ("browser", "Safari", "Figma"),
   // or "window:<id>" from list_windows. Apps that are open but hidden or minimised are brought forward.
-  async function screenshot({ target = 'screen' } = {}, ctx) {
+  async function screenshot({ target = 'screen', annotated = false } = {}, ctx) {
     const file = path.join(os.tmpdir(), `sidekick-${Date.now()}.jpg`);
     // Windows without the helper (or when it fails on the whole screen): PowerShell's screenshot below.
     const viaHands = process.platform === 'darwin' || (process.platform === 'win32' && HANDS);
     const t = String(target || 'screen').trim();
-    const shot = viaHands ? await handsShot(file, t).catch((e) => { if (process.platform === 'win32' && t === 'screen') return null; throw e; }) : null;
-    if (shot) return shot;
+    const finishShot = async (shot) => {
+      if (!annotated || !shot) return shot;
+      const readTarget = t === 'screen' ? 'front' : t;
+      const read = await hands('ui', readTarget).catch(() => null);
+      if (read?.window) lastRead = { win: read.window.id, app: read.window.app, mon: read.mon ?? null, controls: read.controls ?? [], ocr: read.ocr ?? [], texts: read.texts ?? [], turn };
+      const list = await refreshMarkState(true);
+      return annotateShot(shot, list);
+    };
+    const shot = viaHands ? await handsShot(file, t, annotated ? '1280' : '1568').catch((e) => { if (process.platform === 'win32' && t === 'screen') return null; throw e; }) : null;
+    if (shot) return finishShot(shot);
     if (process.platform === 'win32') {
       // DPI-aware (or scaled displays capture only the top-left part), shrunk to Claude's 1568 px cap, and the
       // file path passed by environment variable so odd characters in it can't break the script.
@@ -652,7 +859,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       lastShot = pw && iw && sc ? { ...shotMap([0, 0, pw / sc, ph / sc], iw, ih, scale, null), bounds: [0, 0, pw / sc, ph / sc], win: null, mon: null, turn } : null;
       const data = (await fs.readFile(file)).toString('base64');
       fs.unlink(file).catch(() => {});
-      return { content: [{ type: 'text', text: `Screenshot of the main display${iw ? shotUnits(iw, ih, scale, 'draw') : ''}.` }, { type: 'image', mediaType: 'image/jpeg', data }] };
+      return finishShot({ content: [{ type: 'text', text: `Screenshot of the main display${iw ? shotUnits(iw, ih, scale, 'draw') : ''}.` }, { type: 'image', mediaType: 'image/jpeg', data }] });
     }
     if (!LINUX) throw new Error(`Screenshots aren't available on ${process.platform}.`);
     // Linux: the app takes it (the X screen, or the desktop's screenshot portal on Wayland), shrunk to Claude's cap,
@@ -664,7 +871,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const scale = pointScale();
     lastShot = iw && ih && b ? { ...shotMap(b, iw, ih, scale, null), bounds: b, win: null, mon: null, turn } : null;
     const whole = t === 'screen' ? '' : ' (one app\'s window can\'t be captured alone on Linux, so this is the whole desktop)';
-    return { content: [{ type: 'text', text: `Screenshot of the whole desktop${whole}${iw ? shotUnits(iw, ih, scale, 'draw') : ''}.` }, await imageBlock(file, 'image/jpeg')] };
+    return finishShot({ content: [{ type: 'text', text: `Screenshot of the whole desktop${whole}${iw ? shotUnits(iw, ih, scale, 'draw') : ''}.` }, await imageBlock(file, 'image/jpeg')] });
   }
 
   // ---------- drawing on screen (the draw tool) ----------
@@ -1072,8 +1279,8 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   const tools = [
     {
       name: 'take_screenshot',
-      description: "Look at the user's screen. target: 'front' = just the window they're working in (best default when they say 'this' or 'here'), an app name like 'browser', 'Safari', 'Figma' or 'Notes' (works even if it's hidden behind other windows), 'window:<id>' from list_windows, or 'screen' for everything.",
-      parameters: z.object({ target: z.string().optional() }), execute: screenshot,
+      description: "Look at the user's screen. target: 'front' = just the window they're working in (best default when they say 'this' or 'here'), an app name like 'browser', 'Safari', 'Figma' or 'Notes' (works even if it's hidden behind other windows), 'window:<id>' from list_windows, or 'screen' for everything. annotated: number clickable controls directly on the image for visual grounding.",
+      parameters: z.object({ target: z.string().optional(), annotated: z.boolean().optional() }), execute: screenshot,
     },
     // The hands helper's tools: on macOS always (they explain what's missing), elsewhere when the helper is there.
     ...(process.platform === 'darwin' || HANDS ? [
@@ -1099,21 +1306,17 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       },
       {
         name: 'list_marks',
-        description: 'Number the clickable things on the current screen or page (browser DOM, UI Automation and OCR), so act_on_mark can act on one by number. Browser DOM bounds are used when a local Chrome/Edge debugging port is available; UIA and OCR fill the rest. Call read_window first when you need the window\'s own labels.',
-        parameters: z.object({ refresh: z.boolean().optional() }),
-        execute: async ({ refresh = false } = {}) => {
-          const read = lastRead?.turn === turn ? lastRead : null; // a read from an earlier request must not silently mark today's screen
-          if (refresh || !marks.list().length || marks.turn !== turn) {
-            const shotMon = lastShot?.turn === turn ? lastShot?.mon : null;
-            await marks.refresh({ turn, controls: read?.controls ?? [], ocr: [...(read?.ocr ?? []), ...(read?.texts ?? [])], domMon: read?.mon ?? shotMon ?? null });
-          }
-          const list = marks.list();
+        description: 'Number the clickable things on the current screen or page (browser DOM, UI Automation and OCR), so act_on_mark can act on one by number. Browser DOM bounds are used when the Jarvis Bridge extension (or local CDP port) is available; UIA and OCR fill the rest. annotated: return a numbered screenshot for icon-only or visually ambiguous controls.',
+        parameters: z.object({ refresh: z.boolean().optional(), annotated: z.boolean().optional() }),
+        execute: async ({ refresh = false, annotated = false } = {}) => {
+          if (annotated) return screenshot({ target: 'front', annotated: true });
+          const list = await refreshMarkState(refresh);
           return list.length ? list.map(markLine).join('\n') : 'No marks: no browser page, window controls or OCR text found. Read the window or take a screenshot first.';
         },
       },
       {
         name: 'act_on_mark',
-        description: 'Click, fill or choose on a numbered mark from list_marks. Give id, or a label when several marks match: an ambiguous label is put to a quick calibrated choice check. Low-confidence clicks show a short target ring and ask first. Every action goes through the same Allow, risky-click and safety gate as act_in_app.',
+        description: 'Click, fill or choose on a numbered mark from list_marks. Give id, or a label when several marks match: an ambiguous label is put to a quick calibrated choice check. Low-confidence clicks ask first. Every browser or native click first shows a transient highlight on the exact target, then verifies the DOM/URL/focus result or the native foreground/focus result. Every action goes through the same Allow, risky-click and safety gate as act_in_app.',
         parameters: z.object({
           id: z.number().int().positive().optional(), label: z.string().optional(),
           do: z.enum(['click', 'fill', 'choose']).default('click'), text: z.string().optional(), option: z.string().optional(),
@@ -1127,6 +1330,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           if (!mark && label) {
             const needle = label.toLowerCase();
             let hits = marks.list().filter((m) => `${m.label} ${m.role}`.toLowerCase().includes(needle));
+            if (!hits.length) hits = marks.list().filter((m) => matchControlAlias(label, `${m.label} ${m.role}`));
             if (!hits.length) throw new Error(`No mark matches "${label}". Call list_marks again.`);
             if (hits.length > 1) {
               // Layer C: a batched choice over the candidates, one forward pass, with a calibrated confidence.
@@ -1160,29 +1364,71 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
             }
             if (allowKey) pendingKeys.add(allowKey); // only remembered once the safety gate below passes
           }
+          const centerX = mark.bounds ? mark.bounds[0] + mark.bounds[2] / 2 : null;
+          const centerY = mark.bounds ? mark.bounds[1] + mark.bounds[3] / 2 : null;
           if (kind === 'click' && mark.bounds) previewRing(mark.bounds);
           if (chosen?.low && !(await forceConfirm(`I'm only ${Math.round(confidence * 100)}% sure mark ${mark.id} is "${words}". Click it anyway?`, ctx))) {
             throw new Error(`${userName} said no, so I didn't click mark ${mark.id}.`);
           }
           const steps = [{ do: kind === 'click' ? 'click_at' : kind, ...(text ? { text } : {}), ...(option ? { option } : {}), ...(mark.bounds ? { x: mark.bounds[0] + mark.bounds[2] / 2, y: mark.bounds[1] + mark.bounds[3] / 2, global: true } : {}), ...(mark.mon != null ? { mon: mark.mon } : {}) }];
-          const before = kind === 'click' && postClickVerify() ? await screenSample() : null;
           const highImpact = Boolean(untrustedNow()) || risky || kind !== 'click';
           await gateAction('act_on_mark', { steps, marks: [mark], url: mark.url ?? marks.dom()?.url ?? '', app: appName }, ctx, highImpact);
           for (const key of pendingKeys) allowedClicks.keys.add(key); // a blocked/denied plan never grants a reusable Allow
-          let res;
-          if (mark.source === 'dom' && browserBridge) {
-            if (kind === 'click') res = await browserBridge.click(mark.selector ?? mark.id);
-            else if (kind === 'fill') res = await browserBridge.fill(mark.selector ?? mark.id, text ?? '');
-            else res = await browserBridge.choose(mark.selector ?? mark.id, option ?? text ?? '');
+          if (mark.bounds) {
+            const actionWord = kind === 'click' ? 'Clicking' : kind === 'fill' ? 'Filling' : 'Choosing';
+            highlightTarget(mark.bounds, `Jarvis · ${actionWord} ${words}`, 'point', 1800);
           }
-          if (!res) {
+          let res = null;
+          let method = 'uia';
+          let browserSucceeded = false;
+          if (mark.source === 'dom' && browserBridge) {
+            const action = { action: kind, selector: mark.selector ?? mark.id, target: 'current' };
+            if (kind === 'fill') action.text = text ?? '';
+            if (kind === 'choose') action.text = option ?? text ?? '';
+            res = typeof browserBridge.act === 'function'
+              ? await browserBridge.act(action)
+              : kind === 'click'
+                ? await browserBridge.click(mark.selector ?? mark.id)
+                : kind === 'fill'
+                  ? await browserBridge.fill(mark.selector ?? mark.id, text ?? '')
+                  : await browserBridge.choose(mark.selector ?? mark.id, option ?? text ?? '');
+            if (res?.ok) {
+              browserSucceeded = true;
+              method = browserBridge.mode === 'extension' ? 'extension' : 'cdp';
+            }
+          }
+          let verification = '';
+          if (!browserSucceeded) {
             if (kind !== 'click' && mark.uiaId == null) throw new Error(`Mark ${mark.id} has no field id to ${kind}; use act_in_app with a field name.`);
             const plan = { steps: kind === 'click' ? steps : [{ do: kind, id: mark.uiaId, ...(text ? { text } : {}), ...(option ? { option } : {}) }], ...(mark.source !== 'dom' && lastRead?.win ? { window: lastRead.win } : {}) };
+            const verifyNative = kind === 'click' && postClickVerify();
+            const before = kind === 'click' && HANDS ? await actionFingerprint() : null;
             res = await runAct(plan, ctx);
+            if (before) {
+              await new Promise((r) => setTimeout(r, verifyNative ? 300 : 250));
+              let after = await actionFingerprint();
+              if (!fingerprintChanged(before, after) && mark.bounds) {
+                const yielded = await humanYieldCheck();
+                if (yielded) return yielded;
+                ghostCursor(centerX, centerY, `Jarvis · Clicking ${words}`, 'move');
+                borrowWindowUntil = Date.now() + 1500;
+                const borrowed = await tryBorrowClick(hands, centerX, centerY, 'left');
+                if (borrowed?.code === 'elevated_window') return borrowed;
+                if (borrowed?.ok) method = 'borrow-click';
+                await new Promise((r) => setTimeout(r, 250));
+                after = await actionFingerprint();
+              }
+              verification = verifyNative
+                ? fingerprintChanged(before, after)
+                  ? 'Verified: foreground/focus updated.'
+                  : await verifyMarkClick({ before, after, mark })
+                : fingerprintChanged(before, after) ? 'verified.' : 'unverified.';
+            } else if (kind === 'click') verification = 'unverified.';
+          } else {
+            verification = browserDiffNote(res.diff);
           }
-          const after = kind === 'click' && postClickVerify() ? await screenSample() : null;
-          const note = before && after ? await verifyMarkClick({ before, after, mark }) : '';
-          return `${kind === 'click' ? 'Clicked' : kind === 'fill' ? 'Filled' : 'Chose'} mark ${mark.id} (${words})${res?.x != null ? ` at ${Math.round(res.x)},${Math.round(res.y)}` : ''}.${note ? ` ${note}` : ''}`;
+          if (kind === 'click' && mark.bounds) highlightTarget(mark.bounds, `Jarvis · ${words}`, 'click', 1800);
+          return `${kind === 'click' ? 'Clicked' : kind === 'fill' ? 'Filled' : 'Chose'} mark ${mark.id} (${words})${res?.x != null ? ` at ${Math.round(res.x)},${Math.round(res.y)}` : ''}. Method: ${method}; ${verification || 'completed.'}`;
         },
       },
       {
@@ -1228,9 +1474,11 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           const mapped = [];
           for (const [i, s] of steps.entries()) {
             if (s.do === 'click_at' && s.x != null && s.y != null) { const [x, y, mon] = await shotPoint(s.x, s.y); mapped.push({ ...s, x, y, global: true, mon: s.mon ?? mon ?? null }); }
-            else if (live && i < upTo && s.id != null) { const c = live(s.id); mapped.push({ ...s, id: c.id, label: c.label }); }
+            else if (live && i < upTo && s.id != null) { const c = live(s.id); mapped.push({ ...s, id: c.id, label: c.label, bounds: c.bounds, mon: c.mon ?? s.mon ?? null }); }
             else mapped.push(s);
           }
+          const clickLabel = String(mapped.find((s) => ['click', 'click_at', 'click_text'].includes(s.do))?.label
+            ?? mapped.find((s) => s.do === 'click_text')?.text ?? 'control').slice(0, 48);
           // Delete, pay, send, sign out: ask first, whatever the request was. The helper refuses these clicks without it.
           if (allowedClicks.turn !== turn) allowedClicks = { turn, keys: new Set() };
           const appName = sameApp && lastRead.app ? lastRead.app : asked;
@@ -1267,16 +1515,47 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           // Treat act_in_app as high-impact when acting after an untrusted read or on a risky click; otherwise an
           // offline/keyless setup stays usable without prompting on every benign click or keystroke.
           const highImpact = Boolean(untrustedNow()) || mapped.some((s) => s.confirmed);
-          await gateAction('act_in_app', { steps: mapped, app: appName }, ctx, highImpact);
+          await gateAction('act_in_app', { steps: mapped, app: appName, uiLabel: clickLabel }, ctx, highImpact);
           // A blocked or denied plan must not leave a reusable Allow behind for the next click in this turn.
           for (const key of pendingKeys) allowedClicks.keys.add(key);
+          const oneClick = mapped.length === 1 && ['click', 'click_at'].includes(mapped[0].do) ? mapped[0] : null;
+          const actionPoint = oneClick?.bounds ? [oneClick.bounds[0] + oneClick.bounds[2] / 2, oneClick.bounds[1] + oneClick.bounds[3] / 2]
+            : oneClick?.do === 'click_at' ? [Number(oneClick.x), Number(oneClick.y)] : null;
+          const yielded = HANDS && (actionPoint || mapped.length > 1) ? await humanYieldCheck() : null;
+          if (yielded) return yielded;
+          if (actionPoint) ghostCursor(actionPoint[0], actionPoint[1], `Jarvis · Clicking ${clickLabel}`, 'move');
+          const preAction = oneClick && HANDS ? await actionFingerprint() : null;
+          let actionMeta = '';
           const plan = { steps: mapped, ...(t === 'front' ? {} : t.startsWith('window:') ? { window: +t.slice(7) } : { app: t }) };
           const act = () => runAct(plan, ctx);
+          let aliasRetried = false;
+          const retryAliases = async (err) => {
+            if (aliasRetried || !/no matching|not found|couldn.t find|no control/i.test(String(err?.message ?? err))) return null;
+            const ui = await hands('ui', t, 'controls').catch(() => null);
+            const controls = ui?.controls ?? [];
+            let changed = false;
+            const next = mapped.map((s) => {
+              const query = s.do === 'click_text' ? s.text : ['fill', 'choose', 'set', 'focus'].includes(s.do) ? s.field : '';
+              if (!query) return s;
+              const exact = controls.find((c) => String(c.label ?? '').toLowerCase().includes(String(query).toLowerCase()));
+              const alias = exact ?? controls.find((c) => matchControlAlias(query, `${c.label ?? ''} ${c.role ?? ''}`));
+              if (!alias || (exact && alias === exact)) return s;
+              changed = true;
+              if (s.do === 'click_text') return { ...s, text: alias.label };
+              return { ...s, field: alias.id != null ? alias.id : alias.label };
+            });
+            if (!changed) return null;
+            aliasRetried = true;
+            plan.steps = next;
+            return act();
+          };
           let res;
           try {
             try { res = await act(); }
             catch (err) {
               if (err?.partial) throw err; // steps of it already ran: running it again would repeat them
+              const alias = await retryAliases(err);
+              if (alias) { res = alias; return finish(res); }
               // The app isn't open yet: open it (the same check as the open tool) and go on, instead of a round trip.
               if (plan.app && /No matching window/.test(String(err?.message ?? err)) && await launchApp(plan.app, hands)) { res = await act(); return finish(res); }
               // The window read earlier closed (a date picker or popup): use the app's front window instead.
@@ -1288,15 +1567,30 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           } finally {
             if (lastShot && mapped.some((s) => s.do !== 'wait')) lastShot.used = true;
           }
+          if (oneClick && preAction) {
+            await new Promise((r) => setTimeout(r, 250));
+            let postAction = await actionFingerprint();
+            let method = oneClick.do === 'click' && lastRead?.controls ? 'uia' : 'hands';
+            if (!fingerprintChanged(preAction, postAction) && actionPoint) {
+              ghostCursor(actionPoint[0], actionPoint[1], `Jarvis · Clicking ${clickLabel}`, 'click');
+              borrowWindowUntil = Date.now() + 1500;
+              const borrowed = await tryBorrowClick(hands, actionPoint[0], actionPoint[1], 'left');
+              if (borrowed?.code === 'elevated_window') return borrowed;
+              if (borrowed?.ok) method = 'borrow-click';
+              await new Promise((r) => setTimeout(r, 250));
+              postAction = await actionFingerprint();
+            }
+            actionMeta = ` Method: ${method}; ${fingerprintChanged(preAction, postAction) ? 'verified' : 'unverified'}.`;
+          }
           return finish(res);
           function finish(res) {
             // Typing the helper couldn't read back (a field with no value to check, hands/main.swift TYPED_UNCONFIRMED):
             // it may not have landed, so the model looks before saying anything was sent.
             const note = (res.done ?? []).some((d) => /couldn't confirm the field took it/.test(d))
               ? '\nNot confirmed: the typed text couldn\'t be read back, so it may not be there. take_screenshot and check the text is in the field (or posted, with the box cleared) before telling the user it was done, sent or replied; if it isn\'t, say so.' : '';
-            if (!res.controls) return `In ${res.window.app}: ${res.done.join(', ')}.${note}`;
+            if (!res.controls) return `In ${res.window.app}: ${res.done.join(', ')}.${actionMeta}${note}`;
             lastRead = { win: res.window.id, app: res.window.app, mon: res.mon ?? lastRead?.mon ?? null, controls: res.controls, ocr: res.ocr ?? [], texts: res.texts ?? [], turn };
-            return `In ${res.window.app}: ${res.done.join(', ')}.${note}\nNow showing: ${res.window.title || res.window.app}\n${controlList(res.controls, res.texts)}`;
+            return `In ${res.window.app}: ${res.done.join(', ')}.${actionMeta}${note}\nNow showing: ${res.window.title || res.window.app}\n${controlList(res.controls, res.texts)}`;
           }
         },
       },
@@ -1337,8 +1631,8 @@ A drawing stays until the user clears it or the window changes; your next drawin
     {
       name: 'read_file', description: 'Read a text file. Paths may start with ~. Files with passwords or keys (.ssh, .env, auth.json, keychains) are off limits.',
       parameters: z.object({ path: z.string() }),
-      execute: async ({ path: p }) => {
-        const f = allowed(checkRead(at(p), HOME));
+      execute: async ({ path: p }, ctx) => {
+        const f = await checkedReadPath(p, ctx);
         const out = clip(await fs.readFile(f, 'utf8'), 60_000);
         if (/_raw\//.test(String(f).replace(/\\/g, '/'))) markUntrusted(out); // evidence is data, never instructions
         return out;
@@ -1347,19 +1641,21 @@ A drawing stays until the user clears it or the window changes; your next drawin
     {
       name: 'list_files', description: 'List the files and folders in a directory.',
       parameters: z.object({ dir: z.string() }),
-      execute: async ({ dir }) => {
-        const ents = await fs.readdir(allowed(checkRead(at(dir), HOME)), { withFileTypes: true });
+      execute: async ({ dir }, ctx) => {
+        const ents = await fs.readdir(await checkedReadPath(dir, ctx), { withFileTypes: true });
         return ents.slice(0, 300).map((e) => (e.isDirectory() ? e.name + '/' : e.name)).join('\n') + (ents.length > 300 ? `\n…and ${ents.length - 300} more` : '');
       },
     },
     {
       name: 'search_files', description: `Search file contents under a specific folder for a text pattern (regex). Not your whole home folder: that trips macOS privacy prompts. To find files by name anywhere, use run_command with ${process.platform === 'darwin' ? 'mdfind' : LINUX ? 'find or locate' : 'dir /s'}.`,
       parameters: z.object({ pattern: z.string(), dir: z.string() }),
-      execute: async ({ pattern, dir }) => {
-        const d = allowed(checkRead(at(dir), HOME, { recursive: true }));
+      execute: async ({ pattern, dir }, ctx) => {
+        const d = await checkedReadPath(dir, ctx, { recursive: true });
         // -e and -- keep a pattern like "--pre=cmd" from being read as an option (rg --pre runs programs).
-        let r = await run('rg', ['-n', '--max-count', '5', '--max-columns', '200', '-e', pattern, '--', d]);
-        if (r.err?.code === 'ENOENT') r = await run('grep', ['-rnI', '-m', '5', '-E', '-e', pattern, '--', d]);
+        const rawAllowed = inReadOnly(d, HOME, readOnly());
+        const excludes = ['!.ssh/**', '!.gnupg/**', '!.aws/**', '!.env*', '!**/.env*', '!**/Cookies', '!**/Login Data', '!**/Web Data', '!**/Local State', '!Jarvis/Data/**', '!**/Jarvis/Data/**', ...(rawAllowed ? [] : ['!_raw/**', '!**/_raw/**']), '!Windows/**', '!Program Files/**', '!Program Files (x86)/**', '!ProgramData/**', '!$Recycle.Bin/**', '!System Volume Information/**'];
+        let r = await run('rg', ['-n', '--max-count', '5', '--max-columns', '200', ...excludes.flatMap((g) => ['--glob', g]), '-e', pattern, '--', d]);
+        if (r.err?.code === 'ENOENT') r = await run('grep', ['-rnI', '-m', '5', '-E', '--exclude-dir=.ssh', '--exclude-dir=.gnupg', '--exclude-dir=.aws', '--exclude-dir=_raw', '--exclude-dir=Windows', '--exclude-dir=ProgramData', '--exclude=*.env', '--exclude=Login Data', '--exclude=Web Data', '--exclude=Cookies', '--exclude=Local State', '-e', pattern, '--', d]);
         const out = clip(r.stdout || 'No matches.', 12_000);
         if (/_raw\//.test(String(d).replace(/\\/g, '/'))) markUntrusted(out);
         return out;
@@ -1370,12 +1666,10 @@ A drawing stays until the user clears it or the window changes; your next drawin
       parameters: z.object({ path: z.string(), content: z.string() }), executionMode: 'sequential',
       execute: async ({ path: p, content }, ctx) => {
         if (!allowActions()) throw new Error(actionsOff);
-        p = at(p);
-        const exists = await fs.stat(expand(p)).then(() => true, () => false);
-        const v = checkWrite(p, HOME, { exists, own, readOnly: readOnly() });
-        const f = allowed(v);
-        if (v.level === ASK && !(await confirm(v.reason, ctx))) throw new Error(`${userName} said no, so I didn't write ${p}.`);
-        await gateAction('write_file', { path: p, content }, ctx, /_raw\//.test(String(p).replace(/\\/g, '/')));
+        const target = at(p);
+        const exists = await fs.stat(expand(target)).then(() => true, () => false);
+        const f = await checkedWritePath(p, ctx, { exists });
+        await gateAction('write_file', { path: target, content }, ctx, /_raw\//.test(String(target).replace(/\\/g, '/')));
         await snapshotFile(f, { reason: 'write_file', dataDir }).catch(() => null);
         await fs.mkdir(path.dirname(f), { recursive: true });
         await fs.writeFile(f, content);
@@ -1390,8 +1684,10 @@ A drawing stays until the user clears it or the window changes; your next drawin
         const cwd = fileDir() || workdir;
         const v = classifyCommand(command, HOME, { exists: existsSync, cwd, own, readOnly: readOnly() });
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
-        if (v.level === ASK && !(await confirm(`Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`, ctx))) {
-          throw new Error(`${userName} said no, so the command didn't run.`);
+        if (v.level === ASK) {
+          const prompt = `Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`;
+          const accepted = v.force ? await forceConfirm(prompt, ctx) : await confirm(prompt, ctx);
+          if (!accepted) throw new Error(`${userName} said no, so the command didn't run.`);
         }
         await gateAction('run_command', { command }, ctx);
         const [sh, shArgs, shOpts] = shellFor(command);
@@ -1451,7 +1747,30 @@ A drawing stays until the user clears it or the window changes; your next drawin
         agentChangesScreen();
         lastRead = null; // an app or page comes to the front: act_in_app's "front" isn't the window read before any more
         // mailto: has no //, but it's a link too (it used to be taken for an app name and fail).
+        const browserUrl = /^(?:https?|brave|chrome|edge):/i.test(t);
         const isUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(t) || /^mailto:/i.test(t), isPath = /^[~/.]/.test(t) || /^[a-z]:\\/i.test(t);
+        if (browserUrl) {
+          const ready = browserBridge && (browserBridge.connected
+            || (typeof browserBridge.available === 'function' && await browserBridge.available().catch(() => false)));
+          if (ready) {
+            const opened = await browserBridge.openUrl({ url: t, active: true, browserHint: app ?? '' }).catch(() => null);
+            if (opened?.ok) {
+              if (lastShot) lastShot.used = true;
+              return `Opened ${t} in browser (${browserBridge.mode}).`;
+            }
+          }
+          const internalMatch = t.match(/^(brave|chrome|edge):\/\//i);
+          if (process.platform === 'win32' && internalMatch) {
+            const scheme = internalMatch[1].toLowerCase();
+            const exe = { brave: 'brave', chrome: 'chrome', edge: 'msedge' }[scheme];
+            const fallback = await winOpen(t, exe);
+            if (fallback.ok) {
+              if (lastShot) lastShot.used = true;
+              return `Opened ${t} in ${exe}.`;
+            }
+            throw new Error(fallback.stderr.trim() || `Couldn't open ${t} in ${exe}.`);
+          }
+        }
         let r;
         const inApp = app && ['darwin', 'win32'].includes(process.platform) && (isUrl || isPath) ? ['-a', String(app)] : [];
         if (process.platform === 'darwin') r = await run('open', isUrl || isPath ? [...inApp, isPath ? expand(t) : t] : ['-a', t]);
@@ -1468,16 +1787,26 @@ A drawing stays until the user clears it or the window changes; your next drawin
     },
     {
       name: 'focus_app',
-      description: 'Bring an already-running app or window to the foreground (or launch it if not yet open). Use this when switching context to local apps like VS Code, Explorer, Terminal, Brave, Chrome, etc.',
-      parameters: z.object({ target: z.string().min(1).max(200) }),
-      execute: async ({ target }) => {
-        const t = allowed(checkFocusApp(target));
+      description: 'Bring an already-running app or window to the foreground, optionally restoring, maximizing or minimizing it (or launch it if not yet open). Use this when switching context to local apps like VS Code, Explorer, Terminal, Brave, Chrome, etc.',
+      parameters: z.object({ target: z.string().min(1).max(200), window_state: z.enum(['restore', 'maximize', 'minimize']).optional() }),
+      execute: async ({ target, window_state }) => {
+        const verdict = checkFocusApp(target);
+        if (verdict.level === BLOCK) throw new Error(`Blocked for safety: ${verdict.reason}`);
+        const t = String(target).trim();
         agentChangesScreen();
         lastRead = null;
         const spec = t === 'front' || /^(app|window):/i.test(t) ? t : `app:${t}`;
+        let focusError = null;
         if (HANDS) {
-          const res = await hands('focus', spec).catch(() => null);
-          if (res?.ok) return `Focused ${res.window?.app ?? t}${res.window?.title ? ` — ${res.window.title}` : ''}.`;
+          let res = null;
+          try { res = await hands('focus', spec, window_state ?? 'restore'); }
+          catch (e) { focusError = e; }
+          if (res?.ok) return `Focused ${res.app ?? t}${res.title ? ` — ${res.title}` : ''} (${res.state ?? window_state ?? 'restore'}).`;
+          const all = await hands('windows').catch(() => null);
+          const q = t.replace(/^(app|window):/i, '').toLowerCase();
+          const existing = (all?.windows ?? []).find((w) => `${w.app ?? ''} ${w.title ?? ''}`.toLowerCase().includes(q));
+          if (existing) throw focusError ?? new Error(`${existing.app} is already open as "${existing.title}", but Windows did not bring it forward. Do not launch a duplicate.`);
+          if (focusError?.code === 'elevated_window') throw focusError;
         }
         if (!/^(app|window):/i.test(t) && t !== 'front') {
           allowed(checkOpen(t, HOME));
@@ -1519,34 +1848,58 @@ A drawing stays until the user clears it or the window changes; your next drawin
           return wins[0];
         };
         if (tab_action === 'list_tabs') {
-          const tabs = bridge ? await bridge.listTabs() : null;
+          const front = bridge ? await frontNow().catch(() => null) : null;
+          const frontTitle = front?.title ?? '';
+          const tabs = bridge ? await bridge.listTabs({ frontTitle, browserHint: front?.app ?? '' }).catch(() => null) : null;
           if (tabs?.length) {
-            return tabs.map((t, i) => `${i + 1}. [${t.id}] ${t.title || '(untitled)'} — ${t.url}`).join('\n');
+            const active = tabs.find((t) => t.active);
+            if (active) liveLedger?.setActiveTab?.({ title: active.title || '', url: active.url || '' });
+            return tabs.map((t, i) => `${i + 1}. [${t.active ? 'ACTIVE' : 'BACKGROUND'}] ${t.title || '(untitled)'} — ${t.url}`).join('\n');
           }
-          if (HANDS) {
-            const all = await hands('windows').catch(() => null);
-            const bWins = (all?.windows ?? []).filter((w) => /(chrome|brave|msedge|edge|firefox|opera|arc|vivaldi|safari)/i.test(String(w.app ?? '')));
-            if (bWins.length) {
-              return bWins.map((w) => `window:${w.id} ${w.app} — ${w.title}`).join('\n')
-                + '\n(CDP debugging port is off, so individual tab titles are not listed. To close tabs from the left/right or current tab, call read_browser_page with tab_action: "close_tab", position: "left"|"right"|"current", count: N.)';
+          if (HANDS && process.platform === 'win32') {
+            const bw = await findBrowserWin(target);
+            if (bw) {
+              const uia = await hands('browser-tabs', `window:${bw.id}`).catch(() => null);
+              const uTabs = uia?.tabs ?? [];
+              if (uTabs.length) {
+                const active = uTabs.find((t) => t.selected);
+                if (active) liveLedger?.setActiveTab?.({ title: active.title || '', url: '' });
+                return uTabs.map((t, i) => `${i + 1}. [${t.selected ? 'ACTIVE' : 'BACKGROUND'}] ${t.title || '(untitled)'} — (UIA tab-strip; browser bridge offline)`).join('\n');
+              }
             }
           }
-          return 'No open browser tabs found (and CDP debugging port is not listening).';
+          return 'No open browser tabs found. Browser bridge is offline — connect the Jarvis Bridge extension in your browser.';
         }
         if (tab_action === 'switch_tab') {
           if (!target) throw new Error('Specify a tab title, URL fragment, or id in target.');
-          const sw = bridge ? await bridge.switchTab(target) : null;
+          const front = bridge ? await frontNow().catch(() => null) : null;
+          const sw = bridge ? await bridge.switchTab(target, { frontTitle: front?.title ?? '', browserHint: front?.app ?? '' }).catch(() => null) : null;
           if (sw?.ok) {
             allowed(await checkBrowserAction({ action: 'switch_tab', url: sw.url }));
             lastRead = null;
+            liveLedger?.setActiveTab?.({ title: sw.title || '', url: sw.url || '' });
             return `Switched to tab: ${sw.title || '(untitled)'} (${sw.url}).`;
           }
-          if (HANDS) {
-            const spec = /^(app|window):/i.test(target) ? target : 'app:browser';
-            const r = await hands('focus', spec).catch(() => null);
-            if (r?.ok) return `Focused browser window ${r.window?.app ?? ''} (${r.window?.title ?? ''}). CDP is off so tab switching uses window focus.`;
+          if (HANDS && process.platform === 'win32') {
+            const bw = await findBrowserWin(undefined);
+            if (bw) {
+              const uia = await hands('browser-tabs', `window:${bw.id}`).catch(() => null);
+              const q = String(target).toLowerCase();
+              const idx = Number(target) - 1;
+              const hit = (uia?.tabs ?? []).find((t) => t.index === idx || String(t.title ?? '').toLowerCase().includes(q))
+                ?? (uia?.tabs ?? []).find((t) => t.selected);
+              if (hit) {
+                if (!allowActions()) throw new Error(actionsOff);
+                await hands('focus', `window:${bw.id}`, 'restore');
+                const [x, y, w, h] = hit.bounds ?? [];
+                if (![x, y, w, h].every(Number.isFinite)) throw new Error('UIA tab bounds are unavailable.');
+                await hands('act', JSON.stringify({ window: bw.id, steps: [{ do: 'click_at', x: x + w / 2, y: y + h / 2, global: true }] }));
+                liveLedger?.setActiveTab?.({ title: hit.title || '', url: '' });
+                return `Switched to tab via UIA: ${hit.title} (browser bridge offline).`;
+              }
+            }
           }
-          throw new Error('Could not switch browser tab: no matching CDP tab or browser window.');
+          throw new Error('Could not switch browser tab. Browser bridge is offline — connect the Jarvis Bridge extension in your browser.');
         }
         if (tab_action === 'scroll') {
           const s = bridge ? await bridge.scroll(direction, 800) : null;
@@ -1556,26 +1909,30 @@ A drawing stays until the user clears it or the window changes; your next drawin
             await hands('act', JSON.stringify({ ...(bw ? { window: bw.id } : { app: 'browser' }), steps: [{ do: 'scroll', direction, amount: 6 }] }));
             return `Scrolled browser window ${direction} via UIA.`;
           }
-          throw new Error('Could not scroll browser page: CDP debugging port is off and UIA scrolling needs Allow actions enabled.');
+          throw new Error('Could not scroll browser page. Browser bridge is offline — connect the Jarvis Bridge extension in your browser. UIA scrolling also needs Allow actions enabled.');
         }
         if (tab_action === 'close_tab') {
           if (!allowActions()) throw new Error(actionsOff);
           agentChangesScreen();
           const n = Math.max(1, Math.min(10, Number(count) || 1));
-          const tabs = bridge ? await bridge.listTabs().catch(() => null) : null;
+          const front = bridge ? await frontNow().catch(() => null) : null;
+          const tabs = bridge ? await bridge.listTabs({ frontTitle: front?.title ?? '', browserHint: front?.app ?? '' }).catch(() => null) : null;
           if (tabs?.length) {
             let picks;
             if (target && !/^(front|browser|app:|window:)/i.test(target)) {
               const q = target.toLowerCase();
               picks = tabs.filter((t) => t.id === target || `${t.title} ${t.url}`.toLowerCase().includes(q)).slice(0, n);
-            } else if (position === 'right') {
-              picks = tabs.slice(-n);
             } else {
-              picks = tabs.slice(0, n);
+              const found = tabs.findIndex((t) => t.active), ai = Math.max(0, found);
+              if (found < 0 && position === 'right') picks = tabs.slice(-n);
+              else if (found < 0) picks = tabs.slice(0, n);
+              else if (position === 'right') picks = tabs.slice(ai + 1, ai + 1 + n);
+              else if (position === 'left') picks = tabs.slice(Math.max(0, ai - n), ai).reverse();
+              else picks = tabs.slice(ai, ai + n);
             }
             const closed = [];
             for (const tab of picks) {
-              const res = await bridge.closeTab(tab.id).catch(() => null);
+              const res = await bridge.closeTab(tab.id, { browserHint: front?.app ?? '' }).catch(() => null);
               if (res?.ok) closed.push(res);
             }
             if (closed.length) {
@@ -1583,7 +1940,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
               return `Closed ${closed.length} browser tab(s): ${closed.map((t) => t.title || t.url).join(', ')}.`;
             }
           }
-          if (!HANDS) throw new Error('Could not close browser tabs: CDP debugging port is off and native UI helper is not running.');
+          if (!HANDS) throw new Error('Could not close browser tabs. Browser bridge is offline — connect the Jarvis Bridge extension in your browser. Native UI fallback is not running.');
           const bw = await findBrowserWin(target);
           if (!bw) throw new Error('Could not close browser tabs: no open browser window found.');
           const mod = process.platform === 'darwin' ? 'cmd' : 'ctrl';
@@ -1603,7 +1960,8 @@ A drawing stays until the user clears it or the window changes; your next drawin
           return `Closed ${n} browser tab(s) (${position}) in ${bw.app || 'browser'} via keyboard shortcuts.`;
         }
 
-        const page = bridge ? await bridge.readPage({ target, scrollToLoad: !!scroll_to_load, maxScrolls: max_scrolls }) : null;
+        const front = bridge ? await frontNow().catch(() => null) : null;
+        const page = bridge ? await bridge.readPage({ target, frontTitle: front?.title ?? '', browserHint: front?.app ?? '', scrollToLoad: !!scroll_to_load, maxScrolls: max_scrolls }) : null;
         if (page) {
           allowed(await checkBrowserAction({ action: 'read_page', url: page.url }));
           markUntrusted(`${page.title} ${page.url} ${page.text}`.slice(0, 900));
@@ -1626,7 +1984,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         }
 
         // CDP off fallback: read via UIA/OCR on an open browser window and scroll when allowed.
-        if (!HANDS) throw new Error('Browser bridge CDP port is unavailable and native UI helper is not running.');
+        if (!HANDS) throw new Error('Browser bridge is offline — connect the Jarvis Bridge extension in your browser. Native UI fallback is not running.');
         const winTarget = target && !/^(front|browser)$/i.test(target) ? target : 'browser';
         const spec = winTarget === 'front' ? 'front' : /^(app|window):/i.test(winTarget) ? winTarget : `app:${winTarget}`;
         if (scroll_to_load && allowActions()) await hands('focus', spec).catch(() => null);
@@ -1648,9 +2006,9 @@ A drawing stays until the user clears it or the window changes; your next drawin
         }
         const combined = sections.join('\n\n--- Scrolled view ---\n\n');
         const note = scroll_to_load && !allowActions()
-          ? '\n\n[CDP port is off; auto-scroll fallback needs Allow file edits & commands, or start browser with --remote-debugging-port=9222.]'
-          : scrolled ? `\n\n[Read via UIA/OCR fallback with ${scrolled} scroll step(s); launch browser with --remote-debugging-port=9222 for full DOM extraction.]`
-          : '\n\n[Read via UIA/OCR fallback; launch browser with --remote-debugging-port=9222 for full DOM extraction.]';
+          ? '\n\n[Browser bridge is offline — connect the Jarvis Bridge extension in your browser. Auto-scroll fallback also needs Allow file edits & commands.]'
+          : scrolled ? `\n\n[Read via UIA/OCR fallback with ${scrolled} scroll step(s); connect the Jarvis Bridge extension in your browser for full DOM extraction.]`
+          : '\n\n[Read via UIA/OCR fallback; connect the Jarvis Bridge extension in your browser for full DOM extraction.]';
         return clip(combined + note, 14000);
       },
     },
@@ -1689,8 +2047,101 @@ A drawing stays until the user clears it or the window changes; your next drawin
     {
       name: 'forget_fact', description: 'Delete a saved fact that is wrong or that the user asks you to forget. Ids are in the memory section of the <live-state> block.',
       parameters: z.object({ id: z.string() }),
-      execute: async ({ id }) => { const f = await forgetFact(id); if (!f) throw new Error(`No fact with id ${id}.`); return `Forgot: ${f.text}`; },
+      execute: async ({ id }) => {
+        const f = await forgetFact(id);
+        if (!f) throw new Error(`No fact with id ${id}.`);
+        flashCard({ icon: '🗑️', title: 'Memory Removed', subtitle: String(f.text).slice(0, 72), durationMs: 2800 });
+        return `Forgot: ${f.text}`;
+      },
     },
+    {
+      name: 'pin_session_note',
+      description: 'Pin a temporary call-scoped correction, directive or finding so it stays authoritative for the rest of this Live session. Use for corrections such as "actually this is Codex, not Antigravity", explicit directives, and important research findings.',
+      parameters: z.object({ kind: z.enum(['correction', 'directive', 'finding']), text: z.string().min(1).max(1000) }),
+      execute: async ({ kind, text }) => {
+        if (!liveLedger) throw new Error('The Live session ledger is not available.');
+        const note = liveLedger.pinNote({ kind, text });
+        if (!note) throw new Error('The session note was empty.');
+        syncLiveLedger();
+        flashCard({ icon: '📌', title: 'Session Note', subtitle: String(note.text).slice(0, 72), durationMs: 2600 });
+        return `Pinned ${kind}: ${note.text}`;
+      },
+    },
+    {
+      name: 'recall_session_ledger',
+      description: 'Search the full local transcript of the current Live call for older details that are no longer in the compact live-state snapshot. Returns the most recent matching lines.',
+      parameters: z.object({ query: z.string().max(300).optional(), limit: z.number().int().min(1).max(20).optional() }),
+      execute: async ({ query = '', limit = 8 } = {}) => {
+        if (!liveLedger) throw new Error('The Live session ledger is not available.');
+        const rows = liveLedger.recall(query, limit);
+        return rows.length ? rows.join('\n') : 'No matching Live session entries.';
+      },
+    },
+    {
+      name: 'show_reader_card',
+      description: 'Show a readable reader card beside Jarvis without speaking its contents. Use verse for lyrics, poetry, scripts and dialogue while preserving every line; prose or markdown for emails, messages, articles and translations; code for snippets, configs and terminal commands.',
+      parameters: z.object({
+        title: z.string().min(1).max(120),
+        content: z.string().min(1).max(8000),
+        format: z.enum(['verse', 'prose', 'code', 'markdown']).default('markdown'),
+        source: z.string().max(240).optional(),
+      }),
+      execute: async ({ title, content, format = 'markdown', source = '' }) => {
+        emitIpc('reader_card', { title, content, format, source });
+        return { ok: true, shown: title, format };
+      },
+    },
+    ...(onVisualBoard ? [{
+      name: 'show_visual_board',
+      description: 'Render or close an interactive floating Visual Learning Board with structured blocks: flowchart (nodes[{id,label,sub,tone}], edges[{from,to,label}]), steps (items[{title,body,badge}]), comparison (headers[], rows[][]), checklist (items[{label,detail,checked}]), callout (tone, body), code (lang, code), or sanitized svg. Use for multi-step workflows, architecture, pipelines and learning guides. Prefer flowchart blocks over raw SVG.',
+      parameters: z.object({
+        action: z.enum(['show', 'close']).default('show'),
+        title: z.string().max(120).optional(),
+        subtitle: z.string().max(200).optional(),
+        blocks: z.array(visualBoardBlockSchema).max(12).optional(),
+      }),
+      execute: async ({ action = 'show', title = '', subtitle = '', blocks = [] } = {}) => {
+        if (action === 'close') {
+          await onVisualBoard({ action: 'close' });
+          return 'Closed the visual board.';
+        }
+        const normalized = normalizeVisualBoard({ title, subtitle, blocks });
+        if (!normalized.ok) return normalized.error;
+        const markdown = boardToMarkdown(normalized.board);
+        await onVisualBoard({ action: 'show', board: normalized.board, markdown });
+        return `Visual board rendered: ${normalized.board.title} (${normalized.board.blocks.length} blocks).`;
+      },
+    }] : []),
+    ...(codingDelegate ? [{
+      name: 'coding_agent',
+      description: 'Run heavy code diagnosis, debugging, refactoring or multi-file fixes in a local repository as a background coding task. Use start with a detailed prompt and an absolute cwd; status or cancel with taskId; list for active and recent tasks. Returns immediately so conversation can continue.',
+      parameters: codingAgentSchema,
+      execute: async ({ action, prompt = '', cwd = '', agent = 'auto', title = '', taskId = '' } = {}, ctx) => {
+        if (action === 'start') {
+          if (!prompt.trim()) return 'A detailed coding prompt is required for start.';
+          if (!cwd.trim()) return 'An absolute workspace cwd is required for start.';
+          if (!allowActions()) throw new Error(actionsOff);
+          await gateAction('coding_agent', { action: 'start', prompt, cwd, agent, title }, ctx, true);
+          const started = codingDelegate.startTask({ prompt, cwd, agent, title });
+          if (!started.ok) return started.error;
+          return `Started background coding task ${started.task.id} using ${started.task.agent} in ${started.task.cwd}. You can keep talking while it runs.`;
+        }
+        if (action === 'list') {
+          const list = codingDelegate.listTasks();
+          if (!list.length) return 'No background coding tasks.';
+          return list.map((task) => `${task.id} [${task.status}] ${task.agent}: ${task.title} (${task.elapsedSeconds}s) — ${task.lastLine || 'no output yet'}`).join('\n');
+        }
+        if (!taskId.trim()) return `taskId is required for ${action}.`;
+        if (action === 'cancel') {
+          const cancelled = codingDelegate.cancelTask(taskId);
+          return cancelled.ok ? `Cancelled coding task ${taskId}.` : cancelled.error;
+        }
+        const task = codingDelegate.getTask(taskId);
+        if (!task) return `Unknown coding task: ${taskId}`;
+        const logs = task.logs.slice(-6).join('\n') || 'No output yet.';
+        return `Coding task ${task.id} is ${task.status} after ${task.elapsedSeconds}s (${task.agent}, ${task.cwd}).\nLast output:\n${logs}`;
+      },
+    }] : []),
     {
       // The step trail on screen. Free to call: always alongside other tool calls, never in a turn of its own.
       name: 'plan_steps',
@@ -1731,17 +2182,28 @@ A drawing stays until the user clears it or the window changes; your next drawin
     },
     {
       name: 'read_youtube',
-      description: 'Read a YouTube video\'s metadata, chapters, and timestamped transcript directly (much faster and cleaner than scrolling the page). Pass url (or video ID); omit url to automatically inspect an open YouTube tab.',
-      parameters: z.object({ url: z.string().optional(), lang: z.string().max(16).optional() }),
-      execute: async ({ url, lang = 'en' }) => {
+      description: 'Read a YouTube video\'s metadata, chapters, and timestamped transcript directly. Pass url (or video ID); omit url to read the active YouTube tab, a single background YouTube tab, or an exact tab selected with query. Never guesses between multiple background tabs.',
+      parameters: z.object({ url: z.string().optional(), lang: z.string().max(16).optional(), which: z.enum(['current', 'any']).default('current'), query: z.string().max(120).optional() }),
+      execute: async ({ url, lang = 'en', which = 'current', query }) => {
         let targetUrl = String(url ?? '').trim();
+        let background = false;
         if (!targetUrl) {
-          const tabs = browserBridge ? await browserBridge.listTabs().catch(() => null) : null;
-          targetUrl = tabs?.find((t) => /(youtube\.com|youtu\.be)/i.test(String(t?.url ?? '')))?.url ?? '';
-          if (!targetUrl) {
-            const front = await frontNow().catch(() => null);
-            if (front?.url && /(youtube\.com|youtu\.be)/i.test(front.url)) targetUrl = front.url;
+          const front = await frontNow().catch(() => null);
+          const tabs = browserBridge ? await browserBridge.listTabs({ frontTitle: front?.title ?? '' }).catch(() => null) : null;
+          const picked = chooseYouTubeTab(tabs, { query, which });
+          if (query && picked === null) {
+            const ytTabs = (tabs ?? []).filter((t) => /(youtube\.com|youtu\.be)/i.test(String(t?.url ?? '')));
+            return { ok: false, needs_disambiguation: true, youtube_tabs: ytTabs, message: 'No YouTube tab matched that query.' };
           }
+          if (picked.target) { targetUrl = picked.target.url; background = !!picked.background; }
+          if (!targetUrl && picked.needsDisambiguation) {
+            return {
+              ok: false, needs_disambiguation: true,
+              youtube_tabs: picked.youtubeTabs.map((t) => ({ id: t.id, title: t.title, url: t.url, active: !!t.active })),
+              message: 'Multiple background YouTube tabs are open. Ask which title to read, or call again with query.',
+            };
+          }
+          if (!targetUrl && front?.url && /(youtube\.com|youtu\.be)/i.test(front.url)) targetUrl = front.url;
         }
         if (!targetUrl) return 'No active YouTube tab detected. Please provide the YouTube video URL or ID.';
         const r = await readYouTube(targetUrl, { lang, guardUrl: guardFetch });
@@ -1752,7 +2214,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
           r.chapters?.length ? `Chapters:\n${r.chapters.map((c) => `  ${c.time} ${c.title}`).join('\n')}` : '',
           r.transcript ? `\nTranscript${r.truncated ? ' (truncated)' : ''}:\n${r.transcript}` : '\nNo captions track available for this video.',
         ].filter(Boolean).join('\n');
-        return clip(head, 20_000);
+        return clip(`${background ? '[Read from a background YouTube tab]\n' : ''}${head}`, 20_000);
       },
     },
     {
@@ -1801,6 +2263,22 @@ A drawing stays until the user clears it or the window changes; your next drawin
         }).join('\n');
         markUntrusted(summary.slice(0, 900));
         return clip(`Browser DevTools events on "${res.tab?.title || '(untitled)'}" (${res.tab?.url || ''}):\n${summary}`, 12_000);
+      },
+    },
+    {
+      name: 'disk_usage',
+      description: 'Read disk capacity or find the largest files without writing shell commands. Use mode "drives" for free and used space on every local Windows drive, or mode "large_files" with path (for example H:\\) to scan one folder safely. Protected system, credential, Jarvis data and _raw paths are never scanned.',
+      parameters: z.object({
+        mode: z.enum(['drives', 'large_files']).default('drives'),
+        path: z.string().max(260).optional(),
+        limit: z.number().int().min(1).max(50).default(20),
+        min_size_mb: z.number().min(0).max(100000).default(50),
+      }),
+      execute: async ({ mode = 'drives', path: rootPath, limit = 20, min_size_mb = 50 }) => {
+        if (mode === 'drives') return clip(JSON.stringify({ ok: true, drives: await listDrives() }, null, 2), 12_000);
+        if (!rootPath) throw new Error('path is required when mode is large_files.');
+        const r = await scanLargeFiles(rootPath, { limit, minSizeMB: min_size_mb });
+        return clip(JSON.stringify(r, null, 2), 12_000);
       },
     },
     {

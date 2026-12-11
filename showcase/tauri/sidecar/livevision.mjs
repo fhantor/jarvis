@@ -18,6 +18,7 @@ export function createLiveVision({
   hash = sha256,
   now = Date.now,
   log = () => {},
+  onActiveWindow = null,
 } = {}) {
   let running = false;
   let timer = null;
@@ -26,6 +27,11 @@ export function createLiveVision({
   let lastSentAt = 0;
   let lastWinAt = 0;
   let lastTurnAt = 0;
+  let pendingReason = null;
+  let lastStampedWindow = '';
+  const reasonPriority = (reason) => reason === 'window_switch' || String(reason).startsWith('window_switch:') ? 3
+    : reason === 'turn_start' ? 2
+      : reason === 'start' ? 1 : 0;
 
   async function resolveTarget() {
     if (roiMode === 'active_window') return 'front';
@@ -43,7 +49,11 @@ export function createLiveVision({
   }
 
   async function captureNow(reason = 'tick', { force = false, bypassGap = false } = {}) {
-    if (!running || inFlight || !isReady()) return false;
+    if (!running || !isReady()) return false;
+    if (inFlight) {
+      if (reasonPriority(reason) >= reasonPriority(pendingReason)) pendingReason = reason;
+      return false;
+    }
     const elapsed = now() - lastSentAt;
     if (!force && !bypassGap && lastSentAt > 0 && elapsed < minGapMs) return false;
 
@@ -52,6 +62,12 @@ export function createLiveVision({
       const target = await resolveTarget();
       const frame = await captureFrame(reason, { target });
       if (!running || !isReady() || !frame?.data?.length) return false;
+      const stamp = frame.activeWindow;
+      const stampKey = stamp?.app || stamp?.title ? `${stamp.app ?? ''}|${stamp.title ?? ''}` : '';
+      if (stampKey && stampKey !== lastStampedWindow) {
+        lastStampedWindow = stampKey;
+        try { onActiveWindow?.(stamp); } catch {}
+      }
       const digest = hash(frame.data);
       if (!force && digest && digest === lastHash) return false;
       lastHash = digest || '';
@@ -64,6 +80,11 @@ export function createLiveVision({
       return false;
     } finally {
       inFlight = false;
+      const nextReason = pendingReason;
+      if (nextReason && running && isReady()) {
+        pendingReason = null;
+        Promise.resolve().then(() => captureNow(nextReason, { bypassGap: true })).catch(() => {});
+      }
     }
   }
 
@@ -89,6 +110,8 @@ export function createLiveVision({
     lastHash = '';
     lastWinAt = 0;
     lastTurnAt = 0;
+    pendingReason = null;
+    lastStampedWindow = '';
     return was;
   }
 

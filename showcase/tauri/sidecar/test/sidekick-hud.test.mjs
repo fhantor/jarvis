@@ -32,8 +32,8 @@ for (const name of ['read_youtube', 'read_reddit', 'inspect_browser_errors', 'di
 for (const name of ['read_youtube', 'read_reddit', 'inspect_browser_errors', 'diagnose_system', 'rollback_fix', 'zoom_cursor_region', 'read_clipboard']) {
   assert.ok(side.includes(`case '${name}':`), `anim() includes ${name}`);
 }
-assert.match(side, /const backfillTimer = setInterval\(async \(\) =>/, 'periodic backfill timer exists');
-assert.match(side, /r\.checked === 0\) clearInterval\(backfillTimer\)/, 'periodic backfill stops once no legacy rows remain');
+assert.match(side, /backfillTimer = setInterval\(async \(\) =>/, 'periodic backfill timer exists');
+assert.match(side, /r\?\.checked === 0 && backfillTimer\)/, 'periodic backfill stops once no legacy rows remain');
 
 // ---------- liveVision auto ROI target switches to 'front' when active window < 75% of screen ----------
 {

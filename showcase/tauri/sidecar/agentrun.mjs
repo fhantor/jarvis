@@ -22,10 +22,12 @@ import { agentSystem, checkFinish, steersAfterTurn, toolsFor } from './agents.mj
 // stdout isn't the app's protocol here, but the sidecar only reads stderr from this process.
 console.log = console.info = (...a) => console.error(...a);
 const send = (m, done) => { try { if (process.connected) process.send(m, done); else done?.(); } catch { done?.(); } };
-process.on('disconnect', () => process.exit(0));
 
 let seq = 0;
 const waiting = new Map();
+let extSeq = 0, extAvailable = false;
+const extWaiting = new Map();
+const EXT_BRIDGE_TIMEOUT_MS = Math.max(50, Number(process.env.JARVIS_EXT_BRIDGE_TIMEOUT_MS) || 6500);
 // A question for the sidecar (a yes, credentials); null when the call is cut off.
 function request(msg, signal) {
   return new Promise((resolve) => {
@@ -35,6 +37,45 @@ function request(msg, signal) {
     signal?.addEventListener('abort', () => { if (waiting.delete(id)) { send({ t: 'ask_cancel', id }); resolve(null); } }, { once: true });
   });
 }
+
+// The browser extension's WebSocket server lives once in the sidecar. Operators in this process reach it through the
+// parent over IPC, so opening two operators never races to bind the same bridge port.
+function extRequest(method, params = {}, { timeoutMs = EXT_BRIDGE_TIMEOUT_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    if (!process.connected) return reject(Object.assign(new Error('Jarvis Bridge parent is not connected'), { code: 'offline' }));
+    const reqId = `e${++extSeq}`;
+    const timer = setTimeout(() => {
+      extAvailable = false;
+      extWaiting.delete(reqId);
+      reject(Object.assign(new Error(`Jarvis Bridge ${method} timed out`), { name: 'TimeoutError', code: 'timeout' }));
+    }, Math.max(50, Number(timeoutMs) || EXT_BRIDGE_TIMEOUT_MS));
+    timer.unref?.();
+    extWaiting.set(reqId, {
+      resolve: (value) => { extAvailable = method === 'available' ? Boolean(value) : true; resolve(value); },
+      reject: (error) => { if (error?.code === 'offline' || error?.code === 'timeout') extAvailable = false; reject(error); },
+      timer,
+    });
+    send({ type: 'ext_bridge_rpc', reqId, method, params });
+  });
+}
+
+const extBridge = {
+  get connected() { return extAvailable; },
+  available: () => extRequest('available'),
+  call: (method, params = {}, options = {}) => extRequest(method, params, options),
+  listTabs: (params = {}) => extRequest('listTabs', params),
+  readPage: (params = {}) => extRequest('readPage', params),
+  interactive: (params = {}) => extRequest('interactive', params),
+  act: (params = {}) => extRequest('act', params),
+  switchTab: (params = {}) => extRequest('switchTab', params),
+  closeTab: (params = {}) => extRequest('closeTab', params),
+  openUrl: (params = {}) => extRequest('openUrl', params),
+};
+process.on('disconnect', () => {
+  for (const r of extWaiting.values()) { clearTimeout(r.timer); r.reject(Object.assign(new Error('Jarvis Bridge parent disconnected'), { code: 'offline' })); }
+  extWaiting.clear();
+  process.exit(0);
+});
 
 let allow = true, agent = null, route = 'api', started = false, ctl = null, aborted = false;
 const queued = [];
@@ -61,6 +102,13 @@ function abort(reason = 'Stopped by user') {
 process.on('message', (m) => {
   if (m?.t === 'start' && !started) { started = true; run(m).catch((e) => { if (!aborted) end(false, String(e?.message ?? e).slice(0, 300)); }); }
   else if (m?.t === 'reply') { const r = waiting.get(m.id); waiting.delete(m.id); r?.(m.value ?? null); }
+  else if (m?.type === 'ext_bridge_res') {
+    const r = extWaiting.get(String(m.reqId));
+    if (!r) return;
+    extWaiting.delete(String(m.reqId)); clearTimeout(r.timer);
+    if (m.ok === false) r.reject(Object.assign(new Error(String(m.error ?? 'Jarvis Bridge request failed')), { code: m.code ?? 'bridge_error' }));
+    else r.resolve(m.result ?? null);
+  }
   else if (m?.t === 'steer' && typeof m.text === 'string') {
     const text = m.text.slice(0, 4000);
     const immediate = steer(text);
@@ -101,17 +149,30 @@ async function run({ agent: a, model: md, content }) {
     getKey: async () => (await request({ t: 'decision_key' }))?.key ?? null,
   }) : null;
   const decisionThreshold = () => { const n = Number(dec?.threshold); return Number.isFinite(n) && n >= 0 && n <= 1 ? n : 0.7; };
-  const browserBridge = createBrowserBridge({ port: () => a.cdpPort ?? process.env.JARVIS_CDP_PORT ?? 9222, urlGuard: guardFetch });
+  const browserBridge = createBrowserBridge({ port: () => a.cdpPort ?? process.env.JARVIS_CDP_PORT ?? 9222, urlGuard: guardFetch, extBridge });
   const guiMarks = createSom({ bridge: browserBridge });
+  const ledgerShim = {
+    pinNote({ kind = 'finding', text } = {}) {
+      if (!text) return null;
+      process.send?.({ type: 'ledger_finding', kind, text: String(text).slice(0, 280) });
+      return { kind, text };
+    },
+    recordAction(summary) {
+      if (!summary) return null;
+      process.send?.({ type: 'ledger_finding', kind: 'action', text: String(summary).slice(0, 240) });
+      return { summary: String(summary) };
+    },
+  };
   const { tools: all } = createTools({
     // The overlay hears an operator take the cursor (and where each step lands), as it does for the chat's own act_in_app.
-    allowActions: () => allow, ui: (m) => { if (m?.kind === 'hands') send({ t: 'ui', m }); }, openUrl: () => {}, onCommitments: () => {}, showList: () => {}, fmtWhen: (ms) => new Date(ms).toLocaleString(),
+    allowActions: () => allow, ui: (m) => { if (m?.kind === 'hands' || m?.kind === 'ghost_cursor') send({ t: 'ui', m }); }, openUrl: () => {}, onCommitments: () => {}, showList: () => {}, fmtWhen: (ms) => new Date(ms).toLocaleString(),
     commitmentsText: () => '', userName: a.userName || 'The user', workdir: a.dir, own: a.dir, readOnly: () => a.readOnly ?? [], pointScale: () => pointScale(md.model ?? ''),
     // Its whole job is one request (nothing here starts a new one), so a yes covers one risky click, never the rest of the run.
     rememberAllow: false,
     // Operator and maker agents get the same decision-gated safety check as the chat's tools.
     decision: { enabled: () => gateOn, layer: () => decisionLayer, threshold: decisionThreshold },
     som: guiMarks, browserBridge,
+    liveLedger: ledgerShim, syncLiveLedger: () => {},
     clickConfidence: () => { const n = Number(a.clickConfidence); return Number.isFinite(n) && n >= 0 && n <= 1 ? n : 0.75; },
     postClickVerify: () => !!a.postClickVerify,
     ask: (opts, signal) => request({ t: 'ask', question: String(opts?.placeholder ?? '').slice(0, 300) }, signal).then((yes) => (yes ? 'yes' : null)),

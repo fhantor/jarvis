@@ -70,8 +70,7 @@
       for (const r of Jarvis.homeRects?.() ?? []) grown(r);
       const capsule = Jarvis.notchTakes?.() ? Jarvis.notchRect?.() : null;
       if (capsule) grown(capsule);
-      const dockR = Jarvis.dockRect?.();
-      if (dockR) grown(dockR);
+      for (const dockRect of Jarvis.dockRects?.() ?? []) grown(dockRect);
       // Sampled a little past the canvas: hit areas can reach beyond what's drawn.
       const box = Jarvis.hitBox();
       if (box) rects.push(...Jarvis.hitRects(Jarvis.hitTest, [box[0] - 48, box[1] - 48, box[2] + 96, box[3] + 96]));
@@ -185,6 +184,7 @@
   const panel = () => {
     const p = Jarvis.panel;
     if (p && !p.onLink) p.onLink = (url) => send({ type: 'open_link', url });
+    if (p && !p.onCopy) p.onCopy = (text) => send({ type: 'copy_text', text: String(text ?? '') });
     return p;
   };
   // The card opens just past the cursor and the Sidekick beside it.
@@ -623,6 +623,30 @@
   let earconTimer = 0;
   window.__jarvisHost = (m) => {
     Jarvis.wake?.(); // the frame loop naps while the sidekick is hidden
+    if (m.type === 'flash_card') {
+      Jarvis.dock?.flashCard?.({ icon: m.icon, title: m.title, subtitle: m.subtitle, durationMs: m.durationMs });
+      return;
+    }
+    if (m.type === 'reader_card') {
+      panel()?.reader?.({ title: m.title, content: m.content, format: m.format, source: m.source, near: near() });
+      return;
+    }
+    if (m.type === 'visual_board') {
+      Jarvis.dock?.visualBoard?.(m);
+      return;
+    }
+    if (m.type === 'coding_task') {
+      Jarvis.dock?.updateCodingTask?.(m.task);
+      return;
+    }
+    if (m.kind === 'ghost_cursor') {
+      Jarvis.dock?.ghostCursor?.(m);
+      return;
+    }
+    if (m.kind === 'highlight_target') {
+      Jarvis.dock?.highlightTarget?.(m);
+      return;
+    }
     if (m.kind === 'speech') { Jarvis.voiceOut?.handle(m); return; } // plays on, even while it changes screens
     if (held) { held.q.push(m); return; }
     if (m.kind === 'notch') {
@@ -738,12 +762,13 @@
   // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
   // So does a Live call, open or being made: Esc hangs it up, the same hang-up as a tap of the talk chord.
   const agentEsc = () => (dockOn() ? !!(listen || responding || getAgent()?.hasBubble) : !!getAgent()?.visible);
-  const up = () => !!(liveOn || Jarvis.dock?.expanded || agentEsc() || Jarvis.notch?.active || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || hearing || waveTurn || Jarvis.voiceOut?.playing());
+  const up = () => !!(liveOn || (Jarvis.dock?.boardOpen && !Jarvis.dock?.boardPinned) || Jarvis.dock?.expanded || agentEsc() || Jarvis.notch?.active || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || hearing || waveTurn || Jarvis.voiceOut?.playing());
   function onEsc() {
     dropAutoListen();
     const a = getAgent();
     if (!a || !up()) return;
     if (ask) { finishAsk(null); return; }
+    if (Jarvis.dock?.boardOpen && !Jarvis.dock?.boardPinned) { Jarvis.dock.closeBoard?.({ force: false }); return; }
     if (Jarvis.dock?.expanded) { Jarvis.dock.collapse(); return; }
     if (liveOn) { send({ type: 'live_hangup', via: 'esc' }); return; }
     if (hearing) { hearing = false; send({ type: 'listen_cancel' }); return; }

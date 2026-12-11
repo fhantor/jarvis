@@ -31,7 +31,9 @@ class FakeWS {
   close() { this.readyState = 3; }
 }
 const mockFetch = (list = TARGETS) => async (url) => {
-  if (!String(url).endsWith('/json/list')) throw new Error('unexpected URL');
+  const u = String(url);
+  if (u.endsWith('/json/version')) return Array.isArray(list) && list.length ? { ok: true, json: async () => ({ Browser: 'Chrome/test' }) } : { ok: false, json: async () => null };
+  if (!u.endsWith('/json/list')) throw new Error('unexpected URL');
   return list ? { ok: true, json: async () => list } : { ok: false, json: async () => null };
 };
 const bridge = (fetchImpl = mockFetch()) => createBrowserBridge({ port: 9222, fetchImpl, WebSocketImpl: FakeWS });
@@ -101,6 +103,24 @@ console.log('CDP DOM extraction tests: passed');
   b.close();
 }
 {
+  class ChooseWS extends FakeWS {
+    send(json) {
+      const m = JSON.parse(json); this.sent.push(m);
+      const reply = (result) => queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: m.id, result }) }));
+      if (m.method === 'Runtime.evaluate') reply({ result: { value: String(m.params.expression).includes("e.tagName === 'SELECT'") } });
+      else if (m.method === 'DOM.getDocument') reply({ root: { nodeId: 1 } });
+      else if (m.method === 'DOM.querySelector') reply({ nodeId: 7 });
+      else if (m.method === 'DOM.getBoxModel') reply({ model: { content: [100, 200, 300, 200, 300, 260, 100, 260] } });
+      else reply({});
+    }
+  }
+  const b = createBrowserBridge({ port: 9222, fetchImpl: mockFetch(), WebSocketImpl: ChooseWS });
+  assert.deepEqual(await b.act({ action: 'choose', selector: '#choice', text: 'Blue' }), { ok: true, option: 'Blue' });
+  const expression = sockets.at(-1).sent.find((m) => m.method === 'Runtime.evaluate').params.expression;
+  assert.match(expression, /e\.value=o\.value/, 'CDP choose selects the matching option value');
+  b.close();
+}
+{
   const b = bridge();
   assert.equal(await b.available(), true);
   await b.interactive();
@@ -125,11 +145,11 @@ console.log('CDP click/type/focus tests: passed');
   assert.equal(allowedWsUrl('wss://127.0.0.1:9222/x', 9222), false);
   const bad = [{ ...TARGETS[0], url: 'chrome://settings' }, { ...TARGETS[0], webSocketDebuggerUrl: 'ws://evil.example:9222/x' }, TARGETS[1]];
   const b = createBrowserBridge({ port: 9222, fetchImpl: mockFetch(bad), WebSocketImpl: FakeWS, urlGuard: async (u) => (u.includes('blocked') ? 'Blocked' : null) });
-  assert.equal(await b.available(), false, 'no allowed targets remain');
+  assert.deepEqual(await b.targets(), [], 'no allowed targets remain');
   assert.equal(await b.interactive(), null);
   b.close();
   const guarded = createBrowserBridge({ port: 9222, fetchImpl: mockFetch([{ ...TARGETS[0], url: 'https://blocked.example/a' }]), WebSocketImpl: FakeWS, urlGuard: async () => 'Blocked for safety' });
-  assert.equal(await guarded.available(), false, 'the safety guard can veto a page');
+  assert.deepEqual(await guarded.targets(), [], 'the safety guard can veto a page');
   guarded.close();
 }
 console.log('CDP target/URL safety tests: passed');
@@ -145,7 +165,7 @@ console.log('CDP target/URL safety tests: passed');
   const b = createBrowserBridge({ port: 9222, timeoutMs: 40, fetchImpl: mockFetch(), WebSocketImpl: NeverOpens });
   const t0 = Date.now();
   assert.equal(await b.interactive(), null, 'open handshake times out cleanly');
-  assert.ok(Date.now() - t0 < 300, `returned in the handshake budget (${Date.now() - t0} ms)`);
+  assert.ok(Date.now() - t0 < 500, `returned in the active-tab probe plus handshake budget (${Date.now() - t0} ms)`);
   b.close();
 }
 {
@@ -319,14 +339,15 @@ console.log('CDP target/URL safety tests: passed');
   };
   const bc = createBrowserBridge({ port: 9222, fetchImpl: fetchWithClose, WebSocketImpl: PageWS });
   assert.equal(await b.switchTab('front'), null, 'switchTab default target never falls back when fallbackFirst is false');
-  assert.equal((await bc.closeTab('browser')).ok, false, 'closeTab default target never closes list[0]');
+  const cActive = await bc.closeTab('browser');
+  assert.equal(cActive.id, 'p1', 'closeTab default target uses the active tab');
   const cRes = await bc.closeTab('x.com');
   assert.equal(cRes.ok, true);
   assert.equal(cRes.id, 'p2');
   assert.ok(closedUrls.some((u) => u.endsWith('/json/close/p2')), 'closeTab hits /json/close/<id>');
   const cMiss = await bc.closeTab('non-existent-tab-xyz');
   assert.equal(cMiss.ok, false, 'non-matching query does not close list[0]');
-  assert.equal(closedUrls.length, 1);
+  assert.equal(closedUrls.length, 2);
 
   let boxModelCalls = 0;
   class NoNodeWS extends FakeWS {

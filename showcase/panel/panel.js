@@ -352,17 +352,23 @@
   }
 
   // ---------------------------------------------------------------- Home
+  function browserBridgeStatus(d = {}) {
+    if (d.bridgeError === 'EADDRINUSE') return 'Browser bridge: Port 17373 busy (restart Jarvis to reclaim hub)';
+    if (d.browserMode === 'extension') return `Browser bridge: Extension connected · hub ${d.bridgeHubId ?? 'unknown'} (PID ${d.bridgePid ?? 'unknown'})`;
+    if (d.browserMode === 'cdp') return `Browser bridge: CDP :${d.cdpPort ?? 9222} fallback`;
+    return `Browser bridge: Extension not connected · hub ${d.bridgeHubId ?? 'unknown'} (screen fallback ready)`;
+  }
   function home() {
     const u = state.update;
     const mac = state.os === 'mac';
     const live = (state.voiceMode ?? 'classic') === 'live';
     const callState = CALL_STATE_LABEL[state.callState] ? state.callState : 'standby';
-    const bridgeOk = !!state.decision?.browser;
+    const bridgeText = browserBridgeStatus(state.decision);
     return [
       live ? group('Live companion', null, null,
         el('div', { className: 'setting call-state home-live-row' },
           el('span', {}, state.liveModel ?? 'gemini-4-live',
-            el('small', { className: 'wrap', textContent: bridgeOk ? 'Browser bridge: Connected' : 'Browser bridge: CDP 9222 off (screen fallback ready)' })),
+            el('small', { className: 'wrap', textContent: bridgeText })),
           el('span', { className: `pill state-${callState}`, role: 'status', 'data-k': 'home-call-state', textContent: CALL_STATE_LABEL[callState] })),
         el('div', { className: 'actions' },
           btn(state.liveOpen ? 'End Live Call' : 'Start Live Call', () => act('live_toggle'), { kind: state.liveOpen ? 'ghost' : 'primary', k: 'live-toggle' }),
@@ -1174,6 +1180,9 @@
         toggle('Smart routing', 'Pick the route and the best thinking effort for each request.', state.smartRouting !== false, () => act('smartrouting'), 'smartrouting'),
         state.routing?.route ? el('div', { className: 'setting' }, el('span', {}, 'Last route', el('small', { textContent: `${state.routing.route}${state.routing.effort ? ` · ${state.routing.effort} effort` : ''}${state.routing.usedDecision ? ' · decided' : ''}` }))) : null,
         toggle('Decision layer', 'Use gemini-decision-1 for fast yes/no checks; falls back to local safety rules.', state.decision.on, () => act('decisionlayer'), 'decisionlayer'),
+        el('div', { className: 'setting' },
+          el('span', {}, 'Browser Bridge', el('small', { textContent: browserBridgeStatus(state.decision).replace(/^Browser bridge:\s*/, '') })),
+          link('Copy Bridge Token', () => act('copybridgetoken'), { k: 'copybridgetoken', aria: 'Copy the Jarvis Bridge token' })),
         el('details', { className: 'adv-group' },
           el('summary', { textContent: 'Advanced tuning' }),
           state.decision.on ? [

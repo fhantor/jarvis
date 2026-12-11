@@ -168,7 +168,7 @@ await openCall();
 
 await cp('CP-3 every core tool is declared to Live and a plain tool round-trips', async () => {
   const names = s().params.config.tools[0].functionDeclarations.map((d) => d.name);
-  for (const t of ['read_file', 'list_files', 'search_files', 'write_file', 'act_in_app', 'take_screenshot', 'draw', 'open', 'web_search', 'web_fetch', 'send_agent', 'show_list'])
+  for (const t of ['read_file', 'list_files', 'search_files', 'write_file', 'act_in_app', 'take_screenshot', 'draw', 'open', 'web_search', 'web_fetch', 'disk_usage', 'send_agent', 'show_list'])
     assert.ok(names.includes(t), `${t} is declared to Live`);
   if (HANDS) assert.ok(names.includes('read_window'));
   const r = await call('show_list', {});

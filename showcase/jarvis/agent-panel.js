@@ -35,6 +35,10 @@
 .rp-x { all: unset; width: 26px; height: 26px; display: grid; place-items: center; color: var(--ink-3); cursor: pointer; flex: none; }
 .rp-x:hover { color: var(--ink); background: #0d2a2a; }
 .rp-x:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.rp-copy { all: unset; display: inline-flex; align-items: center; height: 24px; padding: 0 8px; border: 1px solid #22504a; color: var(--ink-2);
+  font: 600 9.5px/1 "Martian Mono", ui-monospace, monospace; cursor: pointer; flex: none; }
+.rp-copy:hover, .rp-copy:focus-visible { border-color: var(--accent); color: var(--accent); outline: none; }
+.rp-verse { margin: 0; white-space: pre-wrap; overflow-wrap: normal; color: var(--ink); font: 400 13px/1.75 "Martian Mono", "Jarvis Arabic", ui-monospace, monospace; }
 .rp-body { overflow-y: auto; overflow-x: hidden; overflow-wrap: anywhere; min-width: 0; padding: 12px 16px 14px; min-height: 0; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line-hi) transparent; }
 .rp-body > :first-child { margin-top: 0; }
 .rp-body p { margin: 0 0 8px; }
@@ -115,8 +119,17 @@
     }
   };
   const render = (body, text, streaming) => {
-    const md = R.md;
-    body.replaceChildren(...(md ? md.blocks(text).map(block) : [Object.assign(mk('p'), { textContent: text, dir: 'auto' })]));
+    let nodes;
+    if (readerMode?.format === 'verse') {
+      const verse = mk('div', 'rp-verse'); verse.textContent = text; verse.dir = 'auto'; nodes = [verse];
+    } else if (readerMode?.format === 'code') {
+      const pre = mk('pre'), code = mk('code'); code.textContent = text; pre.append(code); nodes = [pre];
+    } else {
+      const md = R.md;
+      nodes = md ? md.blocks(text).map(block) : [Object.assign(mk('p'), { textContent: text, dir: 'auto' })];
+    }
+    if (readerMode?.source) { const src = mk('p', 'rp-src'); src.textContent = `Source: ${readerMode.source}`; nodes.push(src); }
+    body.replaceChildren(...nodes);
     if (streaming) {
       const caret = mk('span', 'rp-caret'); caret.setAttribute('aria-hidden', 'true');
       let host = body.lastElementChild ?? body;
@@ -125,7 +138,7 @@
     }
   };
 
-  let el = null, body = null, statusEl = null, text = '', streaming = false, raf = 0, closeTimer = 0, hovered = false, follow = true, drag = null;
+  let el = null, body = null, statusEl = null, copyBtn = null, text = '', streaming = false, readerMode = null, readerContent = '', raf = 0, closeTimer = 0, hovered = false, follow = true, drag = null;
   // Older versions kept where it was last dragged and opened every later card there: that spot is forgotten.
   try { localStorage.removeItem('roamies.cardPos'); } catch {} // its name from before the rename
   const build = () => {
@@ -137,16 +150,25 @@
     const head = document.createElement('div'); head.className = 'rp-head';
     const dot = document.createElement('span'); dot.className = 'rp-dot'; dot.setAttribute('aria-hidden', 'true');
     statusEl = document.createElement('span'); statusEl.className = 'rp-status'; statusEl.setAttribute('aria-live', 'polite');
+    copyBtn = document.createElement('button'); copyBtn.className = 'rp-copy'; copyBtn.type = 'button'; copyBtn.textContent = 'Copy'; copyBtn.hidden = true;
+    copyBtn.setAttribute('aria-label', 'Copy card content');
+    copyBtn.addEventListener('click', async () => {
+      let copied = false;
+      try { await navigator.clipboard.writeText(readerContent); copied = true; }
+      catch { if (typeof api.onCopy === 'function') { api.onCopy(readerContent); copied = true; } }
+      copyBtn.textContent = copied ? 'Copied' : 'Copy failed';
+      setTimeout(() => { if (copyBtn) copyBtn.textContent = 'Copy'; }, copied ? 1400 : 1100);
+    });
     const x = document.createElement('button'); x.className = 'rp-x'; x.type = 'button'; x.setAttribute('aria-label', 'Close');
     x.innerHTML = '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="2" stroke-linecap="square"/></svg>';
     x.addEventListener('click', () => api.close());
     body = document.createElement('div'); body.className = 'rp-body';
     // Scrolling up to reread stops the auto-follow; scrolling back to the bottom resumes it.
     body.addEventListener('scroll', () => { follow = body.scrollTop + body.clientHeight >= body.scrollHeight - 8; }, { passive: true });
-    head.append(dot, statusEl, x);
+    head.append(dot, statusEl, copyBtn, x);
     // Drag it by the top bar; it stays where it's put.
     head.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0 || e.target.closest('.rp-x')) return;
+      if (e.button !== 0 || e.target.closest('.rp-x, .rp-copy')) return;
       const r = el.getBoundingClientRect();
       drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
       el.classList.add('drag');
@@ -223,11 +245,29 @@
       clearTimeout(closeTimer);
       if (!el) build();
       const wasOpen = api.isOpen;
-      text = ''; streaming = true; follow = true;
+      text = ''; streaming = true; follow = true; readerMode = null; readerContent = ''; if (copyBtn) copyBtn.hidden = true;
+      el.setAttribute('aria-label', 'Answer from the web');
       el.classList.add('busy');
       statusEl.textContent = status;
       paint();
       // A follow-up reuses the open card where it is.
+      if (!wasOpen) place(near);
+      requestAnimationFrame(() => el.classList.add('on'));
+      return api;
+    },
+    reader({ title = 'Reader', content = '', format = 'markdown', source = '', near } = {}) {
+      clearTimeout(closeTimer);
+      if (!el) build();
+      const wasOpen = api.isOpen;
+      const safeFormat = ['verse', 'prose', 'code', 'markdown'].includes(format) ? format : 'markdown';
+      readerMode = { format: safeFormat, source: String(source ?? '').slice(0, 240) };
+      readerContent = String(content ?? '');
+      text = readerContent; streaming = false; follow = false; hovered = true;
+      el.classList.remove('busy');
+      el.setAttribute('aria-label', `Reader: ${String(title).slice(0, 80)}`);
+      statusEl.textContent = String(title || 'Reader').slice(0, 120);
+      if (copyBtn) copyBtn.hidden = false;
+      paint();
       if (!wasOpen) place(near);
       requestAnimationFrame(() => el.classList.add('on'));
       return api;

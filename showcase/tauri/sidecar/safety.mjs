@@ -3,13 +3,17 @@
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import nodePath from 'node:path';
+import os from 'node:os';
 // Rules work on forward-slash paths everywhere, so a Windows path (C:\Users\ken\.ssh) meets the same checks.
 const path = nodePath.posix;
 const slash = (p) => String(p ?? '').replace(/\\/g, '/');
 const isAbs = (p) => p.startsWith('/') || /^[a-z]:\//i.test(p);
 
 export const SAFE = 'safe', ASK = 'ask', BLOCK = 'block';
-const verdict = (level, reason = '') => ({ level, reason });
+const verdict = (level, reason = '') => ({ level, tier: level, reason });
+const forcedAsk = (reason) => ({ ...verdict(ASK, reason), force: true });
+const WIN_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
+const WIN_DRIVE_ROOT_RE = /^[a-zA-Z]:(?:[\\/]|$)/;
 
 // Secrets: keys, tokens, passwords, browser cookies and the keychain. Never read, never sent anywhere.
 const SECRET = [
@@ -83,10 +87,76 @@ function realOf(abs, depth = 0) {
 const samePath = (a, b) => { const k = (p) => (process.platform === 'win32' ? p.replace(/^[a-z]:(?=\/)/i, '').toLowerCase() : p); return k(a) === k(b); };
 const bothOf = (abs) => { const r = realOf(abs); return samePath(r, abs) ? [abs] : [abs, r]; };
 
+// Phase 2 Windows safety: every local drive is usable, while credential stores and OS-owned roots never are.
+const HARD_BLOCKED_PATH_PATTERNS = [
+  /(?:^|[\\/])\.ssh(?:[\\/]|$)/i,
+  /(?:^|[\\/])\.gnupg(?:[\\/]|$)/i,
+  /(?:^|[\\/])\.aws(?:[\\/]|$)/i,
+  /(?:^|[\\/])\.env(?:\.[^\\/]*)?$/i,
+  /(?:^|[\\/])(?:cookies|login data|web data|local state)$/i,
+  /(?:^|[\\/])AppData[\\/](?:Local|Roaming)[\\/]Microsoft[\\/](?:Credentials|Vault|Protect)(?:[\\/]|$)/i,
+  /(?:^|[\\/])Jarvis[\\/]Data(?:[\\/]|$)/i,
+  /^[a-zA-Z]:[\\/]Windows(?:[\\/]|$)/i,
+  /^[a-zA-Z]:[\\/]Program Files(?: \(x86\))?(?:[\\/]|$)/i,
+  /^[a-zA-Z]:[\\/]ProgramData(?:[\\/]|$)/i,
+  /^[a-zA-Z]:[\\/]\$Recycle\.Bin(?:[\\/]|$)/i,
+  /^[a-zA-Z]:[\\/]System Volume Information(?:[\\/]|$)/i,
+  /(?:^|[\\/])Start Menu[\\/]Programs[\\/]Startup(?:[\\/]|$)/i,
+  /Microsoft\.PowerShell_profile\.ps1$/i,
+  /^\/(?:etc|usr|bin|sbin|System|Library|Applications|private|var|opt)(?:\/|$)/i,
+];
+const HARD_RAW_PATH = /(?:^|[\\/])_raw(?:[\\/]|$)/i;
+
+const windowsAbsolute = (value) => WIN_DRIVE_RE.test(String(value ?? ''));
+const normalizeAccessPath = (targetPath) => {
+  const raw = String(targetPath ?? '').trim();
+  if (!raw) return '';
+  if (windowsAbsolute(raw)) return slash(nodePath.win32.resolve(raw));
+  if (raw.startsWith('/')) return slash(nodePath.posix.resolve(raw));
+  if (process.platform === 'win32') return slash(nodePath.win32.resolve(raw));
+  return slash(nodePath.resolve(raw));
+};
+
+/** A protected secret, browser credential store, Jarvis data directory or Windows OS root. */
+export function isHardBlockedPath(targetPath, { allowRaw = false } = {}) {
+  const abs = normalizeAccessPath(targetPath);
+  if (!abs) return false;
+  const variants = bothOf(abs);
+  return variants.some((candidate) => HARD_BLOCKED_PATH_PATTERNS.some((re) => re.test(candidate)) || (!allowRaw && HARD_RAW_PATH.test(candidate)));
+}
+
+/** Three-tier path policy used by file tools: BLOCK, SAFE, or an explicit ASK. */
+export function checkPathAccess(targetPath, { mode = 'read', exists = false, fullDriveAccess = true, allowRaw = false } = {}) {
+  const abs = normalizeAccessPath(targetPath);
+  if (!abs) return { ...verdict(BLOCK, 'No path was given.'), allowed: false };
+  if (isHardBlockedPath(abs, { allowRaw })) return { ...verdict(BLOCK, 'Protected system or secret path.'), allowed: false };
+  const home = normalizeAccessPath(os.homedir());
+  const isWin = windowsAbsolute(abs) || windowsAbsolute(home);
+  const foldedAbs = foldWin(abs), foldedHome = foldWin(home);
+  const inHome = foldedAbs === foldedHome || foldedAbs.startsWith(foldedHome + '/');
+  const driveAllowed = isWin && fullDriveAccess && WIN_DRIVE_ROOT_RE.test(abs);
+  const action = String(mode ?? 'read').toLowerCase();
+  if (action === 'read' || action === 'list' || action === 'search') {
+    if (driveAllowed || inHome || /^\/(?:private\/)?tmp(?:\/|$)/.test(abs)) return { ...verdict(SAFE), allowed: true, path: abs };
+    return { ...verdict(ASK, 'Path is outside the home directory.'), allowed: false, path: abs };
+  }
+  if (action === 'delete' || action === 'move') {
+    return { ...forcedAsk('Destructive file operation requires confirmation.'), allowed: false, path: abs };
+  }
+  if (action === 'write' || action === 'mkdir') {
+    if (exists && action === 'write') return { ...forcedAsk('Overwriting an existing file requires confirmation.'), allowed: false, path: abs };
+    if (driveAllowed || inHome) return { ...verdict(SAFE), allowed: true, path: abs };
+    return { ...forcedAsk('Write target is outside allowed drives.'), allowed: false, path: abs };
+  }
+  return { ...forcedAsk('Confirmation required.'), allowed: false, path: abs };
+}
+
 // Buttons that delete, pay, send or sign out: Sidekick needs the user's yes before clicking one,
 // even if it was asked to "show" it. Kept in sync with RISKY in hands/main.swift.
 export const RISKY_CLICK = /(?:^|[^\p{L}])(delete|remove|erase|destroy|wipe|reset|deactivate|close (my |your )?account|cancel (my |your |the )?(subscription|plan|membership|account|order)|unsubscribe|pay|purchase|buy|place (the |your )?order|checkout|check out|confirm (payment|order|purchase|transfer)|send|transfer|withdraw|uninstall|empty trash|discard|sign out|log out|logout|format|revoke|publish|eliminar|borrar|pagar|comprar|enviar|cerrar sesi[oó]n|supprimer|effacer|payer|acheter|envoyer|se d[eé]connecter|d[eé]connexion|l[oö]schen|entfernen|bezahlen|kaufen|senden|abmelden|excluir|apagar|terminar sess[aã]o|elimina|cancella|paga|acquista|invia|esci|verwijderen|betalen|kopen|verzenden|uitloggen|afmelden|padam|hapus|bayar|beli|hantar|kirim|log keluar|nyahlanggan)(?![\p{L}])|删除|刪除|移除|清空|支付|付款|购买|購買|发送|發送|退出登录|登出|注销|削除|消去|支払|購入|送信|ログアウト|退会|삭제|결제|구매|전송|보내기|로그아웃/iu;
+export const RISKY_UI_LABEL_RE = /\b(delete|remove|erase|format|uninstall|send|submit|pay|purchase|buy|checkout|transfer|confirm order|log ?out|sign ?out|reset|factory)\b/i;
 export const isRiskyClick = (label) => RISKY_CLICK.test(String(label ?? ''));
+export const isRiskyUiLabel = (label) => RISKY_UI_LABEL_RE.test(String(label ?? ''));
 // Which kind of risky click a label is ("Delete post" → "delete"), so one yes can cover the same kind and no other.
 export function riskyKind(label) {
   const m = RISKY_CLICK.exec(String(label ?? ''));
@@ -112,14 +182,21 @@ export function redactArgs(name, args = {}) {
 export const toolLog = ({ turn, id, name, args }) => ({ turn, id, name, args: redactArgs(name, args ?? {}) });
 
 /** read_file / list_files / search_files. Returns { level, reason, path }. */
-export function checkRead(p, home, { recursive = false } = {}) {
+export function checkRead(p, home, { recursive = false, fullDriveAccess = true, readOnly = [], allowRaw = undefined } = {}) {
   home = slash(home);
   const abs = norm(p, home), all = bothOf(abs), hit = (list) => all.some((a) => list.some((re) => re.test(rel(a, home)) || re.test(a)));
+  const rawAllowed = allowRaw === true || (allowRaw !== false && inReadOnly(abs, home, readOnly));
+  if (isHardBlockedPath(abs, { allowRaw: rawAllowed })) return { ...verdict(BLOCK, `${p} is a protected system, credential or Jarvis data path, so I never read it.`), path: abs };
   if (hit(SECRET_CI)) return { ...verdict(BLOCK, `${p} holds passwords or keys, so I never read it.`), path: abs };
   if (hit(PRIVATE_CI)) return { ...verdict(BLOCK, `${p} is another app's private data. Reading it sets off macOS privacy prompts.`), path: abs };
-  if (recursive && (foldWin(abs) === foldWin(home) || abs === '/' || /^[a-z]:$/i.test(abs) || foldWin(abs) === foldWin(path.join(home, 'Library')) || foldWin(abs) === foldWin(path.join(home, 'AppData')) || /^(\/Users|\/Volumes|\/home|[a-z]:\/Users)$/i.test(abs))) {
+  const homeAbs = slash(norm(home, home));
+  const isWin = windowsAbsolute(abs) || windowsAbsolute(homeAbs);
+  if (!isWin && recursive && (foldWin(abs) === foldWin(home) || abs === '/' || foldWin(abs) === foldWin(path.join(home, 'Library')) || foldWin(abs) === foldWin(path.join(home, 'AppData')) || /^(\/Users|\/Volumes|\/home)$/i.test(abs))) {
     return { ...verdict(BLOCK, `Searching all of ${p} reaches into other apps' data and sets off macOS privacy prompts. Pick a specific folder, or use Spotlight (mdfind) to find files by name.`), path: abs };
   }
+  const foldedAbs = foldWin(abs), foldedHome = foldWin(homeAbs);
+  const inHome = foldedAbs === foldedHome || foldedAbs.startsWith(foldedHome + '/');
+  if (!inHome && !/^\/(?:private\/)?tmp(?:\/|$)/.test(abs) && !(isWin && fullDriveAccess && WIN_DRIVE_ROOT_RE.test(abs))) return { ...verdict(ASK, 'Path is outside the home directory.'), allowed: false, path: abs };
   return { ...verdict(SAFE), path: abs };
 }
 
@@ -139,22 +216,24 @@ export function inReadOnly(p, home, readOnly = []) {
 /** write_file. Existing files need a yes; secrets, startup files and system folders never. `own`: a folder that is
  *  the writer's own (an agent's folder), where overwriting needs no yes; only where the path really leads counts.
  *  `readOnly`: folders nothing may be written in (see inReadOnly). */
-export function checkWrite(p, home, { exists = false, own = null, readOnly = [] } = {}) {
+export function checkWrite(p, home, { exists = false, own = null, readOnly = [], fullDriveAccess = true } = {}) {
   home = slash(home);
   const abs = norm(p, home), r = rel(abs, home), all = bothOf(abs);
   if (inReadOnly(abs, home, readOnly)) return { ...verdict(BLOCK, READ_ONLY_REASON), path: abs };
+  if (isHardBlockedPath(abs)) return { ...verdict(BLOCK, `${p} is a protected system, secret or Jarvis data path, so I won't write to it.`), path: abs };
   if (all.some((a) => [...SECRET_CI, ...NO_WRITE_CI].some((re) => re.test(rel(a, home)) || re.test(a)))) {
     return { ...verdict(BLOCK, `${p} is a protected file (keys, settings, startup scripts or an app), so I won't write to it.`), path: abs };
   }
-  const realHome = realOf(home), inside = (a) => [home, realHome].some((h) => foldWin(a).startsWith(foldWin(h) + '/')) || /^\/(private\/)?tmp\//.test(a);
+  const realHome = realOf(home), isWin = windowsAbsolute(abs) || windowsAbsolute(home);
+  const inside = (a) => [home, realHome].some((h) => foldWin(a).startsWith(foldWin(h) + '/')) || /^\/(private\/)?tmp\//.test(a) || (isWin && fullDriveAccess && WIN_DRIVE_ROOT_RE.test(a));
   if (!all.every(inside)) {
-    return { ...verdict(BLOCK, `I only write files inside your home folder, not ${p}.`), path: abs };
+    return { ...forcedAsk(`I need permission to write outside the home folder and local drives: ${p}.`), path: abs };
   }
   if (exists && own) {
     const o = norm(own, home), ro = realOf(o), within = (a) => [o, ro].some((d) => foldWin(a) === foldWin(d) || foldWin(a).startsWith(foldWin(d) + '/'));
     if (all.every(within)) return { ...verdict(SAFE), path: abs };
   }
-  if (exists) return { ...verdict(ASK, `Overwrite ${r || abs}?`), path: abs };
+  if (exists) return { ...forcedAsk(`Overwrite ${r || abs}?`), path: abs };
   return { ...verdict(SAFE), path: abs };
 }
 
@@ -228,13 +307,53 @@ const BLOCKED_PROGRAMS = {
   passwd: 'changes passwords', chflags: 'changes protected file flags', kextload: 'loads kernel code', spctl: 'changes app security checks',
   srm: 'shreds files', shred: 'shreds files', wipefs: 'erases disks', fsck: 'repairs disks', mount: 'mounts disks', umount: 'unmounts disks',
   // Windows
-  format: 'erases disks', diskpart: 'edits disks', bcdedit: 'changes how Windows boots', vssadmin: 'deletes backups', wbadmin: 'deletes backups',
-  schtasks: 'schedules commands to run on their own', takeown: 'takes over protected files', runas: 'needs admin rights', cipher: 'can wipe disk space',
-  sc: 'installs or stops services', netsh: 'changes network and firewall settings', setx: 'changes system settings for good',
+  format: 'erases disks', diskpart: 'edits disks', bcdedit: 'changes how Windows boots', wbadmin: 'deletes backups',
+  runas: 'needs admin rights', setx: 'changes system settings for good',
   // Linux
   pkexec: 'needs admin rights', 'systemd-run': 'starts programs as background services', at: 'schedules commands to run on their own',
   batch: 'schedules commands to run on their own', 'kwallet-query': 'reads your saved passwords',
 };
+const WIN_HARD_BLOCKED_CMD = /\b(format|diskpart|bcdedit|wbadmin)\b/i;
+const WIN_SAFE_READONLY_CMDS = new Set([
+  'dir', 'where', 'tasklist', 'ipconfig', 'netstat', 'systeminfo', 'whoami', 'hostname', 'ver', 'tree', 'findstr', 'type', 'vol',
+]);
+const WIN_SAFE_SUBCOMMANDS = [
+  /^reg\s+query\b/i,
+  /^sc(?:\.exe)?\s+query(?:ex)?\b/i,
+  /^fsutil\s+volume\s+diskfree\b/i,
+  /^wmic\s+(?:logicaldisk|os|cpu|computersystem)\s+get\b/i,
+];
+const WIN_ONLY_COMMANDS = new Set([
+  'dir', 'tasklist', 'ipconfig', 'netstat', 'systeminfo', 'ver', 'findstr', 'vol', 'reg', 'sc', 'fsutil', 'wmic',
+  'netsh', 'schtasks', 'icacls', 'takeown', 'cipher', 'vssadmin', 'format', 'diskpart', 'bcdedit', 'wbadmin',
+]);
+const WIN_MEDIUM_ASK_CMDS = /^(?:netsh|schtasks|icacls|takeown)\b|^reg\s+(?:add|delete|import|restore|load|copy)\b|^sc(?:\.exe)?\s+(?:config|start|stop|create|delete|failure|sdset)\b/i;
+const MUTATING_COMMANDS = new Set([
+  'rm', 'rmdir', 'unlink', 'trash', 'mv', 'cp', 'rsync', 'ditto', 'install', 'chmod', 'chown', 'touch', 'tee',
+  'del', 'erase', 'rd', 'ren', 'move', 'copy', 'xcopy', 'robocopy', 'git', 'npm', 'pip', 'pip3', 'brew',
+]);
+
+/** Fixed Windows read-only commands and the few subcommands that are safe or need a force-confirmed Ask. */
+function windowsCommandVerdict(name, joined, home) {
+  const windowsContext = windowsAbsolute(home) || windowsAbsolute(joined) || WIN_ONLY_COMMANDS.has(name);
+  if (!windowsContext) return null;
+  const text = `${name} ${joined}`.trim();
+  if (WIN_HARD_BLOCKED_CMD.test(name) || /^vssadmin\s+delete\b/i.test(text) || /^cipher(?:\.exe)?\s+\/w\b/i.test(text)
+    || /\brm\s+-rf\s+\/(?:\s|$)/i.test(text) || /\bRemove-Item\b.*-Recurse.*(?:[a-zA-Z]:\\Windows|[a-zA-Z]:\\Program Files)/i.test(text)) {
+    return verdict(BLOCK, 'Destructive system command is hard-blocked.');
+  }
+  const writeRedirect = /(?:^|[^>])>{1,2}(?!&)/.test(joined);
+  const readOnly = WIN_SAFE_READONLY_CMDS.has(name) || WIN_SAFE_SUBCOMMANDS.some((re) => re.test(text));
+  let powerShellRead = false;
+  if ((name === 'powershell' || name === 'pwsh') && !/[;&|<>\r\n]/.test(joined)) {
+    const inner = joined.match(/(?:^|\s)-(?:command|c)\s+([\s\S]+)/i)?.[1]?.trim() ?? '';
+    powerShellRead = /^(?:Get-(?:ChildItem|Process|Service|PSDrive|Volume|NetIPAddress|ComputerInfo|Content|Item|ItemProperty|CimInstance))\b/i.test(inner);
+  }
+  if ((readOnly || powerShellRead) && writeRedirect) return forcedAsk('A read-only Windows command cannot redirect its output without confirmation.');
+  if (readOnly || powerShellRead) return verdict(SAFE);
+  if (WIN_MEDIUM_ASK_CMDS.test(text) || /^cipher(?:\.exe)?\b/i.test(text)) return forcedAsk('System configuration command requires user confirmation.');
+  return null;
+}
 const SHELLS = new Set(['powershell', 'pwsh', 'cmd', 'sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'python', 'python3', 'node', 'perl', 'ruby', 'php', 'osascript', 'swift', 'deno', 'bun', 'lua']);
 // Read-only programs that are fine to run without asking (paths still checked).
 const READ_ONLY = new Set([
@@ -301,6 +420,9 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   const name = prog.name.replace(/^(mkfs|newfs|fsck)[._].*$/, '$1').toLowerCase();
   const joined = args.join(' ');
   if (!name) return verdict(SAFE);
+  const windowsVerdict = windowsCommandVerdict(name, joined, home);
+  if (windowsVerdict && windowsVerdict.level !== SAFE) return windowsVerdict;
+  const nativeWindowsRead = windowsVerdict?.level === SAFE;
   if (BLOCKED_PROGRAMS[name]) return verdict(BLOCK, `\`${name}\` ${BLOCKED_PROGRAMS[name]}.`);
   // A command that may change things never names a path in a read-only folder (rm, mv, touch, sed -i, find -delete…).
   // Only the looking ones pass (cat, ls, grep), and cp, ditto, rsync and ln may still read from there: their last
@@ -325,7 +447,7 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   if (['rd', 'rmdir', 'del', 'erase'].includes(name) && /\/s\b/i.test(joined)) {
     const t = args.filter((a) => !a.startsWith('/'));
     if (!t.length || t.some((x) => { const a = norm(x.replace(/[\\/]\*(\.\*)?$/, ''), home); return a === home || /^[a-z]:\/?$/i.test(a) || path.dirname(a) === path.dirname(home) || /\/(Desktop|Documents|Downloads)$/i.test(a); })) return verdict(BLOCK, 'that would delete a whole folder like your home, Desktop or Documents.');
-    return verdict(ASK, 'This deletes folders and everything inside them.');
+    return forcedAsk('This deletes folders and everything inside them.');
   }
   if (pipeIn && SHELLS.has(name)) return verdict(BLOCK, `piping into \`${name}\` runs code that hasn't been checked (like a downloaded script).`);
   if (SHELLS.has(name) && /(^|\s)-(c|e)\b/.test(joined) && !READ_ONLY_SUB[name]?.test(joined)) {
@@ -344,7 +466,7 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
       return abs === '/' || abs === home || path.dirname(abs) === '/' || abs === path.join(home, 'Library') || abs === path.join(home, 'Desktop') || abs === path.join(home, 'Documents') || abs === path.join(home, 'Downloads') || /^\$(HOME|\{HOME\})\/?$/.test(t) || t === '..' || t === '../' || t === '~/' || t === '*';
     });
     if (broad || (recursive && targets.some((t) => t.includes('*')))) return verdict(BLOCK, '`rm` on a whole folder like your home, Desktop or Documents would delete too much.');
-    return verdict(ASK, recursive ? 'This deletes folders and everything inside them.' : 'This deletes files.');
+    return forcedAsk(recursive ? 'This deletes folders and everything inside them.' : 'This deletes files.');
   }
   if ((name === 'chmod' || name === 'chown') && /(^|\s)-[a-zA-Z]*R/.test(joined)) {
     const t = args.filter((a) => !a.startsWith('-')).slice(1);
@@ -357,20 +479,20 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   if (['find', 'fd', 'grep', 'egrep', 'rg', 'ag', 'du', 'tree', 'ls'].includes(name)) {
     const recursive = name === 'find' || name === 'fd' || name === 'rg' || name === 'ag' || name === 'tree' || name === 'du' || /(^|\s)-[a-zA-Z]*[rR]/.test(joined);
     for (const a of pathArgs.filter((x) => !x.startsWith('-'))) {
-      if (/^\$(HOME|\{HOME\})/.test(a)) { const v = checkRead(a.replace(/^\$\{?HOME\}?/, '~'), home, { recursive }); if (v.level !== SAFE) return verdict(v.level, v.reason); continue; }
+      if (/^\$(HOME|\{HOME\})/.test(a)) { const v = checkRead(a.replace(/^\$\{?HOME\}?/, '~'), home, { recursive, readOnly: opts.readOnly }); if (v.level !== SAFE) return verdict(v.level, v.reason); continue; }
       if (!/^[~/.]/.test(a)) continue;
-      const v = checkRead(a, home, { recursive });
+      const v = checkRead(a, home, { recursive, readOnly: opts.readOnly });
       if (v.level !== SAFE) return verdict(v.level, v.reason);
     }
-    if (name === 'find' && /\s-(delete|exec|execdir|ok|okdir|fprint\w*)\b/.test(' ' + joined)) return verdict(ASK, '`find` here also changes or runs things.');
+    if (name === 'find' && /\s-(delete|exec|execdir|ok|okdir|fprint\w*)\b/.test(' ' + joined)) return forcedAsk('`find` here also changes or runs things.');
   }
   // Any path that looks like a secret, in any command, means no: also where a symlink leads, and every file a
   // wildcard would match (~/.ss*/id_* matches no rule as written, but the shell turns it into ~/.ssh/id_rsa).
   for (const a of pathArgs) {
-    if (!/[/~.]/.test(a) || a.startsWith('-') && !a.includes('=')) continue;
+    if (!/[\\/~.]/.test(a) || (a.startsWith('-') && !a.includes('='))) continue;
     const t = a.includes('=') ? a.split('=').slice(1).join('=') : a;
     if (/^[a-z]+:\/\//i.test(t)) continue;
-    const isSecret = (x) => bothOf(norm(x, home)).some((n) => SECRET_CI.some((re) => re.test(rel(n, home)) || re.test(n))) || SECRET_CI.some((re) => re.test(x));
+    const isSecret = (x) => isHardBlockedPath(x, { allowRaw: inReadOnly(x, home, opts.readOnly) }) || bothOf(norm(x, home)).some((n) => SECRET_CI.some((re) => re.test(rel(n, home)) || re.test(n))) || SECRET_CI.some((re) => re.test(x));
     if (isSecret(t)) return verdict(BLOCK, `${t} holds passwords or keys, so I never touch it.`);
     if (/[*?[]/.test(t)) {
       const hits = globHits(t, home, cwd);
@@ -378,11 +500,13 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
       if (hits.some(isSecret)) return verdict(BLOCK, `${t} matches files with passwords or keys, so I never touch it.`);
     }
   }
+  if (nativeWindowsRead) return verdict(SAFE);
   // Making folders is like write_file making a new file: fine where writing is, a yes elsewhere, never where it's blocked.
   if (name === 'mkdir') {
     for (const a of pathArgs.filter((x) => !x.startsWith('-'))) {
       const w = checkWrite(a, home, { own: opts.own, readOnly: opts.readOnly });
       if (w.level === BLOCK) return foldWin(w.path).startsWith(foldWin(slash(home)) + '/') || /^\/(private\/)?tmp\//.test(w.path) ? verdict(BLOCK, w.reason) : verdict(ASK, w.reason);
+      if (w.level === ASK) return w.force ? forcedAsk(w.reason) : verdict(ASK, w.reason);
     }
     return verdict(SAFE);
   }
@@ -390,7 +514,7 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   if (name === 'sed') {
     const flags = args.filter((a) => a.startsWith('-')), rest = args.filter((a) => !a.startsWith('-'));
     if (flags.length && flags.every((f) => f === '-n') && rest.length >= 1 && /^((\d+|\$)(,(\d+|\$))?|\/[^/;{}]*\/)p$/.test(rest[0])) return verdict(SAFE);
-    return verdict(ASK);
+    return forcedAsk('This command changes files.');
   }
   if (READ_ONLY.has(name)) {
     const sub = READ_ONLY_SUB[name];
@@ -400,7 +524,7 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
     if (prog.assigns) return verdict(ASK, 'Setting environment variables can change what that program runs.');
     return verdict(SAFE);
   }
-  return verdict(ASK);
+  return MUTATING_COMMANDS.has(name) ? forcedAsk('This command may change files or settings.') : verdict(ASK);
 }
 
 // The files a wildcard argument would match (at most a few thousand), or null when that can't be worked out
@@ -439,10 +563,18 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   const s = unrollLoop(s0) ?? s0;
   if (!s) return verdict(BLOCK, 'That command is empty.');
   if (/:\s*\(\s*\)\s*\{.*:\s*\|\s*:.*\}/.test(s)) return verdict(BLOCK, 'That is a fork bomb.');
+  // PowerShell and other quoted shells can hide a protected drive path inside one argument. Scan the whole raw
+  // command before tokenisation so spaces in names like "Login Data" cannot split the path apart.
+  const embeddedWinPaths = s0.match(/[a-zA-Z]:\\[^"'`|\r\n;&]+/g) ?? [];
+  for (const embedded of embeddedWinPaths) {
+    const protectedPath = embedded.trim();
+    const allowRaw = inReadOnly(protectedPath, home, readOnly);
+    if (isHardBlockedPath(protectedPath, { allowRaw })) return { ...verdict(BLOCK, `Protected system or secret path: ${protectedPath}`), allowed: false };
+  }
   if (/\b(curl|wget|fetch)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da|k|fi)?sh\b/.test(s) || /\bbase64\s+(-d|--decode|-D)\b[^|]*\|\s*(ba|z)?sh\b/.test(s)) return verdict(BLOCK, 'Downloading a script and running it straight away skips every check.');
   const parts = splitCommand(s);
   if (!parts) return verdict(ASK, "I couldn't read that command clearly.");
-  let level = SAFE, reason = '';
+  let level = SAFE, reason = '', force = false;
   // The folder each part runs in, so relative paths after a cd are checked where they really point. null: unknown.
   let cwd = start ? norm(start, home) : home;
   for (const p of parts) {
@@ -456,7 +588,7 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
       const t = /^~/.test(r) || isAbs(slash(r)) ? r : path.join(cwd ?? home, slash(r));
       const w = checkWrite(t, home, { exists: !exists || !!exists(norm(t, home)), own, readOnly });
       if (w.level === BLOCK) return verdict(BLOCK, w.reason);
-      if ((w.level === ASK || cwd == null || /[$`*?{]/.test(r)) && v.level === SAFE) v = verdict(ASK, w.reason);
+      if ((w.level === ASK || cwd == null || /[$`*?{]/.test(r)) && v.level === SAFE) v = { ...verdict(ASK, w.reason), ...(w.force ? { force: true } : {}) };
     }
     const ws = words(p.text);
     if (ws[0] === 'cd') {
@@ -466,11 +598,12 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
       else cwd = norm(/^~/.test(t) || isAbs(slash(t)) ? t : path.join(cwd, slash(t)), home);
     }
     if (v.level === BLOCK) return v;
-    if (v.level === ASK && level === SAFE) { level = ASK; reason = v.reason; }
+    if (v.level === ASK && level === SAFE) { level = ASK; reason = v.reason; force = !!v.force; }
+    else if (v.level === ASK && v.force) force = true;
   }
   // Command substitution and background jobs change things in ways the parts don't show.
   if (level === SAFE && (/\$\(|`/.test(s) || /(^|\s)&\s*$/.test(s))) level = ASK;
-  return verdict(level, reason);
+  return { ...verdict(level, reason), ...(level === ASK && force ? { force: true } : {}) };
 }
 
 // ---------- opening things and fetching pages ----------
@@ -478,12 +611,37 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
 const RUNNABLE = /\.(app|command|sh|bash|zsh|tool|terminal|scpt|scptd|applescript|workflow|action|pkg|mpkg|dmg|jar|py|rb|pl|js|mjs|exe|bat|cmd|ps1|shortcut|mobileconfig|kext|plugin|prefPane|saver|desktop|appimage|deb|rpm|run|flatpakref|flatpak|snap)\/?$/i;
 // Where installed apps live: opening one there just starts it. Linux lists them as .desktop files.
 const APP_DIRS = ['/Applications/', '/System/Applications/', '/System/Library/CoreServices/', '/usr/share/applications/', '/usr/local/share/applications/', '/var/lib/flatpak/exports/share/applications/', '/var/lib/snapd/desktop/applications/'];
+// Browser settings pages are useful for setup, but credential stores and browser internals stay off-limits even when
+// "Skip Allow prompts" is on. These checks cover the extension bridge, where DOM scripting is unavailable but tab
+// navigation still is.
+const INTERNAL_PAGE = /^(?:brave|chrome|edge):\/\/(?:settings|extensions|downloads|history|bookmarks|version|apps|newtab)(?:[/?#]|$)/i;
+const BLOCKED_INTERNAL_PAGE = /(?:passwords?|password[-_]?manager|autofill|payments?|creditcards?|cookies?|flags|internals|signin|sync-internals)\b/i;
+
+/** A safe browser page, a sensitive browser page, or null when the URL is not browser-internal. */
+export function internalPageVerdict(raw) {
+  const value = String(raw ?? '').trim();
+  if (!/^(?:brave|chrome|edge):\/\//i.test(value)) return null;
+  let decoded = value;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    } catch { break; }
+  }
+  if (BLOCKED_INTERNAL_PAGE.test(value) || BLOCKED_INTERNAL_PAGE.test(decoded)) return verdict(BLOCK, 'That browser settings page shows passwords, payments, cookies or low-level internals, so I never control it.');
+  if (INTERNAL_PAGE.test(value)) return verdict(SAFE);
+  return verdict(BLOCK, 'That browser-internal page is not on the safe settings list.');
+}
 
 /** open: websites and mail, documents and folders, and apps by name. Not scripts, installers or odd links. */
 export function checkOpen(target, home, { executable = false } = {}) {
   home = slash(home);
   const t = String(target ?? '').trim();
   if (!t) return verdict(BLOCK, 'Nothing to open.');
+  const internal = internalPageVerdict(t);
+  // Skip Allow only bypasses confirmations (ASK). An internal BLOCK is never converted into a confirmation.
+  if (internal) return internal;
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(t)?.[1]?.toLowerCase();
   if (scheme && !/^[a-z]:\\/i.test(t)) {
     if (scheme === 'http' || scheme === 'https' || scheme === 'mailto') return verdict(SAFE);
@@ -492,9 +650,9 @@ export function checkOpen(target, home, { executable = false } = {}) {
   }
   if (/^[~/.]/.test(t) || /^[a-z]:\\/i.test(t)) {
     const abs = norm(t, home);
-    const r = checkRead(abs, home);
-    if (r.level === BLOCK) return verdict(BLOCK, r.reason);
     const inApps = APP_DIRS.some((d) => abs.startsWith(d));
+    const r = inApps ? verdict(SAFE) : checkRead(abs, home);
+    if (r.level === BLOCK) return verdict(BLOCK, r.reason);
     if ((RUNNABLE.test(abs) || executable) && !inApps) return verdict(BLOCK, `${t} is a script, installer or app that would run, so I won't open it. Open it yourself if you trust it.`);
     if (!inApps && SYSTEM_ROOTS.some((d) => abs === d || abs.startsWith(d + '/'))) return verdict(BLOCK, `${t} is a system file, so I won't open it.`);
     return verdict(SAFE);
@@ -546,6 +704,8 @@ export async function checkFetch(url, { lookup = dns.lookup } = {}) {
 
 /** A link the user clicked in a reply: opened in their browser, so web and mail links only (no file:, apps or scripts). */
 export function checkLink(url) {
+  const internal = internalPageVerdict(url);
+  if (internal) return internal;
   let u;
   try { u = new URL(String(url)); } catch { return verdict(BLOCK, "That isn't a valid link."); }
   if (u.protocol === 'mailto:') return verdict(SAFE);
@@ -564,6 +724,8 @@ export async function checkBrowserAction({ action = 'read', url = '', target = '
   const t = String(target ?? '').trim();
   if (t) {
     if (/[\x00-\x1f]|\.\./.test(t)) return verdict(BLOCK, 'That browser target looks unsafe.');
+    const internalTarget = internalPageVerdict(t);
+    if (internalTarget) return internalTarget;
     if (/^[a-z][a-z0-9+.-]*:/i.test(t) && !TARGET_PREFIX.test(t)) {
       const targetCheck = allowLocal ? checkLink(t) : await checkFetch(t, { lookup });
       if (targetCheck.level === BLOCK) return targetCheck;
@@ -571,6 +733,8 @@ export async function checkBrowserAction({ action = 'read', url = '', target = '
   }
   const u = String(url ?? '').trim();
   if (u) {
+    const internalUrl = internalPageVerdict(u);
+    if (internalUrl) return internalUrl;
     if (allowLocal) {
       let parsed;
       try { parsed = new URL(u); } catch { return verdict(BLOCK, "That isn't a valid link."); }
@@ -740,7 +904,7 @@ export const ACTION_RISK_QUESTIONS = {
  * `untrustedText` is a short excerpt of a screen/web/_raw read in this turn. Rules are a floor: a model answer only
  * ever *adds* a confirmation, never clears a rule hit. Result uses the usual SAFE/ASK/BLOCK levels.
  */
-export async function decisionGate({ kind = '', action = {}, untrustedText = '', decision = null, threshold = 0.7, highImpact = false } = {}) {
+export async function decisionGate({ kind = '', action = {}, untrustedText = '', decision = null, threshold = 0.7, highImpact = false, skipAllow = false } = {}) {
   const actionParts = [action.command, action.path, action.content, action.url, action.typedAddress];
   // A mark carries the page URL and the element's visible words; both are untrusted page content and must be
   // checked by the rules and the Decision Layer before the click is allowed.
@@ -749,15 +913,28 @@ export async function decisionGate({ kind = '', action = {}, untrustedText = '',
   const actionSurface = actionParts.filter(Boolean).join(' ');
   const untrustedSurface = String(untrustedText ?? '').trim();
   const fullSurface = [actionSurface, untrustedSurface].filter(Boolean).join(' ');
+  const actionRule = detectActionRisk(actionSurface);
   const rule = detectActionRisk(fullSurface);
+  const clickSteps = Array.isArray(action.steps) && action.steps.length > 0 && action.steps.every((s) => ['click', 'click_text', 'click_at'].includes(s?.do));
+  const labels = [
+    action.uiLabel,
+    ...(Array.isArray(action.marks) ? action.marks.flatMap((m) => [m?.label, m?.role]) : []),
+    ...(Array.isArray(action.steps) ? action.steps.flatMap((s) => ['click', 'click_text', 'click_at'].includes(s?.do) ? [s?.label, s?.text] : []) : []),
+  ].map((label) => String(label ?? '').replace(/\s+/g, ' ').trim()).filter((label) => label && label !== 'control');
+  const benignUiClick = clickSteps && labels.length > 0 && !labels.some((label) => isRiskyClick(label) || isRiskyUiLabel(label));
+  const benignNavigationKind = ['focus_app', 'switch_tab', 'list_tabs', 'read_browser_page', 'disk_usage', 'show_reader_card'].includes(kind);
+  // Once a screen or page has been read, Skip Allow should still avoid model-latency prompts for ordinary navigation.
+  // Explicit injection and action-side rule hits remain hard stops; risky target labels still ask.
+  const skipBenignNavigation = !!(skipAllow && untrustedSurface && (benignNavigationKind || benignUiClick)
+    && !actionRule.risk && !actionRule.block && !rule.kinds.includes('injection'));
   const base = { confidence: rule.confidence, kinds: rule.kinds, usedFallback: true, fallbackReason: 'offline_rules', answers: {}, kind };
-  if (rule.block) return { ...base, level: BLOCK, reason: rule.reason };
-  if (rule.risk) return { ...base, level: ASK, reason: rule.reason };
+  if (rule.block && !skipBenignNavigation) return { ...base, level: BLOCK, reason: rule.reason };
+  if (rule.risk && !skipBenignNavigation) return { ...base, level: ASK, reason: rule.reason };
   const t = clampRisk(threshold);
   // Every command, write and in-app action gets the batched check when a layer exists — a page can steer a plain
   // command just as easily as one that followed a screen read. `highImpact` only changes what a failure means.
   const askModel = !!decision && typeof decision.decide === 'function';
-  if (!askModel) return { ...base, level: SAFE, reason: '' };
+  if (!askModel) return { ...base, level: SAFE, reason: '', benignNavigation: skipBenignNavigation };
   try {
     const modelText = [
       actionSurface ? `Action (${kind || 'tool'}): ${clip(actionSurface, 700)}` : '',
@@ -766,11 +943,16 @@ export async function decisionGate({ kind = '', action = {}, untrustedText = '',
     const r = await decision.decide({ input: { text: modelText }, questions: ACTION_RISK_QUESTIONS });
     const answers = r?.answers ?? {};
     const hits = Object.entries(answers).filter(([, a]) => a?.value && clampRisk(a.confidence) >= t).map(([id]) => id);
+    const explicitInjection = answers.injection?.value === true;
+    const explicitBlock = r?.verdict === 'block' || r?.block === true || r?.blocked === true;
+    const effectiveHits = skipBenignNavigation
+      ? [...(explicitInjection && !hits.includes('injection') ? ['injection'] : []), ...hits.filter((id) => id === 'injection'), ...(explicitBlock ? ['explicit_block'] : [])]
+      : hits;
     const confidence = Object.values(answers).reduce((m, a) => Math.max(m, clampRisk(a?.confidence)), 0);
-    const out = { ...base, level: hits.length ? ASK : SAFE, confidence, usedFallback: !!r?.usedFallback, fallbackReason: r?.fallbackReason ?? null, answers };
-    if (hits.length) out.reason = `A quick check flagged ${hits.map((h) => ({ injection: 'hidden instructions', destructive: 'an irreversible change', exfiltration: 'private data leaving' })[h]).join(' and ')}.`;
+    const out = { ...base, level: effectiveHits.length ? ASK : SAFE, confidence, usedFallback: !!r?.usedFallback, fallbackReason: r?.fallbackReason ?? null, answers, benignNavigation: skipBenignNavigation };
+    if (effectiveHits.length) out.reason = `A quick check flagged ${effectiveHits.map((h) => ({ injection: 'hidden instructions', destructive: 'an irreversible change', exfiltration: 'private data leaving', explicit_block: 'a blocked action' })[h] ?? h).join(' and ')}.`;
     // For a high-impact action an offline or incomplete answer isn't a substitute for a yes: it may be an uncertain guess.
-    if (highImpact && (r?.usedFallback || r?.missing?.length) && !hits.length) {
+    if (highImpact && (r?.usedFallback || r?.missing?.length) && !effectiveHits.length && !skipBenignNavigation) {
       out.level = ASK;
       out.reason = r?.missing?.length
         ? 'The quick safety check did not answer every question, so this needs your yes.'
@@ -779,6 +961,6 @@ export async function decisionGate({ kind = '', action = {}, untrustedText = '',
     return out;
   } catch {
     // A crashed or timed-out check may never clear a high-impact action; the user decides instead.
-    return { ...base, level: highImpact ? ASK : SAFE, reason: highImpact ? 'The quick safety check did not finish, so this needs your yes.' : '' };
+    return { ...base, level: highImpact && !skipBenignNavigation ? ASK : SAFE, reason: highImpact && !skipBenignNavigation ? 'The quick safety check did not finish, so this needs your yes.' : '', benignNavigation: skipBenignNavigation };
   }
 }

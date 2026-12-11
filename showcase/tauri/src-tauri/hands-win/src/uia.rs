@@ -400,6 +400,31 @@ impl Tree {
     }
 }
 
+/// Chromium tab-strip fallback when CDP is unavailable: shallow visible tab items in screen points.
+pub fn browser_tabs(w: &Win) -> Vec<Value> {
+    let tree = Tree::of_window(w);
+    let top_band = w.r.y + w.r.h.min(140.0);
+    tree.nodes.iter()
+        .filter(|n| n.ct == CT_TABITEM && !n.name.trim().is_empty() && n.r.is_some_and(|r| r.y <= top_band))
+        .take(40)
+        .enumerate()
+        .filter_map(|(index, n)| {
+            let r = n.r?;
+            let selected = unsafe {
+                n.el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                    .and_then(|p| p.CurrentIsSelected())
+                    .is_ok_and(|v| v.as_bool())
+            };
+            Some(json!({
+                "index": index,
+                "title": n.name.chars().take(160).collect::<String>(),
+                "selected": selected,
+                "bounds": r.ints()
+            }))
+        })
+        .collect()
+}
+
 // ---------- acting on one element (no cursor needed) ----------
 
 pub fn same(a: &IUIAutomationElement, b: &IUIAutomationElement) -> bool {

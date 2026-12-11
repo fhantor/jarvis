@@ -190,6 +190,7 @@ pub struct Win {
     pub exe: String,
     pub title: String,
     pub r: Rect,
+    pub state: String,
 }
 
 /// An app's window to use, from its windows front to back: the frontmost one, passing over small untitled ones
@@ -867,7 +868,7 @@ pub fn ocr_matches(words: &[(String, Rect)], q: &str) -> Vec<Rect> {
 // ---------- checks shared by `cargo test` and `--self-test` ----------
 
 pub fn self_test() -> Vec<(&'static str, bool)> {
-    let win = |id: i64, title: &str, w: f64, h: f64| Win { id, pid: 1, app: "App".into(), exe: "app".into(), title: title.into(), r: Rect::new(0.0, 0.0, w, h) };
+    let win = |id: i64, title: &str, w: f64, h: f64| Win { id, pid: 1, app: "App".into(), exe: "app".into(), title: title.into(), r: Rect::new(0.0, 0.0, w, h), state: "normal".into() };
     let mw = |v: Vec<Win>| main_window(&v).map(|w| w.id);
     let pw = |id: i64, pid: u32| Win { id, pid, ..Default::default() };
     let nw = |v: Vec<Win>| newer_windows(&v, &pw(2, 1)).iter().map(|w| w.id).collect::<Vec<_>>();

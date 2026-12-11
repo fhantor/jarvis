@@ -9,6 +9,7 @@
 //   jarvis-hands locate front|app:<name>|window:<id>|screen
 //   jarvis-hands select <out.png>             drag to choose an area (Esc cancels)
 //   jarvis-hands ui front|app:<name>|window:<id> [controls]
+//   jarvis-hands browser-tabs [front|app:<name>|window:<id>]
 //   jarvis-hands locate-control <target> <id>
 //   jarvis-hands find-text <target> <text> [scroll]
 //   jarvis-hands ocr-find <target> <text> [all]
@@ -137,10 +138,27 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
             out(json!({ "ok": true, "window": win_info(&w) }))
         }
         "focus" => {
-            let Some(t) = arg(1) else { fail("usage: focus <target>") };
+            let Some(t) = arg(1) else { fail("usage: focus <target> [restore|maximize|minimize]") };
             let Some(w) = resolve(t) else { fail(&no_window(t)) };
-            let focused = win::bring_to_front(&w);
-            out(json!({ "ok": focused, "window": win_info(&w) }))
+            if win::elevated_above_me(w.pid) {
+                out(win::elevated_error(&w));
+            }
+            out(win::focus_window(&w, arg(2).unwrap_or("restore")))
+        }
+        "borrow-click" => {
+            let (Some(x), Some(y)) = (arg(1).and_then(|s| s.parse::<f64>().ok()), arg(2).and_then(|s| s.parse::<f64>().ok())) else {
+                fail("usage: borrow-click <x> <y> [left|right|double]")
+            };
+            let kind = match arg(3).unwrap_or("left") { "right" => "right", "double" => "double", _ => "left" };
+            out(act::borrow_click(x, y, kind))
+        }
+        "browser-tabs" => {
+            let target = arg(1).unwrap_or("front");
+            let Some(w) = resolve(target) else { fail(&no_window(target)) };
+            if !logic::is_browser(&w.exe) {
+                fail(&format!("{} is not a Chromium browser window.", w.app));
+            }
+            out(json!({ "ok": true, "app": w.app, "window": win_info(&w), "tabs": uia::browser_tabs(&w) }))
         }
         "capture" => {
             let (Some(file), Some(target)) = (arg(1), arg(2)) else { fail("usage: capture <out> <target> [max] [thumb thumbMax]") };
