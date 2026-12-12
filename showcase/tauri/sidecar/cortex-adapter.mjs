@@ -140,7 +140,15 @@ export function createCortexAdapter({
       ? await makeAgent({ kind, options, config: cfg })
       : cc ? new ClaudeCodeAgent(options) : new Agent(options);
     if (!agent?.prompt) throw new Error('Cortex agent construction returned no prompt stream.');
-    let text = '', toolSteps = 0, toolDepth = 0, usage = usageOf(), rawUsage = null;
+    let text = '', toolSteps = 0, toolDepth = 0;
+    // A multi-step turn emits one turn_end per LLM step: accumulate them instead of overwriting, so a tool-heavy
+    // turn's usage and provider prompt-cache telemetry cover every step (the old code kept only the last one).
+    const acc = {
+      in: 0, out: 0, cacheRead: 0, cacheWrite: 0, // normalized usageOf sums
+      hit: 0, miss: 0, output: 0, // per-step cache split sums (from extractCacheMetrics)
+      inclusivePrompt: 0, inclusiveSeen: false, exclusivePrompt: 0, // DeepSeek inclusive vs gg-agent exclusive totals
+    };
+    let usage = usageOf();
     // Internal aborts are honest failures, not a user barge-in: the caller must never go silent for them.
     const internalAbort = () => {
       log('cortex_turn_aborted', { reason: internalAbortReason.slice(0, 160) });
@@ -179,7 +187,24 @@ export function createCortexAdapter({
             armTimeout(); // the full budget again once the last tool finished
           }
           try { onToolEnd?.(event.result, event.isError); } catch {}
-        } else if (event.type === 'turn_end') { usage = usageOf(event.usage); rawUsage = event.usage; }
+        } else if (event.type === 'turn_end') {
+          const stepUsage = event.usage || {};
+          const u = usageOf(stepUsage);
+          acc.in += u.inputTokens || 0;
+          acc.out += u.outputTokens || 0;
+          acc.cacheRead += u.cacheReadTokens || 0;
+          acc.cacheWrite += u.cacheWriteTokens || 0;
+          const step = extractCacheMetrics(stepUsage);
+          acc.hit += step.hit;
+          acc.miss += step.miss;
+          acc.output += step.outputTokens;
+          if (stepUsage.prompt_tokens != null) {
+            acc.inclusiveSeen = true;
+            acc.inclusivePrompt += Number(stepUsage.prompt_tokens) || 0; // inclusive: already holds hit + miss
+          } else {
+            acc.exclusivePrompt += step.totalPrompt; // exclusive: input + hit + miss
+          }
+        }
         else if (event.type === 'error') throw event.error;
       }
       if (internalAbortReason) return internalAbort();
@@ -192,7 +217,19 @@ export function createCortexAdapter({
       clearTimeout(toolCeilingTimer);
       toolCeilingTimer = null;
     }
-    const cacheMetrics = logCacheTurn(recordCacheUsage(rawUsage ?? usage));
+    usage = { inputTokens: acc.in, outputTokens: acc.out, cacheReadTokens: acc.cacheRead, cacheWriteTokens: acc.cacheWrite };
+    // Sum the per-step prompt totals: DeepSeek's inclusive prompt_tokens and gg-agent's exclusive input can both show
+    // up across steps, and either way no step may be lost. prompt_tokens is only passed when a provider sent it.
+    // The split is passed in extractCacheMetrics' own vocabulary (cacheRead/cacheWrite plus the DeepSeek names).
+    const metricsRaw = {
+      prompt_cache_hit_tokens: acc.hit, prompt_cache_miss_tokens: acc.miss,
+      cacheRead: acc.hit, cacheWrite: acc.miss,
+      completion_tokens: acc.output,
+    };
+    const totalPrompt = acc.inclusivePrompt + acc.exclusivePrompt;
+    if (acc.inclusiveSeen) metricsRaw.prompt_tokens = totalPrompt;
+    else metricsRaw.input = Math.max(0, totalPrompt - acc.hit - acc.miss);
+    const cacheMetrics = logCacheTurn(recordCacheUsage(metricsRaw));
     return { text, usage, toolSteps, imageFallbackUsed: disableImage, cacheMetrics };
   }
 

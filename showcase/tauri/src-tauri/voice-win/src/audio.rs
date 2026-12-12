@@ -8,7 +8,7 @@ use crate::{Ev, RATE};
 #[cfg(any(windows, target_os = "linux"))]
 use crate::log;
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -145,8 +145,6 @@ pub fn loopback_active() -> bool {
     far_end().running.load(Ordering::Relaxed)
 }
 
-/// Where captured audio goes: the take buffer (16 kHz mono), level events, and the full-duplex DSP chain.
-
 // --------------------------------------------------------------------------------------------------------------
 // Phase 1B full-duplex chain (feature-gated). The legacy pure-Rust DSP above stays the always-on fallback: the real
 // chain only exists (and is only reported as active) when its feature is compiled in and its engine built.
@@ -156,6 +154,11 @@ static AEC3_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DFN3_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Headphones on the render endpoint: there is no acoustic echo path, so AEC is bypassed and the loopback can idle.
 static HEADPHONE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Soft Sleep (sidecar `{"cmd":"sleep_mode","on":true}`): bypass the AEC3/DFN3 chain and live PCM IPC, keeping only the
+/// lightweight VAD plus a short pre-roll, so a sleeping call costs almost no CPU and no extra RAM.
+pub static SLEEP_MODE: AtomicBool = AtomicBool::new(false);
+/// The pre-roll kept while sleeping: 400 ms of 16 kHz mono audio, flushed right after wake.
+const SLEEP_PREROLL_SAMPLES: usize = 6400;
 /// One-time notice when the `dfn3` feature is compiled in but the embedded model cannot be built.
 #[cfg(feature = "dfn3")]
 static DFN3_NOTICE: AtomicBool = AtomicBool::new(false);
@@ -174,8 +177,12 @@ pub fn full_duplex_caps() -> (bool, bool, bool) {
 struct FdChain {
     aec: crate::aec::AecProcessor,
     denoise: crate::denoise::Denoiser,
-    in_buf: Vec<f32>,
+    /// Input samples not yet a full 10 ms frame (VecDeque: no per-frame `drain(..).collect()` allocation).
+    in_buf: VecDeque<f32>,
     out_q: VecDeque<f32>,
+    /// Fixed scratch frames reused for every 10 ms frame (no per-frame `vec![0.0; 160]`).
+    frame: [f32; crate::aec::FRAME_SAMPLES_16K],
+    cleaned: [f32; crate::aec::FRAME_SAMPLES_16K],
 }
 
 #[cfg(any(feature = "aec3", feature = "dfn3"))]
@@ -204,11 +211,23 @@ impl FdChain {
             if aec3 { "on" } else { "off" },
             if dfn3 { "on" } else { "off" }
         ));
-        Some(Self { aec, denoise, in_buf: Vec::new(), out_q: VecDeque::new() })
+        Some(Self {
+            aec,
+            denoise,
+            in_buf: VecDeque::new(),
+            out_q: VecDeque::new(),
+            frame: [0.0; crate::aec::FRAME_SAMPLES_16K],
+            cleaned: [0.0; crate::aec::FRAME_SAMPLES_16K],
+        })
     }
 
     fn has_aec(&self) -> bool {
         self.aec.mode() == crate::aec::AecMode::Aec3
+    }
+
+    /// True when the DeepFilterNet3 stage is really running (used for truthful caps on a reused chain).
+    fn has_denoise(&self) -> bool {
+        cfg!(feature = "dfn3") && self.denoise.is_available()
     }
 
     /// Headphone render endpoint: AEC3 has no echo path to cancel, so its frames are bypassed.
@@ -219,18 +238,21 @@ impl FdChain {
     /// 10 ms frames in order: AEC3 (render = the aligned loopback reference) then DFN3. Output is queued so every call
     /// returns cleaned samples for the input it consumed once the models have warmed up.
     fn process(&mut self, input: &[f32]) -> Vec<f32> {
-        self.in_buf.extend_from_slice(input);
+        self.in_buf.extend(input.iter().copied());
         let frame_len = crate::aec::FRAME_SAMPLES_16K;
         while self.in_buf.len() >= frame_len {
-            let frame: Vec<f32> = self.in_buf.drain(..frame_len).collect();
+            // Fill the pre-allocated scratch frame, then drop those samples from the queue.
+            for (slot, sample) in self.frame.iter_mut().zip(self.in_buf.iter()) {
+                *slot = *sample;
+            }
+            self.in_buf.drain(..frame_len);
             let render = if self.has_aec() && !self.aec.headphone_active() {
                 far_end().take_aligned(frame_len, FarEnd::MAX_LAG)
             } else {
                 Vec::new()
             };
-            let mut cleaned = vec![0.0; frame_len];
-            self.aec.process_frame(&render, &frame, &mut cleaned);
-            for sample in self.denoise.process(&cleaned) {
+            self.aec.process_frame(&render, &self.frame, &mut self.cleaned);
+            for sample in self.denoise.process(&self.cleaned) {
                 self.out_q.push_back(sample);
             }
         }
@@ -245,6 +267,29 @@ impl FdChain {
         self.aec.reset();
         self.denoise.reset();
     }
+}
+
+/// Engines reused across calls: rebuilding AEC3 + DeepFilterNet3 and reloading `silero_vad.onnx` on every Live capture is
+/// expensive. A Sink takes a config-matching set in `set_duplex` and gives it back on Drop; a mismatch drops the old set.
+struct CachedEngines {
+    aec: bool,
+    vad: bool,
+    voice_dir: Option<PathBuf>,
+    #[cfg(any(feature = "aec3", feature = "dfn3"))]
+    fd: Option<FdChain>,
+    vad_detector: Option<VadDetector>,
+}
+
+static ENGINE_CACHE: OnceLock<Mutex<Option<CachedEngines>>> = OnceLock::new();
+
+fn engine_cache() -> &'static Mutex<Option<CachedEngines>> {
+    ENGINE_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Report that no capture stream owns the real chain any more (call/capture end), so caps stop claiming AEC3/DFN3.
+pub fn reset_full_duplex_caps() {
+    AEC3_ACTIVE.store(false, Ordering::Relaxed);
+    DFN3_ACTIVE.store(false, Ordering::Relaxed);
 }
 
 /// Where captured audio goes: the take buffer (16 kHz mono), level events, and the full-duplex DSP chain.
@@ -262,15 +307,23 @@ pub struct Sink {
     live_passthrough: bool,
     /// Whether the sidecar asked for AEC on this stream (the real chain or the legacy filter).
     aec_requested: bool,
+    /// Whether the sidecar asked for VAD on this stream (kept for the engine-cache key).
+    vad_requested: bool,
+    /// The voice-model folder the engines were built for (cache key).
+    voice_dir: Option<PathBuf>,
     hp_prev_x: f32,
     hp_prev_y: f32,
     #[cfg(feature = "smart-turn")]
     turn: crate::smart_turn::TurnTracker,
     #[cfg(feature = "smart-turn")]
     turn_speech: bool,
-    /// Last VAD verdict, so each feed knows the current speech state (the detector itself only reports transitions).
+    /// The last VAD verdict, so each feed knows the current speech state (the detector itself only reports transitions).
     #[cfg(feature = "smart-turn")]
     vad_speech: bool,
+    /// Soft Sleep state observed on the previous feed: the transition back to false flushes the pre-roll.
+    sleeping: bool,
+    /// 400 ms of 16 kHz mic audio kept while sleeping, played out first after wake.
+    pre_roll: VecDeque<f32>,
 }
 
 impl Sink {
@@ -288,6 +341,8 @@ impl Sink {
             vad: None,
             live_passthrough: false,
             aec_requested: false,
+            vad_requested: false,
+            voice_dir: None,
             hp_prev_x: 0.0,
             hp_prev_y: 0.0,
             #[cfg(feature = "smart-turn")]
@@ -296,6 +351,8 @@ impl Sink {
             turn_speech: false,
             #[cfg(feature = "smart-turn")]
             vad_speech: false,
+            sleeping: false,
+            pre_roll: VecDeque::new(),
         }
     }
 
@@ -333,6 +390,8 @@ impl Sink {
         AEC3_ACTIVE.store(false, Ordering::Relaxed);
         DFN3_ACTIVE.store(false, Ordering::Relaxed);
         self.aec_requested = aec;
+        self.vad_requested = vad;
+        self.voice_dir = voice_dir.map(Path::to_path_buf);
         #[cfg(feature = "smart-turn")]
         {
             // A duplex (re)configuration starts a new capture session: only here, on a completed turn, or on the hard cap
@@ -343,24 +402,42 @@ impl Sink {
             crate::smart_turn::shared_reset_turn();
         }
         if !aec && !vad {
+            self.release_engines();
             self.dsp = None;
-            #[cfg(any(feature = "aec3", feature = "dfn3"))]
-            {
-                self.fd = None;
-            }
             self.vad = None;
             self.refresh_caps_if_changed(caps_before);
             return;
         }
         self.dsp = Some(DspPipeline::new(aec));
+        // Reuse a matching cached engine set (the expensive AEC3/DFN3/VAD builds), or build a fresh one.
+        let cache_key = (aec, vad, voice_dir.map(Path::to_path_buf));
+        let cached = engine_cache().lock().ok().and_then(|mut slot| slot.take());
+        let reuse = matches!(
+            cached.as_ref(),
+            Some(engines) if engines.aec == cache_key.0 && engines.vad == cache_key.1 && engines.voice_dir == cache_key.2
+        );
+        if let (true, Some(mut engines)) = (reuse, cached) {
+            #[cfg(any(feature = "aec3", feature = "dfn3"))]
+            {
+                self.fd = engines.fd.take();
+            }
+            self.vad = engines.vad_detector.take();
+        } else {
+            #[cfg(any(feature = "aec3", feature = "dfn3"))]
+            {
+                self.fd = FdChain::new(aec, voice_dir, &self.tx);
+            }
+            self.vad = vad.then(|| VadDetector::new(voice_dir));
+        }
         #[cfg(any(feature = "aec3", feature = "dfn3"))]
         {
-            self.fd = FdChain::new(aec, voice_dir, &self.tx);
             if self.fd.is_some() {
                 self.dsp = None; // the full-duplex chain replaces the legacy AEC/NS/AGC pipeline
             }
+            // Truthful caps for a reused chain too: what is actually running now.
+            AEC3_ACTIVE.store(self.fd.as_ref().is_some_and(FdChain::has_aec), Ordering::Relaxed);
+            DFN3_ACTIVE.store(self.fd.as_ref().is_some_and(FdChain::has_denoise), Ordering::Relaxed);
         }
-        self.vad = vad.then(|| VadDetector::new(voice_dir));
         if let Some(dsp) = self.dsp.as_mut() {
             dsp.reset();
         }
@@ -369,6 +446,40 @@ impl Sink {
             fd.reset();
         }
         self.refresh_caps_if_changed(caps_before);
+    }
+
+    /// Hand the built engines back to the one-slot cache (reset) instead of dropping them; the next capture of the same
+    /// shape reuses them. Queue/scratch state is fully cleared by `reset()`.
+    fn release_engines(&mut self) {
+        #[cfg(any(feature = "aec3", feature = "dfn3"))]
+        if self.fd.is_none() && self.vad.is_none() {
+            return;
+        }
+        #[cfg(not(any(feature = "aec3", feature = "dfn3")))]
+        if self.vad.is_none() {
+            return;
+        }
+        #[cfg(any(feature = "aec3", feature = "dfn3"))]
+        let mut fd = self.fd.take();
+        #[cfg(any(feature = "aec3", feature = "dfn3"))]
+        if let Some(chain) = fd.as_mut() {
+            chain.reset();
+        }
+        let mut vad_detector = self.vad.take();
+        if let Some(vad) = vad_detector.as_mut() {
+            vad.reset();
+        }
+        let engines = CachedEngines {
+            aec: self.aec_requested,
+            vad: self.vad_requested,
+            voice_dir: self.voice_dir.clone(),
+            #[cfg(any(feature = "aec3", feature = "dfn3"))]
+            fd,
+            vad_detector,
+        };
+        if let Ok(mut slot) = engine_cache().lock() {
+            *slot = Some(engines);
+        }
     }
 
     /// Send one caps-refresh event when the real full-duplex capabilities changed (engines built or torn down). Only a
@@ -419,7 +530,11 @@ impl Sink {
         #[cfg(not(any(feature = "aec3", feature = "dfn3")))]
         let full_duplex = false;
         let legacy = !full_duplex && !self.live_passthrough && self.dsp.is_some();
-        let cleaned: Vec<f32> = if full_duplex {
+        let sleep_now = SLEEP_MODE.load(Ordering::Acquire);
+        let cleaned: Vec<f32> = if sleep_now {
+            // Soft Sleep: no AEC3/DFN3, just the plain 16 kHz mic stream for the VAD and the pre-roll.
+            std::mem::take(&mut self.out)
+        } else if full_duplex {
             #[cfg(any(feature = "aec3", feature = "dfn3"))]
             {
                 self.fd.as_mut().map(|fd| fd.process(&self.out)).unwrap_or_default()
@@ -481,6 +596,37 @@ impl Sink {
                 let _ = self.tx.send(Ev::Vad { speech, prob });
             }
         }
+        // Soft Sleep: the chain and the live PCM IPC sit out; only the VAD and a 400 ms pre-roll run, so wake is instant
+        // and a sleeping call costs almost no CPU. Main's flush_live_pcm also refuses to emit while SLEEP_MODE is on.
+        if sleep_now {
+            if !self.sleeping {
+                self.sleeping = true;
+                self.pre_roll.clear();
+            }
+            self.pre_roll.extend(cleaned.iter().copied());
+            while self.pre_roll.len() > SLEEP_PREROLL_SAMPLES {
+                self.pre_roll.pop_front();
+            }
+            return;
+        }
+        if self.sleeping {
+            // Wake: play the pre-roll out first, then let the AEC3/DFN3 chain and Smart Turn start from a clean state.
+            self.sleeping = false;
+            let pre_roll: Vec<f32> = self.pre_roll.drain(..).collect();
+            if !pre_roll.is_empty() {
+                self.buf.lock().unwrap().extend_from_slice(&pre_roll);
+            }
+            #[cfg(any(feature = "aec3", feature = "dfn3"))]
+            if let Some(fd) = self.fd.as_mut() {
+                fd.reset();
+            }
+            #[cfg(feature = "smart-turn")]
+            {
+                self.turn = crate::smart_turn::TurnTracker::new();
+                crate::smart_turn::set_generation(self.turn.generation());
+                crate::smart_turn::shared_reset_turn();
+            }
+        }
         // Smart Turn: keep the 8 s window of cleaned mic audio and evaluate asynchronously at the checkpoints. The audio
         // thread never runs inference: it only snapshots the ring and `try_send`s a bounded job to the worker.
         #[cfg(feature = "smart-turn")]
@@ -528,6 +674,13 @@ impl Sink {
         let level = ((20.0 * rms.max(1e-7).log10() as f64 + 55.0) / 40.0).clamp(0.0, 1.0);
         self.buf.lock().unwrap().extend_from_slice(&cleaned);
         let _ = self.tx.send(Ev::Level(level));
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        // Keep the expensive engines warm for the next call instead of rebuilding DfTract/AEC3/VAD from scratch.
+        self.release_engines();
     }
 }
 
@@ -1308,6 +1461,38 @@ mod tests {
             assert!(out.len() <= 160);
         }
         chain.reset();
+    }
+
+    /// Soft Sleep: while `SLEEP_MODE` is on nothing reaches the live PCM buffer or the level IPC, the VAD keeps running,
+    /// and the 400 ms pre-roll is flushed exactly once on wake.
+    #[test]
+    fn sleep_mode_suppresses_live_pcm_emission() {
+        use std::sync::atomic::Ordering as AtomicOrdering;
+        let _guard = GLOBAL_FAR_END.lock().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let live_buf = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = Sink::new(live_buf.clone(), tx);
+        sink.start(RATE, 1);
+        sink.set_duplex(true, true, None);
+        sink.set_live_passthrough(true);
+        let loud: Vec<f32> = (0..160).map(|i| 0.45 * (i as f32 * 0.3).sin()).collect();
+        SLEEP_MODE.store(true, AtomicOrdering::Release);
+        for _ in 0..100 {
+            sink.feed(&loud);
+        }
+        let sleeping_events: Vec<Ev> = rx.try_iter().collect();
+        let sleeping_buf_len = live_buf.lock().unwrap().len();
+        SLEEP_MODE.store(false, AtomicOrdering::Release);
+        sink.feed(&loud); // wake: pre-roll + this frame go out
+        let after_wake = live_buf.lock().unwrap().len();
+        sink.feed(&loud); // the pre-roll is flushed exactly once
+        let after_second = live_buf.lock().unwrap().len();
+
+        assert_eq!(sleeping_buf_len, 0, "sleeping never extends the live PCM buffer");
+        assert!(sleeping_events.iter().any(|e| matches!(e, Ev::Vad { .. })), "the VAD keeps running while sleeping");
+        assert!(!sleeping_events.iter().any(|e| matches!(e, Ev::Level(_))), "no level IPC while sleeping");
+        assert!(after_wake > 0, "wake flushes the 400 ms pre-roll into the live buffer");
+        assert_eq!(after_second, after_wake + 160, "the pre-roll is flushed exactly once");
     }
 
     /// Regression for the shipped runtime bug: a Sink opened with duplex on builds the real AEC3/DFN3 engines, and that

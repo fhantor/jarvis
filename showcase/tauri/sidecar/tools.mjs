@@ -1336,7 +1336,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       }
       if (already) return `Entry ${wanted} is already resolved.`;
       if (!found) return `No problem-log entry ${wanted}. Use action "list" to see the ids.`;
-      const tmp = `${file}.tmp`;
+      const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
       await fs.writeFile(tmp, lines.join('\n'), 'utf8');
       await fs.rename(tmp, file); // atomic replacement: the log is never half-written
       const after = await readProblemLog();
@@ -1424,7 +1424,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
               mark = picked;
               confidence = clamp01(answer.confidence);
             } else mark = hits[0];
-            if (confidence < clickConfidence()) chosen.low = true;
+            if (chosen && confidence < clickConfidence()) chosen.low = true;
           }
           if (!mark) throw new Error(`Mark ${id} is gone. Call list_marks again.`);
           if (mark.turn != null && mark.turn !== turn) throw new Error('Those marks are from an earlier request. Call list_marks again.');

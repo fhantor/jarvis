@@ -944,6 +944,16 @@ const codingDelegate = createCodingDelegate({
   },
 });
 async function probeBrowserAvailability() {
+  // An extension hub that is already connected is the live answer: probing the CDP fallback every few seconds would
+  // just burn CPU and open sockets nobody reads. The bridge's own onChange still probes when the connection changes.
+  if (extBridge.connected) {
+    const changed = !browserAvailable || browserModeSeen !== browserBridge.mode || browserErrorSeen !== null;
+    browserAvailable = true;
+    browserModeSeen = browserBridge.mode;
+    browserErrorSeen = null;
+    if (changed && panelOpen) panel();
+    return true;
+  }
   const next = !!(browserBridge.connected || await browserBridge.available());
   const mode = browserBridge.mode;
   const error = extBridge.bindError?.code ?? null;
@@ -988,7 +998,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn,
   clickConfidence: () => clampThreshold(config.clickConfidenceThreshold, 0.75),
   postClickVerify: () => !!config.postClickVerify,
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
-  skills: { changed: () => panel(), used: (s) => { skillsUsed.add(s.slug); } },
+  skills: { changed: () => { invalidatePanelCache(); panel(); }, used: (s) => { skillsUsed.add(s.slug); } },
   // web_search's side search runs on the chat's own Anthropic sign-in; other providers use TinyFish or keyless engines.
   sideSearch: async () => {
     if (config.provider !== 'anthropic') return null;
@@ -1340,6 +1350,8 @@ const stripLive = (text) => (typeof text === 'string' && text.startsWith(LIVE_OP
 // never change and the prompt cache keeps hitting. Keyed by the request's own (timestamped) text:
 // { block, sig } where sig names the memory section it carries (null: none), relies the one it leaves to an older message.
 const liveBlocks = new Map();
+// Kept bounded: a long session's fitted history used to keep every request's block (and its live-state text) forever.
+const trimLiveBlocks = (map, max = 40) => { for (const k of map.keys()) { if (map.size <= max) break; map.delete(k); } };
 const sigOf = (t) => createHash('sha256').update(t).digest('hex').slice(0, 8);
 // Hash the whole rendered memory section: every rendered part rotates Memory #<sig> on a real change —
 // facts, commitments, done today, agents, jobs, skills, connections, handoff (incl. open threads) and
@@ -1368,6 +1380,7 @@ function withLive(msgs) {
       const live = livePrompt(textOf(clean)), sig = memorySigOf(live), send = sig !== carried;
       const memory = send ? `\nMemory #${sig} (only sent again when it changes; the newest memory section is current):\n${live.memory}` : '';
       liveBlocks.set(key, { block: `${LIVE_OPEN}\n${live.turn}${memory}\n${LIVE_CLOSE}\n\n`, sig: send ? sig : null, relies: send ? null : carried });
+      trimLiveBlocks(liveBlocks);
       logLine('live', { memory: send ? sig : null, chars: live.turn.length + memory.length });
     }
     const block = liveBlocks.get(key).block;
@@ -1777,6 +1790,7 @@ async function runLearn(why) {
     const k = parseSkill(text);
     if (!k) { logLine('skill_learn', { why, model, ms: Date.now() - t0, saved: false }); return; }
     const s = await saveSkill(k); // checkSkill and key scrubbing happen here; an unsafe one throws
+    invalidatePanelCache();
     activity.learned(s.name, !s.created); panel();
     logLine('skill_learn', { why, model, ms: Date.now() - t0, saved: s.slug, updated: !s.created });
   } catch (e) {
@@ -1798,10 +1812,12 @@ const toolNames = new Map(); // tool call id → tool name (tool_call_end doesn'
 // Activity log: ~/Jarvis/Data/logs/YYYY-MM-DD.log, one line per event, kept 7 days. What Sidekick did and how it
 // went (tools, steps, timings, errors), for working out what went wrong. Typed text is reduced to its length.
 const LOG_DIR = path.join(DATA_DIR, 'logs');
+// Made once at startup: the per-event logLine must stay one appendFile, not a mkdir + append on every event.
+try { mkdirSync(LOG_DIR, { recursive: true, mode: 0o700 }); } catch { /* a read-only home: appends fail quietly */ }
 const logLine = (kind, data) => {
   const now = new Date(), day = now.toLocaleDateString('en-CA');
   const line = `${now.toISOString()} ${kind} ${typeof data === 'string' ? data : JSON.stringify(data)}\n`;
-  fs.mkdir(LOG_DIR, { recursive: true, mode: 0o700 }).then(() => fs.appendFile(path.join(LOG_DIR, `${day}.log`), line, { mode: 0o600 })).catch(() => {});
+  fs.appendFile(path.join(LOG_DIR, `${day}.log`), line, { mode: 0o600 }).catch(() => {});
 };
 
 // ---------- problems ----------
@@ -2046,6 +2062,8 @@ const liveVision = createLiveVision({
     syncLiveLedger();
   },
   isReady: () => !!(liveCall.open && (liveCall.callState === 'active_call' || liveCall.callState === 'acting') && config.liveVision !== false && !intro && !onboarding && HANDS_OK),
+  // dual_brain: Cortex reads the cached lastFrame itself, so never stream periodic JPEGs over the Live socket.
+  isStreaming: () => cortexModeOf(config) !== 'dual_brain',
   intervalMs: 4500,
   minGapMs: 3000,
   windowGapMs: 3000,
@@ -3069,7 +3087,15 @@ async function gameModeTick() {
     ui({ kind: 'front_window', rect: enabled && WIN ? await frontBounds() : null, enabled });
   } finally { gameTicking = false; }
 }
-if (HANDS_OK) setInterval(() => gameModeTick().catch(() => {}), WIN ? 3000 : 30_000);
+// Only a foreground-window change can turn game mode on or off: run the (comparatively expensive) hands query from the
+// window watcher, coalescing bursts, instead of polling every 3 s while idle.
+let gameModeTimer = null;
+function scheduleGameModeTick() {
+  if (!HANDS_OK) return;
+  if (gameModeTimer) clearTimeout(gameModeTimer);
+  gameModeTimer = setTimeout(() => { gameModeTimer = null; gameModeTick().catch(() => {}); }, 500);
+  gameModeTimer.unref?.();
+}
 
 // ---------- the list on screen ----------
 // Today / Later, drawn by the overlay next to Sidekick. seconds: how long it stays up (0 = just update it if it's open).
@@ -3202,6 +3228,20 @@ function brainState() {
   const saved = migrateBrain(config.secondBrain), using = brain();
   return { saved, using, missing: !!saved && !using, found: using ? layoutFound(brainLayout(using)) : [], home: HOME, name: BRAIN_NAME };
 }
+// panelState is rebuilt on every UI tick: listSkills() reads the skills directory synchronously and brainState()
+// re-resolves the second brain's folders, so both are cached for 10 s and invalidated on their mutations.
+const PANEL_CACHE_TTL_MS = 10_000;
+let panelCache = { at: 0, skills: null, brain: null };
+function invalidatePanelCache() { panelCache = { at: 0, skills: null, brain: null }; }
+function panelCacheNow() {
+  if (panelCache.skills && panelCache.brain && Date.now() - panelCache.at < PANEL_CACHE_TTL_MS) return panelCache;
+  panelCache = {
+    at: Date.now(),
+    skills: listSkills().map((k) => ({ slug: k.slug, name: k.name, description: k.description, readonly: !!k.readonly })),
+    brain: brainState(),
+  };
+  return panelCache;
+}
 // The page's messages: check (the status of each location typed, and what root holds), save (an existing folder,
 // with any location chosen by hand) and create (a new one: folders and starter files, never over a file).
 function onSecondBrain(m) {
@@ -3215,6 +3255,7 @@ function onSecondBrain(m) {
     const bad = BRAIN_KEYS.find((k) => status[k].status === 'bad');
     if (bad) return panelNote(`${bad[0].toUpperCase()}${bad.slice(1)}: ${status[bad].why}`, true);
     config.secondBrain = Object.fromEntries(BRAIN_KEYS.map((k) => [k, k === 'root' ? r.dir : status[k].path]));
+    invalidatePanelCache();
     saveConfig(); agentStale = true; menu();
     const found = layoutFound(brainLayout(brain()));
     return panelNote(`Saved. I work from ${path.basename(r.dir)} from the next message on.${found.length ? ` Found: ${found.join(', ')}.` : ''}`);
@@ -3223,6 +3264,7 @@ function onSecondBrain(m) {
     const r = createBrain(form, HOME);
     if (!r.ok) return panelNote(r.why, true);
     config.secondBrain = r.locations;
+    invalidatePanelCache();
     saveConfig(); agentStale = true; menu();
     reply({ op: 'created' });
     return panelNote(`Made ${path.basename(r.locations.root)}: ${r.made.length} new${r.kept.length ? `, ${r.kept.length} kept as they were` : ''}. I work from it from now on.`);
@@ -3233,6 +3275,7 @@ function panelState() {
   const doing = activity.doing();
   // null until a Cortex turn has reported usage: a cold "0% hit" badge would be a lie, not a measurement.
   const cacheStatsNow = cortexAdapter.cacheStats();
+  const panelCached = panelCacheNow();
   return {
     version: VERSION, whatsNewFrom: config.whatsNewFrom ?? null, os: MAC ? 'mac' : process.platform === 'win32' ? 'win' : LINUX ? 'linux' : 'other', snap: SNAP_OK,
     // Wayland: shortcuts are commands bound in the desktop's settings (bind), and there's no Cursor size.
@@ -3284,7 +3327,7 @@ function panelState() {
     facts: listFacts().slice().reverse().map((f) => ({ id: f.id, text: f.text })),
     jobs: listJobs().map(jobRow),
     connections: mcp.status(),
-    skills: listSkills().map((k) => ({ slug: k.slug, name: k.name, description: k.description, readonly: !!k.readonly })), learnSkills: config.learnSkills !== false,
+    skills: panelCached.skills, learnSkills: config.learnSkills !== false,
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
@@ -3330,7 +3373,7 @@ function panelState() {
       bridgePort: extBridge.getStatus().port,
       bridgeError: extBridge.bindError?.code ?? null,
     },
-    lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
+    lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: panelCached.brain, gameMode: HANDS_OK ? config.gameSidebar !== false : null,
     login: login.supported ? { on: login.on } : null,
     update: { available: update.available, installing: update.installing, checking: update.checking, result: update.result, page: update.page, done: update.done },
     intro: !!intro,
@@ -3779,7 +3822,7 @@ async function onMenu(id, via) {
     if (!k) return;
     if (what === 'view') { if (process.platform === 'win32') winOpen(k.path); else execFile(MAC ? 'open' : 'xdg-open', [k.path], () => {}); }
     else if (k.readonly) panelNote(`“${k.name}” is from your second brain folder; change it there.`, true);
-    else { await deleteSkill(slug); panelNote(`Removed the skill “${k.name}”.`); menu(); }
+    else { await deleteSkill(slug); invalidatePanelCache(); panelNote(`Removed the skill “${k.name}”.`); menu(); }
   }
   // Connections, from their page. Adding one is only by asking (add_connection); Remove is asked first in the panel.
   else if (/^mcp:(on|off|login|remove):[a-z0-9][a-z0-9_-]{0,31}$/i.test(id)) {
@@ -3825,7 +3868,7 @@ async function onMenu(id, via) {
     say(syncInfo.error ? `I couldn't sync there: ${syncInfo.error}` : 'Syncing. Set up the same folder on your other computer and your reminders and memory follow you.', syncInfo.error ? 'concerned' : 'happy');
   }
   // The second brain (its own page): Clear stops using it; choosing, saving and making one come as 'secondbrain' messages.
-  else if (id === 'secondbrainclear') { config.secondBrain = null; saveConfig(); agentStale = true; menu(); }
+  else if (id === 'secondbrainclear') { config.secondBrain = null; invalidatePanelCache(); saveConfig(); agentStale = true; menu(); }
   else if (id === 'syncallow') { syncAllowOnce = true; await syncPass().catch(() => {}); }
   else if (id === 'syncstop') { config.syncDir = ''; syncKey = null; syncAllowOnce = false; if (config.syncKeySaved) { await secrets.delete(SYNC_KEY).catch(() => {}); config.syncKeySaved = false; } saveConfig(); syncInfo = { at: null, error: null }; menu(); say('Stopped syncing. Everything stays on this computer, and the folder copy is left as it was.', 'happy'); }
   else if (id === 'gamemode' && HANDS_OK) { config.gameSidebar = config.gameSidebar === false; saveConfig(); menu(); gameModeTick().catch(() => {}); }
@@ -4027,6 +4070,7 @@ async function ensureWindowWatch() {
       liveLedger.setActiveWindow({ app: lastFrontApp, title: String(w?.title ?? '') });
       if (w?.url) liveLedger.setActiveTab({ title: String(w.title ?? ''), url: String(w.url) });
       syncLiveLedger();
+      scheduleGameModeTick(); // a window change is the only event that can make/leave a fullscreen game
       if (liveCall.open && liveCall.callState === 'active_call' && config.liveVision !== false && !/jarvis/i.test(lastFrontApp)) {
         liveVision.onWindowChange(w).catch(() => {});
       }
@@ -4162,7 +4206,7 @@ function obBrain(m) {
   if (m.choice === 'desktop') {
     const r = makeDesktopBrain(HOME, BRAIN_NAME);
     if (!r.ok) return done({ ok: false, error: r.why });
-    config.secondBrain = r.locations; saveConfig(); agentStale = true; menu();
+    config.secondBrain = r.locations; invalidatePanelCache(); saveConfig(); agentStale = true; menu();
     return done({ ok: true, choice: 'desktop', root: r.locations.root, made: r.made, kept: r.kept });
   }
   if (m.choice === 'existing') {
@@ -4171,7 +4215,7 @@ function obBrain(m) {
     // The saved folder again (the guide preselects it on a rerun): keep the locations picked on the Second brain page.
     const had = migrateBrain(config.secondBrain), hadDir = had && checkSecondBrain(had.root, HOME);
     if (hadDir?.ok && hadDir.dir === r.dir) return done({ ok: true, choice: 'existing', root: r.dir });
-    config.secondBrain = Object.fromEntries(BRAIN_KEYS.map((k) => [k, k === 'root' ? r.dir : ''])); saveConfig(); agentStale = true; menu();
+    config.secondBrain = Object.fromEntries(BRAIN_KEYS.map((k) => [k, k === 'root' ? r.dir : ''])); invalidatePanelCache(); saveConfig(); agentStale = true; menu();
     return done({ ok: true, choice: 'existing', root: r.dir });
   }
 }
@@ -4383,7 +4427,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // A circle drawn with the highlight keys in a call: the circled area goes in as a look (the call stays as it is, or opens).
   else if (m.type === 'live_look') { if (voiceModeOf(config) === 'live') lookAtArea(liveCall, m.area, { prepare: fitImage, read: (f) => fs.readFile(f), remove: (f) => { fs.unlink(f).catch(() => {}); }, quiet: () => { interruptQuietly('live'); speech.stop(); } }).catch((e) => say(problem('screen', e).text, 'concerned')); else if (typeof m.area?.file === 'string') fs.unlink(m.area.file).catch(() => {}); }
   else if (m.type === 'live_hangup') { if (!liveCall.hangUp(m.via === 'esc' ? 'esc' : 'tap')) ui({ kind: 'live', state: 'closed' }); }
-  else if (m.type === 'live_pcm' && typeof m.data === 'string') liveCall.pcm(m.data);
+  else if (m.type === 'live_pcm' && typeof m.data === 'string') liveCall.pcm(m.data, m.rms);
   else if (m.type === 'system_sleep') liveCall.hangUp('sleep');
   else if (m.type === 'write_tap') onWriteTap();
   else if (m.type === 'auto_listen') {
@@ -4539,7 +4583,7 @@ function scheduleJobs() {
   }, wait);
 }
 scheduleJobs();
-setInterval(() => probeBrowserAvailability().catch(() => {}), 3000).unref?.();
+setInterval(() => probeBrowserAvailability().catch(() => {}), 30_000).unref?.();
 // Saved connections come up a moment after launch, so their tools are ready when first asked for.
 if (mcp.status().some((s) => s.enabled)) setTimeout(() => mcp.ready().then(() => panel(), (e) => console.error('mcp', e)), 5000).unref?.();
 

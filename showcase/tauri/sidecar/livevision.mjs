@@ -1,5 +1,8 @@
 // Change-driven, throttled Live screen vision stream (pushImage with passive: true).
 // Runs only while the Live call is in active_call with Watch enabled; pauses automatically in Soft Sleep / Standby.
+// In dual_brain mode Gemini Live delegates screen reading to Cortex, so the frame is still captured and kept as the
+// local lastFrame cache for Cortex perception but never pushed over the Live WebSocket (no video tokens) unless the
+// caller asks for an explicit send or isStreaming() turns true (direct_live).
 import { createHash } from 'node:crypto';
 
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
@@ -8,6 +11,7 @@ export function createLiveVision({
   captureFrame,
   pushImage,
   isReady = () => true,
+  isStreaming = null, // optional callback: false keeps capturing/caching for Cortex but sends no Live frames
   roiMode = 'full',
   getActiveWindowBounds = null,
   getScreenBounds = null,
@@ -30,6 +34,7 @@ export function createLiveVision({
   let pendingReason = null;
   let lastStampedWindow = '';
   let lastFrame = null;
+  const streaming = () => (typeof isStreaming === 'function' ? !!isStreaming() : true); // no callback: old behaviour
   const reasonPriority = (reason) => reason === 'window_switch' || String(reason).startsWith('window_switch:') ? 3
     : reason === 'turn_start' ? 2
       : reason === 'start' ? 1 : 0;
@@ -49,7 +54,8 @@ export function createLiveVision({
     return 'screen';
   }
 
-  async function captureNow(reason = 'tick', { force = false, bypassGap = false } = {}) {
+  async function captureNow(reason = 'tick', opts = {}) {
+    const { force = false, bypassGap = false } = opts;
     if (!running || !isReady()) return false;
     if (inFlight) {
       if (reasonPriority(reason) >= reasonPriority(pendingReason)) pendingReason = reason;
@@ -71,6 +77,9 @@ export function createLiveVision({
         try { onActiveWindow?.(stamp); } catch {}
       }
       const digest = hash(frame.data);
+      // Capture always refreshes lastFrame (Cortex perception reads it); only an allowed stream or an explicit request
+      // pays for a Live video frame.
+      if (opts.explicit !== true && !streaming()) return false;
       if (!force && digest && digest === lastHash) return false;
       lastHash = digest || '';
       lastSentAt = now();

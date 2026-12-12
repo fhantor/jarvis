@@ -584,6 +584,11 @@ mod tests {
             voice_cmd(&json!({ "type": "voice_cmd", "cmd": "duplex", "aec": true, "vad": false })),
             json!({ "cmd": "duplex", "aec": true, "vad": false })
         );
+        // Soft-Sleep mode (Phase 1.5) needs no special forwarding: the envelope strips only the type.
+        assert_eq!(
+            voice_cmd(&json!({ "type": "voice_cmd", "cmd": "sleep_mode", "on": true })),
+            json!({ "cmd": "sleep_mode", "on": true })
+        );
         // A plain command is already in the right shape.
         assert_eq!(voice_cmd(&json!({ "cmd": "cancel" })), json!({ "cmd": "cancel" }));
     }

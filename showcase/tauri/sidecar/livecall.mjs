@@ -45,6 +45,16 @@ const frameLevel = (data) => {
   for (let i = 0; i < n; i++) { const v = b.readInt16LE(i * 2) / 32768; sum += v * v; }
   return { rms: n ? Math.sqrt(sum / n) : 0, ms: n / 16 };
 };
+// The helper now computes rms in Rust and sends 60 ms chunks: the common path must not decode PCM at all. Only the
+// byte length (and so ms) is needed, and base64 length gives it exactly (4 chars = 3 bytes, minus padding).
+const b64Bytes = (data) => {
+  const s = String(data ?? '');
+  const len = s.length;
+  if (!len) return 0;
+  const pad = s.charCodeAt(len - 1) === 61 ? (s.charCodeAt(len - 2) === 61 ? 2 : 1) : 0;
+  return Math.max(0, Math.floor((len * 3) / 4) - pad);
+};
+const frameMs = (data) => b64Bytes(data) / 2 / 16; // s16le mono at 16 kHz: bytes / 2 samples / 16 samples per ms
 
 /**
  * makeBrain(emit): a Live brain for one call (async: the key is looked up first). ask: the app's yes/no card.
@@ -89,8 +99,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   const PREROLL_BYTES = Math.round(0.4 * 16000 * 2);
   let preRoll = [], preRollBytes = 0;
   const bufferPreRoll = (data) => {
-    let bytes = 0;
-    try { bytes = Buffer.from(String(data ?? ''), 'base64').length; } catch { return; }
+    const bytes = b64Bytes(data); // length only: a sleeping call must not base64-decode a frame it will replay later
     if (!bytes) return;
     preRoll.push({ data, bytes });
     preRollBytes += bytes;
@@ -106,6 +115,16 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   // lives in soft-sleep.mjs; this is only its wiring to the call's life cycle and its incremental memory checkpoint.
   // The sleep timer is unref'd there (the same intent as the old idleTimer.unref?.()), so a sleeping call never keeps
   // a Node test or the sidecar process alive.
+  // The Rust helper gets the same signal as a low-power switch: while asleep it skips AEC3/DeepFilterNet3 and the
+  // JSON PCM IPC. Tracked so it is only sent on a real change, and forced off when the call ends (a dropped call must
+  // never leave the helper muted).
+  let helperSleepMode = false;
+  const setHelperSleepMode = (on) => {
+    const next = !!on;
+    if (next === helperSleepMode) return;
+    helperSleepMode = next;
+    try { send({ type: 'voice_cmd', cmd: 'sleep_mode', on: next }); } catch (err) { log('sleep_mode', { error: String(err?.message ?? err).slice(0, 120) }); }
+  };
   const softSleep = createSoftSleep({
     idleMs: Math.max(0, Number(softSleepMs) || 0),
     now,
@@ -113,8 +132,12 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     onSleep: () => {
       const slept = setState(CALL_STATES.SOFT_SLEEP); // the socket stays open: a silent standby, not a hang-up
       if (slept) checkpoint('sleep');
+      setHelperSleepMode(true); // after the state transition: the helper goes quiet only with a sleeping call
     },
-    onWake: () => setState(CALL_STATES.ACTIVE),
+    onWake: () => {
+      setState(CALL_STATES.ACTIVE);
+      setHelperSleepMode(false); // before the next frames: the helper resumes full duplex and flushes its pre-roll
+    },
   });
   softSleep.setEnabled(false); // no call yet: start the timer when the call becomes Active
   function noteActivity() {
@@ -357,7 +380,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   }
 
   // A call still being made: dropped before it opens (whatever it makes is stopped), and its crops with it.
-  const dropOpening = () => { opening = false; call++; pending = []; preRoll = []; preRollBytes = 0; lastStreamEndAt = -Infinity; activeTools.clear(); externalActing = false; uiState = 'closed'; setState(CALL_STATES.STANDBY); ui({ kind: 'live', state: 'closed' }); };
+  const dropOpening = () => { opening = false; call++; pending = []; preRoll = []; preRollBytes = 0; lastStreamEndAt = -Infinity; setHelperSleepMode(false); activeTools.clear(); externalActing = false; uiState = 'closed'; setState(CALL_STATES.STANDBY); ui({ kind: 'live', state: 'closed' }); };
 
   // What each call heard, for the log (no words, only counts and levels): mic seconds and level, Gemini's turns,
   // how many characters it transcribed from him, and how many chunks of her voice came back.
@@ -369,6 +392,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
   function hangUp(why = 'tap') {
     if (opening) { dropOpening(); return true; }
     if (!brain) return false;
+    setHelperSleepMode(false); // a call that ends while asleep must never leave the helper's heavy DSP muted
     const b = brain;
     brain = null; call++;
     b.stop();
@@ -485,14 +509,17 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
     vadState: () => ({ ...vadInfo }),
     /** A problem outside the call itself (the helper's mic): hang up and show the card. */
     fail,
-    pcm(data) {
+    pcm(data, rmsFromHelper) {
       if (!brain || micMuted) return;
+      // The Rust helper computes rms on its own frame (f32 0..1) and sends it with each 60 ms chunk: use it directly
+      // and keep frameLevel (base64 decode + sample loop) as the fallback for older helpers and tests.
+      const helperRms = typeof rmsFromHelper === 'number' && Number.isFinite(rmsFromHelper) ? Math.min(1, Math.max(0, rmsFromHelper)) : null;
       // Soft Sleep (and the short Waking window): never send mic audio upstream — 0 audio tokens while idle. Keep the
       // last ~400 ms instead, so a wake can replay it and their first syllable is not lost. A voiced frame wakes the
       // call locally (unless the helper's VAD says this is silence/noise).
       if (!softSleep.shouldStreamAudio()) {
         bufferPreRoll(data);
-        const { rms } = frameLevel(data);
+        const rms = helperRms ?? frameLevel(data).rms;
         if (softSleep.isSleeping && rms > 0.02 && vadInfo.speech !== false) wake('local_speech');
         return;
       }
@@ -501,7 +528,7 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       if (preRoll.length) flushPreRoll();
       const gate = echoGateOn(); // dynamic: a function follows AEC state change to change mid-call
       if (gate && (speechId || now() < playEnd + 450)) {
-        const bytes = Buffer.from(String(data ?? ''), 'base64').length;
+        const bytes = b64Bytes(data); // cheap: no PCM decode just to zero-fill the mic
         if (bytes > 0) brain.pushAudio(Buffer.alloc(bytes).toString('base64'));
         loudMs = 0;
         return;
@@ -509,7 +536,8 @@ export function createLiveCall({ makeBrain, ui, send, ask, toClassic, anim = () 
       // AEC is active (or she isn't talking): send the real mic frames, so a barge-in can be heard by Gemini. The
       // call stats count only frames really sent (Sleeping/Waking and echo-gated frames are not audio we pay for).
       brain.pushAudio(data);
-      const { rms, ms } = frameLevel(data);
+      const ms = frameMs(data);
+      const rms = helperRms ?? frameLevel(data).rms;
       stats.ms += ms; stats.sq += rms * rms * ms; stats.peak = Math.max(stats.peak, rms);
       if (rms > 0.02 && vadInfo.speech !== false) noteActivity(); // a voiced frame keeps the call awake
       const ci = cutInCfg();

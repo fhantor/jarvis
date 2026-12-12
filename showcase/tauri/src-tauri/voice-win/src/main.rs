@@ -96,6 +96,24 @@ fn loopback_action(aec: bool, headphones: bool, active: bool) -> Option<bool> {
     }
 }
 
+/// Live PCM IPC chunk: 60 ms at 16 kHz. Batching this much cuts the JSON/base64 IPC rate from ~31-50/s to ~16/s with no
+/// audible latency, because a speech-end flush drains the tail immediately.
+const LIVE_PCM_CHUNK_SAMPLES: usize = 960;
+
+/// Take one IPC chunk from the live buffer and its RMS (0..=1). `None` until a full chunk is buffered, unless `force`
+/// drains whatever tail is left (speech ended, turn_end, call end).
+fn take_live_pcm_chunk(buf: &mut Vec<f32>, force: bool) -> Option<(Vec<f32>, f32)> {
+    if buf.len() < LIVE_PCM_CHUNK_SAMPLES && !(force && !buf.is_empty()) {
+        return None;
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    let samples = std::mem::take(buf);
+    let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt().clamp(0.0, 1.0);
+    Some((samples, rms))
+}
+
 /// The error the app shows when the microphone can't be used; `reason` picks what Jarvis says.
 fn mic_error(e: &MicError) -> Value {
     json!({ "type": "error", "code": "no_input", "reason": e.reason, "message": e.detail })
@@ -382,7 +400,16 @@ struct Voice {
     vad_speech: bool,
     /// Last known state of the Silero ONNX model, so caps are re-emitted only on a real change.
     vad_onnx: Option<bool>,
+    /// Cached `silero_vad.onnx` probe keyed by the voice-model folder: the ONNX status does not change mid-run, and
+    /// building a throwaway `VadDetector` on every caps event reloads the model from disk.
+    vad_onnx_cache: Option<(Option<PathBuf>, bool)>,
     voice_dir: Option<PathBuf>,
+    /// The `--model` folder: the Parakeet engine is spawned lazily on first need (Classic STT or the wake word), so
+    /// Live-only and Cloud-STT sessions never pay its ~350-400 MB.
+    model_dir: Option<PathBuf>,
+    engine_started: bool,
+    /// The lazily spawned engine thread, joined at shutdown so ONNX Runtime is never torn down under a loading model.
+    engine_thread: Option<thread::JoinHandle<()>>,
     /// The render endpoint is a headphone/headset (portable cpal name heuristic): AEC3 is bypassed and loopback idles.
     headphones: bool,
     /// A PTT hotkey slot is being held: releasing the talk chord must not end its take.
@@ -428,6 +455,9 @@ impl Voice {
             final_until: None,
             test_audio,
             ink: ink::Ink::default(),
+            model_dir: None,
+            engine_started: false,
+            engine_thread: None,
             wake_on: false,
             wake_hold: false,
             wake: wake::WakeWord::default(),
@@ -457,6 +487,7 @@ impl Voice {
             vad_on: false,
             vad_speech: false,
             vad_onnx: None,
+            vad_onnx_cache: None,
             voice_dir: None,
             headphones: false,
             ptt_held: false,
@@ -521,7 +552,7 @@ impl Voice {
         let other = keys::other_keys_mask();
         self.tick_keys_with(now, f, other);
         self.tick_highlight_with(now, f, other);
-        self.flush_live_pcm();
+        self.flush_live_pcm(false);
         self.ink.set_armed(self.highlight_down, now);
         self.ink.follow(now);
         match self.phase {
@@ -771,6 +802,23 @@ impl Voice {
         log(&format!("session end: {why} after {:.1}s", now - self.listen_at));
     }
 
+    /// Spawn the Parakeet engine the first time it is actually needed (Classic offline speech, or the wake word). Live
+    /// calls and Cloud STT never load it, which is the ~350-400 MB RAM saving.
+    fn ensure_parakeet_loaded(&mut self) {
+        if self.engine_started {
+            return;
+        }
+        let Some(dir) = self.model_dir.clone() else { return; };
+        if !model_present(&dir) {
+            return;
+        }
+        self.engine_started = true;
+        log("speech model loading on demand");
+        let (jobs, handle) = spawn_engine(dir, self.tx.clone());
+        self.engine = Some(jobs);
+        self.engine_thread = Some(handle);
+    }
+
     fn arm(&mut self, now: f64) {
         self.phase = Phase::Armed;
         self.nothing_wait = 8.0;
@@ -781,6 +829,10 @@ impl Voice {
         self.reading = false;
         self.read_len = 0;
         self.heard_len = 0;
+        // Classic offline speech only: load Parakeet now, on the first take that can need it.
+        if !self.live_mode && !self.cloud_stt {
+            self.ensure_parakeet_loaded();
+        }
         // Start the mic now so the first word isn't lost (a shortcut cancels it a moment later).
         if !self.live_mode && (self.engine.is_some() || self.cloud_stt) && keys::mic_allowed() {
             self.start_audio();
@@ -792,6 +844,9 @@ impl Voice {
         self.heard_at = now;
         self.voice_at = now;
         self.read_at = now;
+        if !self.live_mode && !self.cloud_stt {
+            self.ensure_parakeet_loaded();
+        }
         if self.engine.is_none() && !self.cloud_stt {
             let code = if self.engine_error.is_some() { "recognition" } else { "model_missing" };
             emit(json!({ "type": "error", "code": code, "message": self.engine_error.clone().unwrap_or_default() }));
@@ -813,14 +868,23 @@ impl Voice {
         }
     }
 
-    /// Truthful ONNX status for the caps line: the DSP VAD fallback stays on when there is no usable model.
+    /// Truthful ONNX status for the caps line: the DSP VAD fallback stays on when there is no usable model. The probe
+    /// result is cached per voice-model folder (a throwaway `VadDetector` reloads the ONNX model from disk).
     fn probe_vad_onnx(&mut self) -> bool {
         if let Some(true) = self.vad_onnx {
             return true;
         }
-        let has = self.voice_dir.as_deref().is_some_and(|d| {
+        let key = self.voice_dir.clone();
+        if let Some((cached_key, has)) = &self.vad_onnx_cache {
+            if *cached_key == key {
+                self.vad_onnx = Some(*has);
+                return *has;
+            }
+        }
+        let has = key.as_deref().is_some_and(|d| {
             d.join("silero_vad.onnx").is_file() && vad::VadDetector::new(Some(d)).has_onnx()
         });
+        self.vad_onnx_cache = Some((key, has));
         self.vad_onnx = Some(has);
         has
     }
@@ -886,6 +950,14 @@ impl Voice {
 
     fn stop_audio(&mut self) {
         self.source = None;
+        // A Classic take leaving the mic on must not keep the WASAPI loopback thread spinning (Live captures own it
+        // themselves and stop it when they end).
+        if !self.live_capture && audio::loopback_active() {
+            audio::reset_full_duplex_caps();
+            audio::stop_loopback();
+            audio::far_end().clear();
+            self.emit_audio_caps();
+        }
     }
 
     // While listening: re-read the whole take now and then, for live text and pause detection.
@@ -893,6 +965,7 @@ impl Voice {
         if self.cloud_stt {
             return;
         }
+        self.ensure_parakeet_loaded();
         let Some(engine) = &self.engine else { return };
         if !self.spoke || self.reading || now - self.read_at < READ_EVERY {
             return;
@@ -935,6 +1008,7 @@ impl Voice {
             }
             return self.finalize();
         }
+        self.ensure_parakeet_loaded();
         match &self.engine {
             Some(engine) if self.spoke && engine.send(Job { take: self.take, audio, last: true, wake: false }).is_ok() => self.final_until = Some(now + FINAL_TIMEOUT),
             _ => self.finalize(),
@@ -1179,6 +1253,13 @@ impl Voice {
             self.live_capture = false;
             self.live_source = None;
             self.live_buf.lock().unwrap().clear();
+            // Call end: the WASAPI loopback thread must not keep spinning with nothing consuming its reference.
+            audio::reset_full_duplex_caps();
+            if audio::loopback_active() {
+                audio::stop_loopback();
+                audio::far_end().clear();
+            }
+            self.emit_audio_caps();
             log("live capture off");
             return;
         }
@@ -1285,19 +1366,19 @@ impl Voice {
         }
     }
 
-    fn flush_live_pcm(&mut self) {
-        if !self.live_capture {
+    /// Send one 60 ms live PCM chunk with its Rust-computed RMS. `force` drains the remaining tail when speech ends, so
+    /// the sidecar sees no added latency; while Soft Sleep is on the helper is not streaming PCM at all.
+    fn flush_live_pcm(&mut self, force: bool) {
+        if !self.live_capture || audio::SLEEP_MODE.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let samples = {
+        let chunk = {
             let mut buf = self.live_buf.lock().unwrap();
-            if buf.len() < 320 {
-                return;
-            }
-            std::mem::take(&mut *buf)
+            take_live_pcm_chunk(&mut buf, force)
         };
+        let Some((samples, rms)) = chunk else { return; };
         let pcm = f32_to_pcm16_le(&samples);
-        emit(json!({ "type": "pcm", "data": base64_encode(&pcm) }));
+        emit(json!({ "type": "pcm", "data": base64_encode(&pcm), "rms": rms }));
     }
 
     /// Jarvis saw its show/hide shortcut: that chord press was a shortcut, not a request to talk.
@@ -1331,6 +1412,8 @@ impl Voice {
         if on {
             self.wake_drops = 0;
             self.wake_retry_at = 0.0;
+            // Wake-word detection needs Parakeet to read the phrase's takes: load it now, not at process start.
+            self.ensure_parakeet_loaded();
         }
         log(&format!("wake word {}", if on { "on" } else { "off" }));
         if !on {
@@ -1512,6 +1595,13 @@ impl Voice {
                     self.cloud_stt = msg.get("on").and_then(Value::as_bool) == Some(true);
                     log(&format!("cloud stt {}", if self.cloud_stt { "on" } else { "off" }));
                 }
+                // Soft Sleep: the sidecar asks the helper to stop AEC3/DFN3 and live PCM IPC and keep only VAD plus a
+                // 400 ms pre-roll, so a sleeping call costs almost no CPU and no extra RAM.
+                Some("sleep_mode") => {
+                    let on = msg.get("on").and_then(Value::as_bool).unwrap_or(false);
+                    audio::SLEEP_MODE.store(on, std::sync::atomic::Ordering::Release);
+                    log(&format!("sleep mode {}", if on { "on" } else { "off" }));
+                }
                 // Multi-slot, key-swallowing global hotkeys: reconfigure the Windows hook in place.
                 Some("hotkeys") => {
                     // A rebind can remove or move the held PTT slot: let go of it first so no take is stuck.
@@ -1576,11 +1666,16 @@ impl Voice {
             Ev::Vad { speech, prob } => {
                 self.vad_speech = speech;
                 emit(json!({ "type": "vad", "speech": speech, "prob": (prob * 1000.0).round() / 1000.0 }));
+                // The user stopped talking: flush the short tail right away instead of waiting for a full 60 ms chunk.
+                if !speech {
+                    self.flush_live_pcm(true);
+                }
             }
             // The full-duplex chain decided the user's turn ended: the exact line the sidecar expects. The 2 s silence
             // cap reports itself as `smart_turn_cap` with score 0, so the sidecar can tell it apart from a model verdict.
             Ev::TurnEnd { score, silence_ms, forced } => {
                 let source = if forced { "smart_turn_cap" } else { "smart_turn" };
+                self.flush_live_pcm(true); // no PCM tail latency behind the turn end
                 emit(json!({
                     "type": "turn_end", "source": source, "score": score, "silenceMs": silence_ms
                 }));
@@ -1649,18 +1744,14 @@ fn main() {
     }
 
     let (tx, rx): (Sender<Ev>, Receiver<Ev>) = mpsc::channel();
-    let (engine, engine_thread) = match &model {
-        Some(dir) if model_present(dir) => {
-            let (jobs, handle) = spawn_engine(dir.clone(), tx.clone());
-            (Some(jobs), Some(handle))
-        }
-        _ => {
-            log("speech model not downloaded yet");
-            (None, None)
-        }
-    };
-    let mut voice = Voice::new(engine, arg(&args, "--test-audio").map(PathBuf::from), tx.clone());
+    // Phase 1.5: Parakeet is NOT loaded here. Live-only / Cloud-STT sessions never need its ~350-400 MB, so the engine
+    // is spawned lazily by `Voice::ensure_parakeet_loaded()` on the first Classic take or when the wake word turns on.
+    let mut voice = Voice::new(None, arg(&args, "--test-audio").map(PathBuf::from), tx.clone());
     voice.voice_dir = model.clone();
+    voice.model_dir = model.clone();
+    if model.as_deref().is_none_or(|dir| !model_present(dir)) {
+        log("speech model not downloaded yet");
+    }
     // Phase 1B: the real full-duplex engines are built by the audio Sink when a duplex is requested (no behaviour
     // change in a default build). Smart Turn's 32 MB official weights download and load can block for a long time on a
     // cold HuggingFace cache, so it loads in a BACKGROUND thread: caps say smartTurn=false until it is installed, then
@@ -1728,7 +1819,11 @@ fn main() {
         smart_turn: false,
     });
     loop {
-        let quit = match rx.recv_timeout(Duration::from_millis(16)) {
+        // Idle (no session and no talk/highlight chord configured) waits for events only: 250 ms instead of waking 62.5x/s
+        // to poll key state. Any active session keeps the fast 16 ms tick for audio and pause detection.
+        let idle = voice.phase == Phase::Idle && voice.chord == 0 && voice.highlight_chord == 0;
+        let wait = if idle { Duration::from_millis(250) } else { Duration::from_millis(16) };
+        let quit = match rx.recv_timeout(wait) {
             Ok(ev) => {
                 let mut quit = voice.handle(ev);
                 while let Ok(ev) = rx.try_recv() {
@@ -1744,8 +1839,9 @@ fn main() {
         }
         voice.tick();
     }
-    // Let the engine thread finish (a model still loading included) before exiting: tearing ONNX Runtime
+    // Let the lazily spawned engine thread finish (a model still loading included) before exiting: tearing ONNX Runtime
     // down under it crashes.
+    let engine_thread = voice.engine_thread.take();
     drop(voice);
     if let Some(h) = engine_thread {
         let _ = h.join();
@@ -1865,6 +1961,48 @@ mod tests {
         ]);
         assert_eq!(hotkey_events("abort", false), vec![json!({ "type": "hotkey", "slot": "abort", "pressed": false })]);
         assert_eq!(hotkey_events("ptt", true), vec![json!({ "type": "hotkey", "slot": "ptt", "pressed": true })]);
+    }
+
+    /// Live PCM batching: a chunk is emitted at 60 ms (960 samples) with a Rust-computed RMS, and a forced flush emits
+    /// the tail immediately (speech end / turn end) so there is no added latency.
+    #[test]
+    fn live_pcm_flush_batches_60ms_with_rms() {
+        let mut buf: Vec<f32> = vec![0.0; 959];
+        assert!(take_live_pcm_chunk(&mut buf, false).is_none(), "59.9 ms is not a full chunk");
+        assert_eq!(buf.len(), 959, "nothing is drained before a chunk is due");
+        buf.push(0.0);
+        let (chunk, rms) = take_live_pcm_chunk(&mut buf, false).expect("a full 60 ms chunk");
+        assert_eq!(chunk.len(), 960);
+        assert_eq!(rms, 0.0);
+        let sine: Vec<f32> = (0..960).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+        buf.extend(sine);
+        let (chunk, rms) = take_live_pcm_chunk(&mut buf, false).expect("60 ms of sine");
+        assert_eq!(chunk.len(), 960);
+        assert!(rms > 0.1 && rms <= 1.0, "the sine's RMS is computed in Rust: {rms}");
+        buf.extend([0.25f32; 100]);
+        assert!(take_live_pcm_chunk(&mut buf, false).is_none(), "a 6 ms tail waits unless forced");
+        let (tail, rms) = take_live_pcm_chunk(&mut buf, true).expect("speech-end flush drains the tail");
+        assert_eq!(tail.len(), 100);
+        assert!((rms - 0.25).abs() < 1e-6);
+        assert!(buf.is_empty());
+    }
+
+    /// Phase 1.5: the ~350-400 MB Parakeet engine is not loaded at startup; it starts only when Classic offline speech
+    /// or the wake word actually needs it.
+    #[test]
+    fn parakeet_is_not_loaded_until_requested() {
+        let (tx, _rx) = mpsc::channel();
+        let mut voice = Voice::new(None, None, tx);
+        assert!(!voice.engine_started, "startup must not load the speech model");
+        assert!(voice.engine.is_none(), "startup has no engine sender");
+        voice.ensure_parakeet_loaded();
+        assert!(!voice.engine_started && voice.engine.is_none(), "no model folder: nothing to load");
+        let dir = std::env::temp_dir().join(format!("jarvis-voice-empty-model-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        voice.model_dir = Some(dir.clone());
+        voice.ensure_parakeet_loaded();
+        assert!(!voice.engine_started && voice.engine.is_none(), "weights absent: the engine stays unloaded");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The loopback transition decision used when a capture starts: speakers+AEC need a running reference, headphones or

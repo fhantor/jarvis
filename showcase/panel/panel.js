@@ -322,13 +322,16 @@
     return me;
   }
   let lastFrame = 0;
+  let rafId = null; // the live 60 fps loop: cancelled while the panel is shut, restarted by __panelOpen
   function loop(now) {
-    requestAnimationFrame(loop);
+    rafId = null;
+    // A shut (or closing) panel schedules no next frame, so a hidden window costs 0% CPU instead of 60 fps forever.
+    if (!$('frame').classList.contains('shut')) rafId = requestAnimationFrame(loop);
     const dt = Math.min(1 / 30, (now - (lastFrame || now)) / 1000); lastFrame = now;
     if (document.hidden || $('frame').classList.contains('shut')) return;
     for (const { me, canvas } of live) if (canvas.isConnected && canvas.offsetParent) me.step(dt);
   }
-  requestAnimationFrame(loop);
+  rafId = requestAnimationFrame(loop);
 
   // The header's Jarvis: your look, reacting to what's going on. A short line beside it when something changes.
   // The same size and detail as the look tiles (fewer dots than that and the faces turn to noise).
@@ -1517,6 +1520,7 @@
   });
   window.__panelOpen = (fromBottom = false) => {
     body.classList.remove('shut', 'shutting', 'opening');
+    if (rafId == null) rafId = requestAnimationFrame(loop); // resume the pixel loop only when it is not already running
     // Jarvis switches on with the panel, and waves if it's been a while.
     if (avatar) { avatar.kit.vanish(null, true); setTimeout(() => { avatar.appear(); if (Date.now() - seen.opened > 10 * 60e3) setTimeout(() => avatar.act('wave'), 500); seen.opened = Date.now(); }, REDUCED.matches ? 0 : 120); }
     body.classList.toggle('from-bottom', !!fromBottom);
@@ -1527,6 +1531,7 @@
   };
   window.__panelShut = () => {
     disarm(); ui.key = null; unarmQuit();
+    if (rafId != null) { cancelAnimationFrame(rafId); rafId = null; } // no 60 fps work while hidden
     body.classList.remove('opening');
     if (REDUCED.matches) { body.classList.add('shut'); return; }
     body.classList.add('shutting');
