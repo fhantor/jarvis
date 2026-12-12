@@ -840,6 +840,9 @@ impl Voice {
         self.floor = NoiseFloor::default();
         let mut sink = Sink::new(self.buf.clone(), self.tx.clone());
         sink.set_duplex(self.aec_on, self.vad_on, self.voice_dir.as_deref());
+        // The real engines are built inside Sink::set_duplex; re-emit caps right here so the first truthful frame
+        // reaches the sidecar even if the Sink's own refresh event is consumed before the event loop is ready.
+        self.emit_audio_caps();
         let onnx = sink.has_onnx_vad();
         let started = match &self.test_audio {
             Some(p) => audio::play_file(p, sink).map_err(|e| MicError::new("failed", e)),

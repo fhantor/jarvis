@@ -180,6 +180,12 @@ impl FdChain {
         }
         #[cfg(not(feature = "dfn3"))]
         let _ = tx;
+        // Direct evidence for live checks in sidekick-voice.log: the real engines now exist for this stream.
+        crate::log(&format!(
+            "full-duplex: aec3 {}, dfn3 {}",
+            if aec3 { "on" } else { "off" },
+            if dfn3 { "on" } else { "off" }
+        ));
         Some(Self { aec, denoise, in_buf: Vec::new(), out_q: VecDeque::new() })
     }
 
@@ -336,6 +342,9 @@ impl Sink {
     /// full-duplex feature compiled in, the real AEC3/DFN3 chain replaces the legacy pipeline when it builds; otherwise
     /// (default build, or a build failure) the pure-Rust pipeline stays in charge and the caps stay honest.
     pub fn set_duplex(&mut self, aec: bool, vad: bool, voice_dir: Option<&Path>) {
+        // The engines (and so the truthful caps) only exist once this Sink builds the chain: report a change here, on
+        // whatever thread opens the sink, so the sidecar never keeps the stale pre-engine caps.
+        let caps_before = full_duplex_caps();
         AEC3_ACTIVE.store(false, Ordering::Relaxed);
         DFN3_ACTIVE.store(false, Ordering::Relaxed);
         self.aec_requested = aec;
@@ -352,9 +361,9 @@ impl Sink {
                 self.fd = None;
             }
             self.vad = None;
+            self.refresh_caps_if_changed(caps_before);
             return;
         }
-        self.aec_requested = aec;
         self.dsp = Some(DspPipeline::new(aec));
         #[cfg(any(feature = "aec3", feature = "dfn3"))]
         {
@@ -370,6 +379,15 @@ impl Sink {
         #[cfg(any(feature = "aec3", feature = "dfn3"))]
         if let Some(fd) = self.fd.as_mut() {
             fd.reset();
+        }
+        self.refresh_caps_if_changed(caps_before);
+    }
+
+    /// Send one caps-refresh event when the real full-duplex capabilities changed (engines built or torn down). Only a
+    /// real change is reported, so a refresh can never start a caps↔duplex loop.
+    fn refresh_caps_if_changed(&self, before: (bool, bool, bool)) {
+        if full_duplex_caps() != before {
+            let _ = self.tx.send(Ev::CapsRefresh);
         }
     }
 
@@ -1256,8 +1274,7 @@ mod tests {
     /// Feature smoke test: the real full-duplex chain builds and ten 10 ms frames of silence stay finite.
     #[cfg(any(feature = "aec3", feature = "dfn3"))]
     #[test]
-    fn fd_chain_builds_and_processes_silence_with_finite_output() {
-        let (tx, _rx) = mpsc::channel();
+    fn fd_chain_builds_and_processes_silence_with_finite_output() {        let (tx, _rx) = mpsc::channel();
         let mut chain = FdChain::new(true, None, &tx).expect("a full-duplex engine builds with its feature on");
         let caps = full_duplex_caps();
         assert!(caps.0 || caps.1, "the chain reports a real engine as active");
@@ -1320,6 +1337,28 @@ mod tests {
         assert_eq!(score, 0.0);
         assert!(forced);
         assert!(silence_ms >= 2000, "the cap reports the real silence: {silence_ms}");
+    }
+
+    /// Regression for the shipped runtime bug: a Sink opened with duplex on builds the real AEC3/DFN3 engines, and that
+    /// must send a caps refresh (before the fix the engines existed but no truthful audio_caps was ever emitted, so the
+    /// sidecar saw aec3/dfn3 false forever).
+    #[cfg(feature = "full-duplex")]
+    #[test]
+    fn sink_duplex_reports_a_caps_refresh_when_the_real_engines_build() {
+        let _guard = GLOBAL_FAR_END.lock().unwrap(); // serialise with the main.rs tests that start/stop the loopback
+        let (tx, rx) = mpsc::channel();
+        let mut sink = Sink::new(Arc::new(Mutex::new(Vec::new())), tx);
+        sink.set_duplex(false, false, None); // begin from a known torn-down state, whatever another test left behind
+        while rx.try_recv().is_ok() {}
+        sink.set_duplex(true, true, None);
+        let caps = full_duplex_caps();
+        assert!(caps.0 || caps.1, "the real AEC3/DFN3 engines built: {caps:?}");
+        assert!(
+            rx.try_iter().any(|e| matches!(e, Ev::CapsRefresh)),
+            "one caps refresh is sent once the real engines exist (stale caps were the runtime bug)"
+        );
+        sink.set_duplex(false, false, None);
+        assert!(!full_duplex_caps().0 && !full_duplex_caps().1, "tearing the duplex down reports the engines off");
     }
 }
 
