@@ -58,10 +58,13 @@ assert.equal(a.dir, path.join(tmp, 'data', 'Jarvis', 'Agents', a.folder), 'its f
 assert.match(log[0].prompt, /Brief from Ken:\nMake a landing page for Woof Co\./);
 assert.deepEqual([...log[0].tools].sort(), ['diagnose_system', 'finish', 'list_files', 'plan', 'read_file', 'read_reddit', 'read_youtube', 'rollback_fix', 'run_command', 'search_files', 'web_fetch', 'web_search', 'write_file']);
 assert.ok(log[0].system.includes(`Your folder is ${a.dir}.`));
-// It asked once (the command), not for overwriting its own file.
+// It asked once per consequential tool (its own FIDES session starts UNTRUSTED: run_command and each write_file need
+// an explicit endorsement), not for overwriting its own file through the plain safety prompt.
 const asks = events.filter((e) => e.type === 'ask');
-assert.equal(asks.length, 1);
-assert.match(asks[0].agent.ask.question, /^Run `node -e "require\('fs'\)\.writeFileSync\('work\/scratch/);
+assert.ok(asks.length >= 2, `consequential tools asked for endorsement: ${JSON.stringify(asks.map((e) => e.agent.ask.question))}`);
+assert.ok(asks.every((e) => /FIDES Trusted Action: context is UNTRUSTED/.test(e.agent.ask.question)), 'the agent starts from an untrusted brief');
+assert.ok(asks.some((e) => /Endorse run_command/.test(e.agent.ask.question)), 'its command needed endorsement');
+assert.ok(asks.some((e) => /Endorse write_file/.test(e.agent.ask.question)), 'its writes needed endorsement');
 assert.ok(events.some((e) => e.type === 'update' && e.agent.step === 'Writing the page'), 'its progress line reached the row');
 // The folder: what it made, its scratch, its record.
 assert.equal(fs.readFileSync(path.join(a.dir, 'files', 'index.html'), 'utf8'), '<h1>Woof Co</h1>');

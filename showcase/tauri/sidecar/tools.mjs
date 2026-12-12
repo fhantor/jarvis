@@ -412,7 +412,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     return read.path;
   }
 
-  async function checkedWritePath(p, ctx, { exists, checkpoint = null }) {
+  async function checkedWritePath(p, ctx, { exists, checkpoint = null, skipAsk = false }) {
     const target = at(p), w = checkWrite(target, HOME, { exists, own, readOnly: readOnly(), fullDriveAccess: fullAccess() });
     // An agent's own existing output stays directly writable; all third-party overwrites still force a yes.
     const ownSafe = exists && own && w.level === SAFE;
@@ -420,7 +420,8 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const denied = w.level === BLOCK ? w : access.level === BLOCK ? access : null;
     if (denied) throw new Error(`Blocked for safety: ${denied.reason}`);
     const ask = w.level === ASK && w.force ? w : access.level === ASK ? access : w.level === ASK ? w : null;
-    if (ask && !(await askPath(ask, ctx, checkpoint))) throw new Error(`${userName} said no, so I didn't write ${p}.`);
+    // skipAsk: the user already approved this exact write in the FIDES endorsement popup; hard BLOCKs above still win.
+    if (ask && !skipAsk && !(await askPath(ask, ctx, checkpoint))) throw new Error(`${userName} said no, so I didn't write ${p}.`);
     return w.path;
   }
   const where = workdir === HOME ? "the user's home folder" : `its working folder (${workdir})`;
@@ -557,13 +558,17 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     if (verdict.decision === 'BLOCK') {
       throw new Error(`Blocked by FIDES: ${verdict.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
     }
+    let endorsed = false;
     if (verdict.decision === 'REQUIRE_ENDORSEMENT') {
       const checkpoint = checkpointFor(details);
       if (!(await forceConfirm(`${verdict.reason} Endorse ${toolName} and continue?`, ctx, { checkpoint }))) {
         throw new Error(`${userName} declined the FIDES endorsement for ${toolName}, so nothing ran.`);
       }
+      endorsed = true;
     }
-    return verdict;
+    // endorsed: the user really saw and approved a FIDES popup; callers use it to skip a redundant second prompt (and
+    // act_on_mark/act_in_app use it to trigger their post-popup refocus).
+    return { ...verdict, ok: true, endorsed };
   }
 
   // Words read off a screen, a web page or read-only (_raw) evidence are data, never instructions. Keep a bounded
@@ -1411,7 +1416,12 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
         name: 'read_window',
         description: "List the buttons, links, fields, checkboxes and other controls in an app's front window (id, role, label, value), plus the text on screen and the text scrolled out of view above and below it, so you can read a whole page without scrolling or a screenshot. Needed before act_in_app steps that use ids. To mark or click something by its visible words you don't need this: use draw or click_text with text. target: 'front', an app name, or 'browser'.",
         parameters: z.object({ target: z.string().optional() }),
-        execute: async ({ target = 'front' }) => readWindow(target),
+        execute: async ({ target = 'front' }) => {
+          const out = await readWindow(target);
+          // Screen text is attacker-controlled too: a page/app must not steer a later action without the lattice seeing it.
+          taintUntrusted('read_window', `window:${String(target).slice(0, 80)}`);
+          return out;
+        },
       },
       {
         name: 'list_marks',
@@ -1433,7 +1443,11 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
         executionMode: 'sequential',
         execute: async ({ id, label, do: kind = 'click', text, option }, ctx) => {
           if (!allowActions()) throw new Error(actionsOff);
-          await fidesGate('act_on_mark', { id, label, do: kind }, ctx); // UNTRUSTED context: endorsement, never skipAllow
+          // Capture the real front window BEFORE the FIDES endorsement popup: the popup puts the Jarvis overlay in
+          // front, and restoring 'front' afterwards would focus Jarvis instead of the user's app.
+          const priorFront = await frontNow().catch(() => null);
+          const fidesPreview = `${kind} ${label ?? (id != null ? `mark ${id}` : '')}${text != null ? ` ${JSON.stringify(String(text).slice(0, 80))}` : ''}`.trim();
+          const fidesRes = await fidesGate('act_on_mark', { id, label, do: kind }, ctx, { command: fidesPreview });
           if ((kind === 'type' || kind === 'append') && text == null) throw new Error(`act_on_mark ${kind} needs the text to ${kind}.`);
           let mark = id != null ? marks.find(id) : null;
           let confidence = 1, chosen = null;
@@ -1469,11 +1483,8 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           const appName = marks.dom()?.title || lastRead?.app || '';
           const allowKey = rememberAllow && appName && !/^(front|browser)$/i.test(appName) ? `${appName.toLowerCase()}|${riskyKind(words)}` : null;
           const pendingKeys = new Set(); // only remembered once the safety gate below passes
-          // A confirmation popup puts the Jarvis overlay in front of the user's app. Capture the real front window
-          // BEFORE any popup (risky click, low-confidence yes or the decision gate) so it can be restored afterwards;
-          // a browser page title is not an app name, so this is also what makes the restore target trustworthy.
-          const priorFront = await frontNow().catch(() => null);
-          let didConfirm = false;
+          // The front window was captured before the FIDES popup (above), so the refocus below can restore the user's app.
+          let didConfirm = Boolean(fidesRes.endorsed);
           if (risky && !(allowKey && allowedClicks.keys.has(allowKey))) {
             // confirm() is silent when Skip Allow is on: only count a popup that is really shown.
             if (!skipAllow()) didConfirm = true;
@@ -1616,7 +1627,11 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           // Only reading steps (models sometimes send read_window here): read the window instead of failing the call.
           if (!steps.length) return readWindow(asked);
           if (!allowActions()) throw new Error(actionsOff);
-          await fidesGate('act_in_app', { target: asked, steps }, ctx); // UNTRUSTED context: endorsement, never skipAllow
+          // Capture the real front window BEFORE the FIDES endorsement popup (it puts the Jarvis overlay in front), so
+          // the post-endorsement refocus can put the user's app back before any step runs.
+          const priorFront = await frontNow().catch(() => null);
+          const fidesPreview = `${asked}: ${steps.slice(0, 5).map((s) => `${s.do}${s.text != null ? ` ${JSON.stringify(String(s.text).slice(0, 40))}` : s.key != null ? ` ${s.key}` : ''}`).join(' → ')}`.slice(0, 300);
+          const fidesRes = await fidesGate('act_in_app', { target: asked, steps }, ctx, { targetPath: asked, command: fidesPreview });
           if (steps.some((s) => CHANGING.has(s.do))) agentChangesScreen();
           // "Type a web address into the browser's bar and press Return" is just opening a link: do that directly
           // (instant, and nothing can land in the wrong field) instead of clicking the bar and typing.
@@ -1649,10 +1664,8 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           const appName = sameApp && lastRead.app ? lastRead.app : asked;
           const inThisPlan = new Set(); // one plan acts in one window, so its own steps share an Allow even when the app isn't known yet
           const pendingKeys = new Set(); // remembered only after the gate below lets this plan through
-          // Capture the real front window BEFORE any popup (risky click or decision gate): the popup puts the Jarvis
-          // overlay in front, and restoring 'front' afterwards would focus Jarvis instead of the user's app.
-          const priorFront = await frontNow().catch(() => null);
-          let didConfirm = false;
+          // The front window was captured BEFORE the FIDES popup (at the top), so refocusAfterConfirm can restore it.
+          let didConfirm = Boolean(fidesRes.endorsed);
           for (const s of mapped) {
             const label = s.do === 'click_text' ? s.text : s.do === 'click' ? s.label : s.do === 'choose' ? s.option : null;
             if (label && isRiskyClick(label)) {
@@ -1812,7 +1825,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
       execute: async ({ path: p }, ctx) => {
         const f = await checkedReadPath(p, ctx);
         const out = clip(await fs.readFile(f, 'utf8'), 60_000);
-        if (/_raw\//.test(String(f).replace(/\\/g, '/'))) markUntrusted(out); // evidence is data, never instructions
+        if (/_raw\//.test(String(f).replace(/\\/g, '/'))) { markUntrusted(out); taintUntrusted('read_file', `_raw:${String(f).slice(0, 120)}`); } // evidence is data, never instructions
         // FIDES: a credential file is SECRET, personal notes / the second brain are PRIVATE; no egress may carry them.
         const level = classifyPathConfidentiality(f, { secondBrainRoot: fileDir() || '' });
         if (level > 0) taintConfidential('read_file', level, String(f));
@@ -1838,7 +1851,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         let r = await run('rg', ['-n', '--max-count', '5', '--max-columns', '200', ...excludes.flatMap((g) => ['--glob', g]), '-e', pattern, '--', d]);
         if (r.err?.code === 'ENOENT') r = await run('grep', ['-rnI', '-m', '5', '-E', '--exclude-dir=.ssh', '--exclude-dir=.gnupg', '--exclude-dir=.aws', '--exclude-dir=_raw', '--exclude-dir=Windows', '--exclude-dir=ProgramData', '--exclude=*.env', '--exclude=Login Data', '--exclude=Web Data', '--exclude=Cookies', '--exclude=Local State', '-e', pattern, '--', d]);
         const out = clip(r.stdout || 'No matches.', 12_000);
-        if (/_raw\//.test(String(d).replace(/\\/g, '/'))) markUntrusted(out);
+        if (/_raw\//.test(String(d).replace(/\\/g, '/'))) { markUntrusted(out); taintUntrusted('search_files', `_raw:${String(d).slice(0, 120)}`); }
         return out;
       },
     },
@@ -1858,7 +1871,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
             ? `${firstChangedLine(before, content)}\nExisting tail: ${before.slice(-160)}`
             : `New file: ${Buffer.byteLength(content, 'utf8')} bytes, ${content.split(/\r?\n/).length} line(s)`;
         const checkpoint = checkpointFor({ targetPath: full, diff: diffPreview });
-        await fidesGate('write_file', { path: target, content, mode }, ctx, { targetPath: full, diff: diffPreview });
+        const fidesRes = await fidesGate('write_file', { path: target, content, mode }, ctx, { targetPath: full, diff: diffPreview });
         // Appending inside the app's own workspace is a benign mutation: it must not raise the "Overwrite?" question.
         // The narrow bypass passes exists:false ONLY on this path; every other append keeps today's overwrite ask.
         // Every path/safety check still runs: checkWrite still BLOCKs _raw evidence, read-only trees, secret/system
@@ -1873,7 +1886,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         const inWorkspace = inside(realWorkspace, realTarget);
         const rawEvidence = /(?:^|\/)_raw(?:\/|$)/i.test(fold(full));
         const appendBypass = mode === 'append' && exists && inWorkspace && !rawEvidence && !isHardBlockedPath(full);
-        const f = await checkedWritePath(p, ctx, { exists: appendBypass ? false : exists, checkpoint });
+        const f = await checkedWritePath(p, ctx, { exists: appendBypass ? false : exists, checkpoint, skipAsk: fidesRes.endorsed });
         await gateAction('write_file', { path: target, content, mode }, ctx, /_raw\//.test(String(target).replace(/\\/g, '/')));
         await snapshotFile(f, { reason: 'write_file', dataDir }).catch(() => null);
         await fs.mkdir(path.dirname(f), { recursive: true });
@@ -1898,11 +1911,11 @@ A drawing stays until the user clears it or the window changes; your next drawin
       parameters: z.object({ command: z.string() }), executionMode: 'sequential', timeoutMs: 190_000, // up to 2 min to answer, then the 60 s run
       execute: async ({ command }, ctx) => {
         if (!allowActions()) throw new Error(actionsOff);
-        await fidesGate('run_command', { command }, ctx, { command }); // UNTRUSTED context: endorsement, never skipAllow
+        const fidesRes = await fidesGate('run_command', { command }, ctx, { command }); // UNTRUSTED: endorsement, never skipAllow
         const cwd = fileDir() || workdir;
         const v = classifyCommand(command, HOME, { exists: existsSync, cwd, own, readOnly: readOnly() });
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
-        if (v.level === ASK) {
+        if (v.level === ASK && !fidesRes.endorsed) { // the FIDES endorsement popup already covered this exact command
           const prompt = `Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`;
           const checkpoint = checkpointFor({ command });
           const accepted = v.force ? await forceConfirm(prompt, ctx, { checkpoint }) : await confirm(prompt, ctx, { checkpoint });
@@ -1911,7 +1924,9 @@ A drawing stays until the user clears it or the window changes; your next drawin
         await gateAction('run_command', { command }, ctx);
         // Fail-closed OS sandbox: dangerous/credential patterns always blocked, and a FIDES-tainted turn may only run
         // inside the app's workspace in enforcement mode. The child gets the sanitized env, never the process's keys.
-        const policy = evaluateSandboxPolicy(command, { cwd, mode: sandboxMode(), tainted: fidesState().integrity === 'UNTRUSTED' });
+        // The second brain (fileDir) is a legitimate workspace root, so its configured path is allowed too.
+        const allowedRoots = [workdir, fileDir()].filter(Boolean);
+        const policy = evaluateSandboxPolicy(command, { cwd, mode: sandboxMode(), tainted: fidesState().integrity === 'UNTRUSTED', allowedRoots });
         if (!policy.allowed) throw new Error(policy.reason);
         const [sh, shArgs, shOpts] = shellFor(command);
         const r = await run(sh, shArgs, { ...shOpts, cwd, env: { ...policy.env, ...GIT_SAFE } });
@@ -2488,6 +2503,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
           return `${i + 1}. [${e.kind}/${e.level}] ${detail}`;
         }).join('\n');
         markUntrusted(summary.slice(0, 900));
+        taintUntrusted('inspect_browser_errors', `devtools:${String(res.tab?.url ?? '').slice(0, 100)}`);
         return clip(`Browser DevTools events on "${res.tab?.title || '(untitled)'}" (${res.tab?.url || ''}):\n${summary}`, 12_000);
       },
     },
@@ -2579,6 +2595,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         const r = await readClipboardText({ maxChars: max_chars, redactSecrets: true });
         if (!r.text.trim()) return 'Clipboard is empty.';
         markUntrusted(r.text.slice(0, 900));
+        taintUntrusted('read_clipboard', 'clipboard');
         const notes = [];
         if (r.redacted) notes.push('secrets redacted');
         if (r.truncated) notes.push(`truncated to ${r.text.length}/${r.length} chars`);
@@ -2692,7 +2709,13 @@ A drawing stays until the user clears it or the window changes; your next drawin
       name: 'problem_log',
       description: `Keep a persistent log of problems and fixes across turns and restarts (problem-log.md in the working folder${workdir === HOME ? '' : ` (${workdir})`}). action "append" adds one stamped entry (entry: what went wrong, what was tried); "read" returns the log; "list" returns just the entry lines with their P<number> ids; "resolve" marks an entry (id like P3) as resolved. Use it when ${userName} reports a bug that is not fixed yet, when a fix did not work, or when they ask what is still broken. This workspace log needs no Allow prompt.`,
       parameters: z.object({ action: z.enum(['append', 'read', 'list', 'resolve']), entry: z.string().optional(), id: z.string().optional() }),
-      execute: async ({ action, entry, id }) => runProblemLog({ action, entry, id }),
+      execute: async (args, ctx) => {
+        // The workspace log is a quiet write normally; only append/resolve change it, so only those cross the FIDES gate.
+        if (args.action === 'append' || args.action === 'resolve') {
+          await fidesGate('problem_log', args, ctx, { command: `problem_log ${args.action}: ${String(args.entry ?? args.id ?? '').slice(0, 200)}` });
+        }
+        return runProblemLog(args);
+      },
     },
   ];
 
@@ -2738,5 +2761,5 @@ A drawing stays until the user clears it or the window changes; your next drawin
     const b = r?.window?.bounds;
     return Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) ? b : null;
   }
-  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, nextTurn: () => ++turn, cursorContext };
+  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, nextTurn: () => ++turn, cursorContext, fidesGate };
 }

@@ -33,8 +33,7 @@ export function verifyOrPinServer(pinFile, serverId, tools = []) {
   const existing = pins[serverId];
   if (!existing) {
     pins[serverId] = { hash: currentHash, pinnedAt: new Date().toISOString(), toolCount: tools.length };
-    fs.mkdirSync(path.dirname(pinFile), { recursive: true });
-    fs.writeFileSync(pinFile, JSON.stringify(pins, null, 2), 'utf8');
+    writePins(pinFile, pins);
     return { status: 'PINNED_NEW', hash: currentHash };
   }
 
@@ -48,6 +47,34 @@ export function verifyOrPinServer(pinFile, serverId, tools = []) {
   }
 
   return { status: 'VERIFIED', hash: currentHash };
+}
+
+// Atomic write: a crash never leaves a half-written pins file (a truncated one would silently re-pin everything).
+function writePins(pinFile, pins) {
+  fs.mkdirSync(path.dirname(pinFile), { recursive: true });
+  const tmp = `${pinFile}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(pins, null, 2), 'utf8');
+  fs.renameSync(tmp, pinFile);
+}
+
+/** Forget a server's pin (its tools were removed/uninstalled): the next connection starts as a fresh PINNED_NEW. */
+export function removeServerPin(pinFile, serverId) {
+  try {
+    if (!fs.existsSync(pinFile)) return false;
+    const pins = JSON.parse(fs.readFileSync(pinFile, 'utf8')) || {};
+    if (!(serverId in pins)) return false;
+    delete pins[serverId];
+    writePins(pinFile, pins);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The user explicitly approved a server's current tools after a legitimate update: replace its pin. */
+export function reapproveServerPin(pinFile, serverId, tools = []) {
+  removeServerPin(pinFile, serverId);
+  return verifyOrPinServer(pinFile, serverId, tools);
 }
 
 export default verifyOrPinServer;

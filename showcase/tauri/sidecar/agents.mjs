@@ -256,7 +256,7 @@ const exists = (p) => fs.promises.stat(p).then(() => true, () => false);
  * snap or null, open(path), reveal(path), extBridge → the sidecar's local extension hub }, safety: { checkRead,
  * checkWrite, checkOpen } from safety.mjs, home.
  */
-export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now(), onProgress = () => {} }) {
+export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now(), onProgress = () => {}, fides = null }) {
   const dirOf = path.join(root, 'Agents'), launchAt = now();
   const agents = new Map(), procs = new Map();
   const running = () => [...agents.values()].filter((a) => a.state === 'working' || a.state === 'waiting');
@@ -378,6 +378,8 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     await saveState(a);
     agents.set(a.id, a);
     spawn(a, { t: 'start', agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: LIMITS.turns,
+      // The parent turn's FIDES state travels to the worker: it starts its own session seeded from this (agentrun.mjs).
+      fides: fides?.state ?? null,
       // The gate settings travel with the start message; the key is fetched over IPC when the worker needs it.
       decision: { on: config.decision ? config.decision.enabled?.() !== false : false, model: config.decision?.model?.() ?? null, threshold: config.decision?.threshold?.() ?? null },
       cdpPort: config.cdpPort?.() ?? null, clickConfidence: config.clickConfidence?.() ?? null, postClickVerify: !!config.postClickVerify?.() }, model: md, content });

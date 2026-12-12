@@ -24,7 +24,9 @@ let onEnd = null;
 const mgr = createAgents({
   fork, root: agentsRoot(), userName: 'Ken', home: tmp, runner: fileURLToPath(new URL('../agentrun.mjs', import.meta.url)), safety: { checkRead, checkWrite, checkOpen },
   config: { model: async () => ({ provider: 'codex', model, route: 'codex', codex: { bin: process.execPath, args: [fake] } }), creds: async () => ({}), allowActions: () => true, image: () => null, open: async () => {}, reveal: async () => {} },
-  ui: ({ e }) => { events.push(e); if (e.type === 'done' || e.type === 'fail' || e.type === 'gone') onEnd?.(e); },
+  // The worker's FIDES session starts UNTRUSTED, so consequential tool calls ask for endorsement: answer yes like the
+  // row's Allow button would.
+  ui: ({ e }) => { events.push(e); if (e.type === 'ask') setTimeout(() => mgr.answer(e.agent.id, true), 20); if (e.type === 'done' || e.type === 'fail' || e.type === 'gone') onEnd?.(e); },
 });
 const ended = () => new Promise((resolve, reject) => {
   const t = setTimeout(() => reject(new Error(`no result in 20 s: ${JSON.stringify(events.map((e) => e.type))}`)), 20_000);

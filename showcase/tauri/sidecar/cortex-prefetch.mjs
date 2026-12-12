@@ -3,6 +3,9 @@
 // problem log) and fetches it, so Cortex starts its turn with fresh context instead of paying 600–1500 ms of latency.
 // Safety is enforced twice: plan inference only ever emits the allow-listed read-only tools, and every execution is
 // re-checked against the allow-list immediately before the injected executor runs. Nothing here can mutate state.
+// FIDES: the cached evidence keeps its taint metadata, and consumeFreshContext re-applies it to the new turn's session
+// (startRequest resets the session; without this the untrusted page text would be laundered into a TRUSTED turn).
+import { classifyPathConfidentiality } from './fides.mjs';
 const ALLOWED_PREFETCH_TOOLS = new Set([
   'read_browser_page',
   'list_windows',
@@ -103,7 +106,15 @@ export function createHeartbeatPrefetch({
           const data = await execReadOnlyTool(step.tool, step.args, { signal: ac.signal });
           const text = extractToolText(data);
           if (!ac.signal.aborted && text) {
-            ragCache.set(key, { data: text.slice(0, 2500), at: Date.now() });
+            ragCache.set(key, {
+              data: text.slice(0, 2500),
+              at: Date.now(),
+              tool: step.tool,
+              origin: `${step.tool}:${step.args?.path || step.args?.url || 'prefetched'}`,
+              // The frame the next turn gets must carry its taint: a page is UNTRUSTED, a file can be private/secret.
+              isUntrusted: step.tool === 'read_browser_page',
+              confidentialityLevel: step.tool === 'read_file' ? classifyPathConfidentiality(step.args?.path) : 0,
+            });
             if (ragCache.size > maxCacheEntries) {
               const oldestKey = ragCache.keys().next().value;
               ragCache.delete(oldestKey);
@@ -116,13 +127,27 @@ export function createHeartbeatPrefetch({
     timer.unref?.();
   }
 
-  function consumeFreshContext() {
+  function consumeFreshContext(fidesSession = null) {
     cancelPending();
     const now = Date.now();
     const out = [];
     for (const [key, entry] of ragCache.entries()) {
-      if (now - entry.at <= ttlMs) out.push(`[prefetched ${key}]: ${entry.data}`);
-      else ragCache.delete(key);
+      if (now - entry.at <= ttlMs) {
+        out.push(`[prefetched ${key}]: ${entry.data}`);
+        // Re-apply the evidence's taint to this turn's FIDES session: resetTurn ran at the turn's start, so without
+        // this the fresh <prefetched-context> would enter a TRUSTED turn with untrusted words (taint laundering).
+        if (fidesSession && (entry.isUntrusted || entry.confidentialityLevel > 0)) {
+          try {
+            fidesSession.taintFromTool(entry.tool, {
+              isUntrustedSource: entry.isUntrusted,
+              confidentialityLevel: entry.confidentialityLevel,
+              origin: entry.origin,
+            });
+          } catch {}
+        }
+      } else {
+        ragCache.delete(key);
+      }
     }
     return out.join('\n');
   }

@@ -971,7 +971,7 @@ let lastCursorContext = '';
 // FIDES: one deterministic taint session for every turn (Classic and Live share the same tool objects; startRequest
 // resets it). Taint comes from untrusted reads, confidentiality from sensitive files; the gates live in tools.mjs.
 const fides = createFidesSession();
-const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn, cursorContext } = createTools({
+const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn, cursorContext, fidesGate: gateToolWithFides } = createTools({
   fides,
   sandboxMode: () => (config.sandboxMode === 'learning' ? 'learning' : 'enforcement'),
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
@@ -1030,6 +1030,8 @@ const skillsUsed = new Set(); // skills followed during the request being answer
 let lastAgentNoticeAt = 0; // throttle: a milestone reaches the panel, major stages also reach an open Live call
 const agents = createAgents({
   fork, ui, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
+  // The parent turn's FIDES state is forwarded with each spawn so the worker can seed its own session (agentrun.mjs).
+  fides,
   // Background progress (agents.mjs onProgress): update the Agents corner, and tell an open call only about
   // meaningful milestones. Extra fields are harmless with an older agents.mjs that doesn't pass them yet.
   onProgress: (ev) => {
@@ -1073,6 +1075,19 @@ const agents = createAgents({
   },
 });
 tools.push(...agents.tools);
+// FIDES: launching a background agent is consequential (it works on its own), so it crosses the same gate before any
+// process is spawned; the worker then starts its own taint session seeded from this turn's state (agentrun.mjs).
+{
+  const sendAgent = tools.find((t) => t.name === 'send_agent');
+  if (sendAgent) {
+    const baseSendAgent = sendAgent.execute;
+    sendAgent.execute = async (args, ctx) => {
+      const preview = `${args?.type ?? 'agent'} "${String(args?.title ?? '').slice(0, 60)}": ${String(args?.brief ?? '').slice(0, 240)}`;
+      await gateToolWithFides('send_agent', args, ctx, { command: preview });
+      return baseSendAgent(args, ctx);
+    };
+  }
+}
 // Connections (mcp.mjs): apps and services through their MCP servers, added only by asking Jarvis. Connected the
 // first time one is needed (or a moment after launch, when some are saved).
 const mcp = createMcp({
@@ -2177,7 +2192,7 @@ const cortexBrain = createCortexBrain({
   capturePerception: cortexPerception.capturePerception,
   getRuntimeContext: cortexRuntimeContext,
   // Speculative read-only evidence gathered from the user's interim words: dynamic user content, never the prefix.
-  getPrefetchedContext: () => heartbeatPrefetch.consumeFreshContext(),
+  getPrefetchedContext: () => heartbeatPrefetch.consumeFreshContext(fides),
   onToolDone: recordCortexTool,
   decisionLayer,
   ledger: liveLedger,

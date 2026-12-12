@@ -118,7 +118,8 @@ const crewCfg = { builder: 'codex:gpt-5.5', scout: 'codex:gpt-bogus' };
       subagent: (name) => { const s = findSubagent(name, crew); return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; },
       creds: async () => ({}), allowActions: () => true, image: () => null, open: async () => {}, reveal: async () => {},
     },
-    ui: ({ e }) => { events.push(e); if (['done', 'fail', 'gone'].includes(e.type)) onEnd?.(e); },
+    // The worker's FIDES session starts UNTRUSTED, so consequential tool calls ask for endorsement: answer yes like the row's Allow button.
+  ui: ({ e }) => { events.push(e); if (e.type === 'ask') setTimeout(() => mgr.answer(e.agent.id, true), 20); if (['done', 'fail', 'gone'].includes(e.type)) onEnd?.(e); },
   });
   const ended = new Promise((resolve, reject) => { const t = setTimeout(() => reject(new Error(`no result: ${events.map((e) => e.type)}`)), 20_000); onEnd = (e) => { clearTimeout(t); resolve(e); }; });
   const a = await mgr.start({ subagent: 'builder', title: 'A note', brief: 'Write a short note.' });

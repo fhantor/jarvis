@@ -12,6 +12,7 @@ import { ClaudeCodeAgent } from './claudecode.mjs';
 import { CodexAgent } from './codex.mjs';
 import { agentEvents } from './agentstream.mjs';
 import { createTools, guardFetch } from './tools.mjs';
+import { CONFIDENTIALITY, createFidesSession } from './fides.mjs';
 import { createDecisionLayer, DECISION_MODEL } from './decision.mjs';
 import { createBrowserBridge } from './browser-bridge.mjs';
 import { createSom } from './som.mjs';
@@ -163,7 +164,16 @@ async function run({ agent: a, model: md, content }) {
       return { summary: String(summary) };
     },
   };
+  // Each background agent gets its own FIDES session: it works from a brief and web content, so it starts UNTRUSTED
+  // (consequential tools need the user's endorsement); a PRIVATE/SECRET parent turn also raises its confidentiality.
+  const fides = createFidesSession();
+  fides.taintFromTool('background_agent', { isUntrustedSource: true, origin: 'background agent brief' });
+  const inheritedConfidentiality = Number(a?.fides?.confidentiality) || 0;
+  if (inheritedConfidentiality >= CONFIDENTIALITY.PRIVATE) {
+    fides.taintFromTool('parent_turn', { confidentialityLevel: inheritedConfidentiality, origin: 'parent turn' });
+  }
   const { tools: all } = createTools({
+    fides,
     // The overlay hears an operator take the cursor (and where each step lands), as it does for the chat's own act_in_app.
     allowActions: () => allow, ui: (m) => { if (m?.kind === 'hands' || m?.kind === 'ghost_cursor') send({ t: 'ui', m }); }, openUrl: () => {}, onCommitments: () => {}, showList: () => {}, fmtWhen: (ms) => new Date(ms).toLocaleString(),
     commitmentsText: () => '', userName: a.userName || 'The user', workdir: a.dir, own: a.dir, readOnly: () => a.readOnly ?? [], pointScale: () => pointScale(md.model ?? ''),

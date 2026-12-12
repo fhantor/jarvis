@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { BLOCK, MCP_NAME, checkMcpServer, fidesCheckpoint, fidesVerdict } from './safety.mjs';
-import { verifyOrPinServer } from './mcp-pin.mjs';
+import { reapproveServerPin, removeServerPin, verifyOrPinServer } from './mcp-pin.mjs';
 import { DIR, readJson, writeJson } from './store.mjs';
 
 export const SECRET_MARK = '@jarvis-secret'; // an env or header value kept in the secret store
@@ -122,10 +122,28 @@ export function createMcp({ file = path.join(DIR, 'mcp.json'), secrets, manager 
     if (!e) return false;
     if (mgr) await mgr.disconnect(name).catch(() => {});
     live.delete(name);
+    // Its pin goes too: a later reinstall starts fresh instead of being blocked by the old schema hash.
+    removeServerPin(pinFile, name);
     for (const field of ['env', 'headers']) for (const [k, v] of Object.entries(e[field] ?? {})) if (isSecretMark(v)) await secrets.delete(secretName(name, `${field}:${k}`)).catch(() => {});
     delete j.mcpServers[name];
     await write(j);
     return true;
+  }
+
+  /** The user explicitly re-approved a legitimately updated server: replace its pin from its current tools and reconnect. */
+  async function reapprove(name) {
+    const e = read().mcpServers[name];
+    if (!e) return null;
+    const m = await getManager();
+    if (live.has(name)) await m.disconnect(name).catch(() => {});
+    const { cfg, missing } = await resolved(name, e);
+    if (missing.length) { live.set(name, { ok: false, tools: [], needsKey: missing, error: `needs ${missing.join(', ')}` }); return live.get(name); }
+    const [r] = await m.connectAllDetailed([cfg]);
+    if (!r?.ok) { live.set(name, { ok: false, tools: [], error: r?.error ?? null, requiresAuth: !!r?.requiresAuth }); return live.get(name); }
+    const pin = reapproveServerPin(pinFile, name, r.tools ?? []);
+    live.set(name, { ok: true, tools: r.tools ?? [], error: null });
+    log('mcp_pin', { name, status: pin.status, reapproved: true, tools: (r.tools ?? []).length });
+    return live.get(name);
   }
 
   async function setEnabled(name, on) {
@@ -193,7 +211,7 @@ export function createMcp({ file = path.join(DIR, 'mcp.json'), secrets, manager 
     return out;
   }
 
-  return { ready, probe, add, remove, setEnabled, login, status, liveText, tools, tool, importable, has: (name) => !!read().mcpServers[name], dispose: async () => { await mgr?.dispose?.().catch(() => {}); } };
+  return { ready, probe, add, remove, reapprove, setEnabled, login, status, liveText, tools, tool, importable, has: (name) => !!read().mcpServers[name], dispose: async () => { await mgr?.dispose?.().catch(() => {}); } };
 }
 
 // gg's client, loaded only when a connection is first needed.
@@ -296,9 +314,20 @@ export function createMcpTools({ mcp, ask, isYes, allowActions = () => true, ski
         const verdict = fidesVerdict(fides, 'use_connection', { server, tool, args: parsed });
         if (verdict.decision === 'BLOCK') throw new Error(`Blocked by FIDES: ${verdict.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
         const t = await mcp.tool(server, tool);
+        // A mutating MCP tool is consequential on an UNTRUSTED turn (a page must not drive another app): the endorsement
+        // is forced even with Skip Allow on. Read-only calls keep the fast path (they only bring more untrusted data in).
+        const isReadOnly = !!t.annotations?.readOnlyHint;
+        let endorsed = false;
+        if (!isReadOnly && verdict.decision === 'REQUIRE_ENDORSEMENT') {
+          const checkpoint = fidesCheckpoint(fides, { command: `${server}: ${tool} ${clipText(JSON.stringify(parsed), 200)}` });
+          if (!isYes(await ask({ placeholder: `${verdict.reason} Endorse use_connection and continue?`, choices: ['Allow', "Don't allow"], checkpoint }, ctx?.signal))) {
+            throw new Error(`${userName} declined the FIDES endorsement for use_connection, so ${tool} wasn't run.`);
+          }
+          endorsed = true;
+        }
         const v = checkCall({ name: tool, annotations: t.annotations });
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason}`);
-        if (v.level !== 'safe' && !(await confirm(`${server}: ${tool} ${clipText(JSON.stringify(parsed), 160)}`, ctx, v.always, fidesCheckpoint(fides, { command: `${server}: ${tool} ${clipText(JSON.stringify(parsed), 200)}` })))) throw new Error(`${userName} said no, so ${tool} wasn't run.`);
+        if (v.level !== 'safe' && !endorsed && !(await confirm(`${server}: ${tool} ${clipText(JSON.stringify(parsed), 160)}`, ctx, v.always, fidesCheckpoint(fides, { command: `${server}: ${tool} ${clipText(JSON.stringify(parsed), 200)}` })))) throw new Error(`${userName} said no, so ${tool} wasn't run.`);
         const out = await t.execute(parsed, ctx);
         // What a connected server returns is attacker-controlled too: later consequential tools need an endorsement.
         try { fides?.taintFromTool?.('use_connection', { isUntrustedSource: true, origin: `mcp:${server}/${tool}` }); } catch {}

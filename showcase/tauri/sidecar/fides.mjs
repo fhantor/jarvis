@@ -37,6 +37,9 @@ export const CONSEQUENTIAL_TOOLS = new Set([
   'schedule_job',
   'coding_agent',
   'rollback_fix',
+  'send_agent',
+  'problem_log',
+  'use_connection',
 ]);
 
 // Egress tools: data leaves this computer. Never allowed to carry PRIVATE or SECRET data.
@@ -50,6 +53,9 @@ export const EGRESS_TOOLS = new Set([
 ]);
 
 const OPEN_URL_RE = /^(?:https?|mailto):/i;
+// Shell commands that can send data off the machine. run_command is not an EGRESS_TOOL (most commands are local), so
+// the check is per command: with PRIVATE/SECRET data in context, a network-egress command is a Permitted Flow BLOCK.
+export const SHELL_EGRESS_RX = /\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|nc|ncat|ssh|scp|sftp|ftp|python\s+-c.*urllib|node\s+-e.*fetch)\b/i;
 const SECRET_PATH_RE = /(?:^|[\\/])(?:\.env(?:\.[\w.-]+)?|auth\.json|id_rsa|id_ed25519|id_ecdsa|\.ssh(?:[\\/]|$)|secrets?(?:[\\/]|$)|credentials?(?:[\\/]|$)|keychain(?:[\\/]|$))/i;
 const PRIVATE_PATH_RE = /(?:^|[\\/])(?:notes?|journal|diary|personal|private)(?:[\\/]|$)/i;
 
@@ -98,6 +104,14 @@ export function createFidesSession() {
    */
   function evaluateToolCall(toolName, args = {}) {
     const state = { integrity, confidentiality, taintSources: [...taintSources] };
+    // A shell command can exfiltrate PRIVATE/SECRET data even though run_command is not itself an egress tool.
+    if (toolName === 'run_command' && confidentiality >= CONFIDENTIALITY.PRIVATE && SHELL_EGRESS_RX.test(String(args?.command || args?.cmd || ''))) {
+      return {
+        decision: 'BLOCK',
+        reason: `FIDES Permitted Flow violation: cannot run network-egress command while holding ${confidentiality === CONFIDENTIALITY.SECRET ? 'SECRET' : 'PRIVATE'} data`,
+        ...state,
+      };
+    }
     if (isEgressCall(toolName, args) && confidentiality >= CONFIDENTIALITY.PRIVATE) {
       return {
         decision: 'BLOCK',
