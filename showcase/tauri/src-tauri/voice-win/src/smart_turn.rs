@@ -16,7 +16,7 @@ use std::path::Path;
 #[cfg(feature = "smart-turn")]
 use std::sync::{Mutex, OnceLock};
 #[cfg(feature = "smart-turn")]
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Completion threshold for English speech (Smart Turn v3.2 turn-completion probability).
 pub const SMART_TURN_THRESHOLD_EN: f32 = 0.50;
@@ -304,21 +304,43 @@ impl SmartTurnEngine {
     }
 }
 
+/// The loaded model. Locked only by `install_shared()` briefly and by the worker for the length of one inference; the
+/// audio thread and the caps path never touch it, so a slow debug-build prediction cannot stall a mic callback or a
+/// capability report.
 #[cfg(feature = "smart-turn")]
-static SHARED: OnceLock<Mutex<Option<SmartTurnEngine>>> = OnceLock::new();
+static ENGINE: OnceLock<Mutex<Option<voice_vad::SmartTurnV3>>> = OnceLock::new();
+
+/// The newest 8 s ring. Locked only for microseconds by `shared_push_16k`/`shared_ring_snapshot`/`shared_reset_turn`;
+/// the worker never holds it during inference (it uses the job's PCM snapshot instead).
+#[cfg(feature = "smart-turn")]
+static RING: OnceLock<Mutex<VecDeque<f32>>> = OnceLock::new();
+
+/// Lock-free capability flag for the caps path and the push fast path: true only after a successful background install.
+#[cfg(feature = "smart-turn")]
+static SHARED_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "smart-turn")]
-fn shared() -> &'static Mutex<Option<SmartTurnEngine>> {
-    SHARED.get_or_init(|| Mutex::new(None))
+fn engine_slot() -> &'static Mutex<Option<voice_vad::SmartTurnV3>> {
+    ENGINE.get_or_init(|| Mutex::new(None))
 }
 
-/// The engine loaded by the helper's background thread, shared with the audio capture threads.
 #[cfg(feature = "smart-turn")]
-pub fn install_shared(engine: SmartTurnEngine) -> bool {
+fn ring_slot() -> &'static Mutex<VecDeque<f32>> {
+    RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(SMART_TURN_WINDOW_SAMPLES)))
+}
+
+/// The engine loaded by the helper's background thread, split into the engine proper and the audio ring so a caps
+/// query or the audio thread never waits behind an inference.
+#[cfg(feature = "smart-turn")]
+pub fn install_shared(mut engine: SmartTurnEngine) -> bool {
     let available = engine.is_available();
-    if let Ok(mut slot) = shared().lock() {
-        *slot = Some(engine);
+    let model = engine.engine.take();
+    if let Ok(mut slot) = engine_slot().lock() {
+        *slot = model;
     }
+    SHARED_AVAILABLE.store(available, Ordering::Release);
+    // The ring starts empty for the new engine; capacity comes from `ring_slot()`'s initialiser.
+    shared_reset_turn();
     available
 }
 
@@ -326,7 +348,7 @@ pub fn install_shared(engine: SmartTurnEngine) -> bool {
 pub fn shared_available() -> bool {
     #[cfg(feature = "smart-turn")]
     {
-        shared().lock().map(|slot| slot.as_ref().is_some_and(SmartTurnEngine::is_available)).unwrap_or(false)
+        SHARED_AVAILABLE.load(Ordering::Acquire)
     }
     #[cfg(not(feature = "smart-turn"))]
     {
@@ -334,36 +356,58 @@ pub fn shared_available() -> bool {
     }
 }
 
-/// Feed cleaned 16 kHz audio into the shared engine's 8 s window (no-op when it is not loaded).
+/// Feed cleaned 16 kHz audio into the shared 8 s window. Fast-returns before the model loads (zero locks), then only
+/// holds the ring lock for the append/drop-oldest.
 pub fn shared_push_16k(samples: &[f32]) {
     #[cfg(feature = "smart-turn")]
-    if let Ok(mut slot) = shared().lock() {
-        if let Some(engine) = slot.as_mut() {
-            engine.push_16k(samples);
+    {
+        if !SHARED_AVAILABLE.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut ring) = ring_slot().lock() {
+            ring.extend(samples.iter().copied());
+            while ring.len() > SMART_TURN_WINDOW_SAMPLES {
+                ring.pop_front();
+            }
         }
     }
     #[cfg(not(feature = "smart-turn"))]
     let _ = samples;
 }
 
-/// The speech-segment generation shared with the async worker: bumped when speech starts and when a turn ends, so an
-/// inference result computed for an older segment is discarded instead of ending the new one.
+/// The speech-segment generation shared with the async worker: bumped when speech starts and claimed when a turn ends,
+/// so an inference result computed for an older segment is discarded instead of ending the new one.
 #[cfg(feature = "smart-turn")]
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[cfg(feature = "smart-turn")]
 pub fn generation() -> u64 {
-    GENERATION.load(Ordering::Relaxed)
+    GENERATION.load(Ordering::Acquire)
 }
 
 #[cfg(feature = "smart-turn")]
 pub fn set_generation(generation: u64) {
-    GENERATION.store(generation, Ordering::Relaxed);
+    GENERATION.store(generation, Ordering::Release);
 }
 
 #[cfg(feature = "smart-turn")]
 pub fn bump_generation() -> u64 {
-    GENERATION.fetch_add(1, Ordering::Relaxed) + 1
+    GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Atomically end the turn only if it is still the one the job was computed for: a successful compare-exchange is the
+/// single point that claims the completion (and bumps the generation), so two late worker results or a resumed-speech
+/// race cannot both end the same turn.
+#[cfg(feature = "smart-turn")]
+pub fn claim_turn_completion(expected_generation: u64) -> bool {
+    GENERATION
+        .compare_exchange(
+            expected_generation,
+            expected_generation.wrapping_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
 }
 
 #[cfg(not(feature = "smart-turn"))]
@@ -379,15 +423,19 @@ pub fn bump_generation() -> u64 {
     0
 }
 
-/// One snapshot of the shared 8 s ring for an async evaluation (empty when the engine is not loaded).
+#[cfg(not(feature = "smart-turn"))]
+pub fn claim_turn_completion(_expected_generation: u64) -> bool {
+    false
+}
+
+/// One snapshot of the shared 8 s ring for an async evaluation (empty while the model is not installed).
 pub fn shared_ring_snapshot() -> Vec<f32> {
     #[cfg(feature = "smart-turn")]
     {
-        shared()
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|engine| engine.ring.iter().copied().collect()))
-            .unwrap_or_default()
+        if !SHARED_AVAILABLE.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        ring_slot().lock().map(|ring| ring.iter().copied().collect()).unwrap_or_default()
     }
     #[cfg(not(feature = "smart-turn"))]
     {
@@ -400,6 +448,16 @@ pub fn shared_ring_snapshot() -> Vec<f32> {
 #[cfg(feature = "smart-turn")]
 static WORKER: OnceLock<std::sync::mpsc::SyncSender<TurnEvalJob>> = OnceLock::new();
 
+/// Run one inference against the installed engine. The engine lock is held for the prediction only: never the ring, and
+/// never on the audio thread.
+#[cfg(feature = "smart-turn")]
+fn predict_with_engine(pcm: &[f32], language: TurnLanguage) -> Option<TurnDecision> {
+    let slot = engine_slot().lock().ok()?;
+    let engine = slot.as_ref()?;
+    let prediction = engine.predict_16khz(pcm).ok()?;
+    Some(evaluate_turn_completion(prediction.probability, 0, language))
+}
+
 #[cfg(feature = "smart-turn")]
 fn start_worker(main_tx: std::sync::mpsc::Sender<crate::Ev>) -> std::sync::mpsc::SyncSender<TurnEvalJob> {
     let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<TurnEvalJob>(2);
@@ -408,16 +466,14 @@ fn start_worker(main_tx: std::sync::mpsc::Sender<crate::Ev>) -> std::sync::mpsc:
             if job.generation != generation() {
                 continue; // the speaker resumed before the job even started
             }
-            let decision = accept_turn_result(&job, generation(), |pcm, lang| {
-                shared().lock().ok().and_then(|slot| slot.as_ref().and_then(|engine| engine.evaluate_pcm(pcm, lang)))
-            });
+            let decision = accept_turn_result(&job, generation(), predict_with_engine);
             let Some(decision) = decision else { continue; };
-            // Inference takes tens of ms: re-check that the speaker did not resume while it was running.
-            if job.generation != generation() {
+            // The claim IS the generation bump: a stale/late job (speaker resumed, or another result already claimed
+            // this turn) fails the compare-exchange and is dropped without touching the ring or the sidecar.
+            if !claim_turn_completion(job.generation) {
                 continue;
             }
             shared_reset_turn();
-            bump_generation();
             let _ = main_tx.send(crate::Ev::TurnEnd { score: decision.score, silence_ms: job.silence_ms, forced: false });
         }
     });
@@ -440,13 +496,11 @@ pub fn submit_turn_eval(_job: TurnEvalJob, _main_tx: std::sync::mpsc::Sender<cra
     false
 }
 
-/// Clear the shared 8 s window after a turn ended or a new capture session started.
+/// Clear the shared 8 s window after a turn ended or a new capture session started. Only the ring lock is touched.
 pub fn shared_reset_turn() {
     #[cfg(feature = "smart-turn")]
-    if let Ok(mut slot) = shared().lock() {
-        if let Some(engine) = slot.as_mut() {
-            engine.reset_turn();
-        }
+    if let Ok(mut ring) = ring_slot().lock() {
+        ring.clear();
     }
 }
 
@@ -576,6 +630,48 @@ mod tests {
         assert!(stale.is_some(), "the current generation is accepted");
         assert!(accept_turn_result(&job, 3, |_, lang| Some(evaluate_turn_completion(0.1, 0, lang))).is_none(),
             "an incomplete verdict never ends the turn");
+    }
+
+    /// Lock ordering: holding the ENGINE lock (an inference in the worker) must never block the ring operations or the
+    /// lock-free caps query — those are the only things the audio thread and a caps query touch.
+    #[cfg(feature = "smart-turn")]
+    #[test]
+    fn ring_operations_do_not_block_while_engine_lock_is_held() {
+        let _ = ring_slot(); // initialise both statics before the measured window
+        let engine_guard = engine_slot().lock().unwrap();
+        SHARED_AVAILABLE.store(true, Ordering::Release);
+        shared_reset_turn();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        std::thread::spawn(move || {
+            shared_push_16k(&[0.01; 160]);
+            assert_eq!(shared_ring_snapshot().len(), 160, "the snapshot sees the pushed frame");
+            shared_reset_turn();
+            assert!(shared_available(), "the caps query answers from the atomic flag");
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_millis(250))
+            .expect("ring/caps operations blocked on the engine lock");
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_millis(50), "ring/caps operations took {elapsed:?} with ENGINE held");
+        drop(engine_guard);
+        SHARED_AVAILABLE.store(false, Ordering::Release);
+        shared_reset_turn();
+    }
+
+    /// The completion claim is the atomic turn-end point: one winner, no generation change for duplicates or stale jobs.
+    #[cfg(feature = "smart-turn")]
+    #[test]
+    fn claim_turn_completion_is_atomic_and_rejects_stale_generation() {
+        set_generation(7);
+        assert!(claim_turn_completion(7), "the first claim for the current generation wins");
+        assert_eq!(generation(), 8, "the successful claim is the generation bump");
+        assert!(!claim_turn_completion(7), "a duplicate claim for the same generation loses");
+        assert_eq!(generation(), 8, "a rejected duplicate does not mutate the generation");
+        assert!(!claim_turn_completion(6), "a stale generation loses");
+        assert_eq!(generation(), 8, "a rejected stale claim does not mutate the generation");
+        set_generation(1); // leave the shared counter at its fresh-turn value for the rest of the suite
     }
 }
 

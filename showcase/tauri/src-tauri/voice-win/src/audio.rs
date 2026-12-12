@@ -497,8 +497,9 @@ impl Sink {
                 self.turn_speech = false;
             }
             // The worker (or the forced cap below) already ended this turn: adopt its generation so the audio side never
-            // emits a duplicate turn_end for the same turn.
-            if crate::smart_turn::generation() != self.turn.generation() {
+            // emits a duplicate turn_end for the same turn. Never adopt while the user is speaking: a late worker claim
+            // must not complete a turn the speaker is already in the middle of.
+            if !speech_now && crate::smart_turn::generation() != self.turn.generation() {
                 self.turn.on_turn_complete();
                 crate::smart_turn::set_generation(self.turn.generation());
             }
@@ -1331,6 +1332,7 @@ mod tests {
         assert!(!full_duplex_caps().0 && !full_duplex_caps().1, "tearing the duplex down reports the engines off");
     }
 }
+
 
 
 
