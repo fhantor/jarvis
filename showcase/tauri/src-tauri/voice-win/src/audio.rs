@@ -49,6 +49,20 @@ impl Resampler {
     }
 }
 
+/// Friendly name of the current default output (render) device, when the platform can name it. Used by the portable
+/// headphone heuristic: with headphones there is no acoustic echo path, so AEC can idle and the loopback can stop.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn default_output_name() -> Option<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let device = cpal::default_host().default_output_device()?;
+    device.description().ok().map(|description| description.name().to_owned())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn default_output_name() -> Option<String> {
+    None
+}
+
 /// The far-end (speaker) reference for echo cancellation: 16 kHz mono samples written by WASAPI loopback, or by
 /// the app's own playback ring through `feed_far`. Capped at a second so a stalled reader can't grow it forever.
 #[derive(Default)]
@@ -140,14 +154,18 @@ pub fn loopback_active() -> bool {
 
 static AEC3_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DFN3_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Headphones on the render endpoint: there is no acoustic echo path, so AEC is bypassed and the loopback can idle.
+static HEADPHONE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// One-time notice when the `dfn3` feature is compiled in but the embedded model cannot be built.
 #[cfg(feature = "dfn3")]
 static DFN3_NOTICE: AtomicBool = AtomicBool::new(false);
 
 /// What the running full-duplex chain can truthfully do: (aec3, dfn3, smart_turn). Smart Turn is advertised only after
-/// its background load installed a working engine (see smart_turn::shared_available).
+/// its background load installed a working engine (see smart_turn::shared_available); AEC3 counts only when it is
+/// actually processing (headphone output bypasses it).
 pub fn full_duplex_caps() -> (bool, bool, bool) {
-    (AEC3_ACTIVE.load(Ordering::Relaxed), DFN3_ACTIVE.load(Ordering::Relaxed), crate::smart_turn::shared_available())
+    let aec3 = AEC3_ACTIVE.load(Ordering::Relaxed) && !HEADPHONE_ACTIVE.load(Ordering::Relaxed);
+    (aec3, DFN3_ACTIVE.load(Ordering::Relaxed), crate::smart_turn::shared_available())
 }
 
 /// AEC3 (16 kHz) followed by DeepFilterNet3, fed 10 ms frames and returning cleaned 16 kHz audio. Only built when at
@@ -193,6 +211,11 @@ impl FdChain {
         self.aec.mode() == crate::aec::AecMode::Aec3
     }
 
+    /// Headphone render endpoint: AEC3 has no echo path to cancel, so its frames are bypassed.
+    fn set_headphone_active(&mut self, active: bool) {
+        self.aec.set_headphone_active(active);
+    }
+
     /// 10 ms frames in order: AEC3 (render = the aligned loopback reference) then DFN3. Output is queued so every call
     /// returns cleaned samples for the input it consumed once the models have warmed up.
     fn process(&mut self, input: &[f32]) -> Vec<f32> {
@@ -200,7 +223,7 @@ impl FdChain {
         let frame_len = crate::aec::FRAME_SAMPLES_16K;
         while self.in_buf.len() >= frame_len {
             let frame: Vec<f32> = self.in_buf.drain(..frame_len).collect();
-            let render = if self.has_aec() {
+            let render = if self.has_aec() && !self.aec.headphone_active() {
                 far_end().take_aligned(frame_len, FarEnd::MAX_LAG)
             } else {
                 Vec::new()
@@ -211,8 +234,9 @@ impl FdChain {
                 self.out_q.push_back(sample);
             }
         }
-        let want = input.len().min(self.out_q.len());
-        self.out_q.drain(..want).collect()
+        // Drain everything the chain has produced so far: capping at input.len() left a one-callback tail that caused
+        // jitter on small USB-mic chunks.
+        self.out_q.drain(..).collect()
     }
 
     fn reset(&mut self) {
@@ -220,61 +244,6 @@ impl FdChain {
         self.out_q.clear();
         self.aec.reset();
         self.denoise.reset();
-    }
-}
-
-/// Speech→silence turn tracker for Smart Turn: after 200 ms of post-speech silence ask the engine once; if it says the
-/// turn is complete (or the 2 s cap is reached) report it once for this turn. Pure and injectable, so the wiring is
-/// testable without the model.
-#[cfg(feature = "smart-turn")]
-#[derive(Default)]
-pub struct TurnTracker {
-    saw_speech: bool,
-    silence_samples: u64,
-    evaluated: bool,
-    emitted: bool,
-}
-
-#[cfg(feature = "smart-turn")]
-impl TurnTracker {
-    const EVALUATE_AFTER_SAMPLES: u64 = 16 * 200; // 200 ms
-    const CAP_SAMPLES: u64 = 16 * crate::smart_turn::TURN_COMPLETION_MAX_SILENCE_MS;
-
-    /// Feed the current VAD speech state and the number of cleaned samples just produced. `evaluate` is called at most
-    /// once per turn (at 200 ms of silence). Returns (score, silence_ms, forced_by_cap) when a turn end should be sent.
-    pub fn update(
-        &mut self,
-        speech: bool,
-        cleaned_samples: usize,
-        mut evaluate: impl FnMut() -> Option<crate::smart_turn::TurnDecision>,
-    ) -> Option<(f32, u64, bool)> {
-        let mut ended = None;
-        if speech {
-            self.silence_samples = 0;
-            self.evaluated = false;
-            self.emitted = false;
-            self.saw_speech = true;
-        } else if self.saw_speech && !self.emitted {
-            self.silence_samples = self.silence_samples.saturating_add(cleaned_samples as u64);
-            if !self.evaluated && self.silence_samples >= Self::EVALUATE_AFTER_SAMPLES {
-                self.evaluated = true;
-                if let Some(decision) = evaluate() {
-                    if decision.complete {
-                        ended = Some((decision.score, self.silence_samples / 16, false));
-                        self.emitted = true;
-                    }
-                }
-            }
-            if !self.emitted && self.silence_samples >= Self::CAP_SAMPLES {
-                ended = Some((0.0, self.silence_samples / 16, true)); // the 2 s cap: score 0, source "smart_turn_cap"
-                self.emitted = true;
-            }
-        }
-        ended
-    }
-
-    pub fn reset(&mut self) {
-        *self = Self::default();
     }
 }
 
@@ -296,7 +265,7 @@ pub struct Sink {
     hp_prev_x: f32,
     hp_prev_y: f32,
     #[cfg(feature = "smart-turn")]
-    turn: TurnTracker,
+    turn: crate::smart_turn::TurnTracker,
     #[cfg(feature = "smart-turn")]
     turn_speech: bool,
     /// Last VAD verdict, so each feed knows the current speech state (the detector itself only reports transitions).
@@ -322,7 +291,7 @@ impl Sink {
             hp_prev_x: 0.0,
             hp_prev_y: 0.0,
             #[cfg(feature = "smart-turn")]
-            turn: TurnTracker::default(),
+            turn: crate::smart_turn::TurnTracker::default(),
             #[cfg(feature = "smart-turn")]
             turn_speech: false,
             #[cfg(feature = "smart-turn")]
@@ -338,6 +307,22 @@ impl Sink {
         self.hp_prev_y = 0.0;
     }
 
+    /// Tell the chain whether the render endpoint is a headphone/headset (detected by the helper from the device name):
+    /// there is no acoustic echo path then, so AEC3 bypasses the frame and the loopback can idle. Sends a caps refresh
+    /// when that changes what is actually processing.
+    pub fn set_headphone_active(&mut self, active: bool) {
+        let before = full_duplex_caps();
+        HEADPHONE_ACTIVE.store(active, Ordering::Relaxed);
+        #[cfg(any(feature = "aec3", feature = "dfn3"))]
+        if let Some(fd) = self.fd.as_mut() {
+            fd.set_headphone_active(active);
+        }
+        if active {
+            far_end().clear();
+        }
+        self.refresh_caps_if_changed(before);
+    }
+
     /// Enable/disable AEC + VAD for this stream. The voice model folder is where `silero_vad.onnx` is looked up. With a
     /// full-duplex feature compiled in, the real AEC3/DFN3 chain replaces the legacy pipeline when it builds; otherwise
     /// (default build, or a build failure) the pure-Rust pipeline stays in charge and the caps stay honest.
@@ -350,8 +335,11 @@ impl Sink {
         self.aec_requested = aec;
         #[cfg(feature = "smart-turn")]
         {
-            self.turn.reset();
+            // A duplex (re)configuration starts a new capture session: only here, on a completed turn, or on the hard cap
+            // is the 8 s Smart Turn ring reset (never on a brief mid-sentence pause).
+            self.turn = crate::smart_turn::TurnTracker::new();
             self.turn_speech = false;
+            crate::smart_turn::set_generation(self.turn.generation());
             crate::smart_turn::shared_reset_turn();
         }
         if !aec && !vad {
@@ -493,20 +481,46 @@ impl Sink {
                 let _ = self.tx.send(Ev::Vad { speech, prob });
             }
         }
-        // Smart Turn: keep the 8 s window of cleaned mic audio and ask the model once per speech→silence turn.
+        // Smart Turn: keep the 8 s window of cleaned mic audio and evaluate asynchronously at the checkpoints. The audio
+        // thread never runs inference: it only snapshots the ring and `try_send`s a bounded job to the worker.
         #[cfg(feature = "smart-turn")]
         {
             self.vad_speech = speech_now;
             crate::smart_turn::shared_push_16k(&cleaned);
-            let started_speaking = speech_now && !self.turn_speech;
-            self.turn_speech = speech_now;
-            if started_speaking {
-                crate::smart_turn::shared_reset_turn();
+            if speech_now && !self.turn_speech {
+                // A new speech segment restarts the checkpoint ladder and invalidates in-flight inference, but the 8 s
+                // ring deliberately survives: a short Bengali/Banglish pause must not wipe the sentence.
+                self.turn.on_speech();
+                crate::smart_turn::set_generation(self.turn.generation());
+                self.turn_speech = true;
+            } else if !speech_now {
+                self.turn_speech = false;
             }
-            if let Some((score, silence_ms, forced)) =
-                self.turn.update(speech_now, cleaned.len(), crate::smart_turn::shared_evaluate)
-            {
-                let _ = self.tx.send(Ev::TurnEnd { score, silence_ms, forced });
+            // The worker (or the forced cap below) already ended this turn: adopt its generation so the audio side never
+            // emits a duplicate turn_end for the same turn.
+            if crate::smart_turn::generation() != self.turn.generation() {
+                self.turn.on_turn_complete();
+                crate::smart_turn::set_generation(self.turn.generation());
+            }
+            if !speech_now {
+                let frame_ms = ((cleaned.len() as u64) * 1000) / 16_000;
+                if let Some((generation, silence_ms, forced)) = self.turn.on_silence_frame(frame_ms) {
+                    if forced {
+                        // The 2 s hard cap is handled right here (no inference needed) and always ends the turn.
+                        let _ = self.tx.send(Ev::TurnEnd { score: 0.0, silence_ms, forced: true });
+                        self.turn.on_turn_complete();
+                        crate::smart_turn::set_generation(self.turn.generation());
+                        crate::smart_turn::shared_reset_turn();
+                    } else {
+                        let job = crate::smart_turn::TurnEvalJob {
+                            generation,
+                            silence_ms,
+                            lang: crate::smart_turn::language(),
+                            pcm_16k: crate::smart_turn::shared_ring_snapshot(),
+                        };
+                        crate::smart_turn::submit_turn_eval(job, self.tx.clone());
+                    }
+                }
             }
         }
         // Same scale as the Mac helper: about -55 dB is silence, -15 dB is loud speech.
@@ -987,8 +1001,10 @@ mod wasapi_loopback {
 
     /// Start genuine render loopback. Returns only once COM/IAudioClient setup has succeeded or failed.
     pub fn start(ev_tx: Sender<Ev>) -> bool {
-        if stop_flag().load(Ordering::Relaxed) || far_end().running.load(Ordering::Relaxed) {
-            return far_end().running.load(Ordering::Relaxed);
+        // A stale STOP from a previous startup timeout must never permanently disable future loopback starts.
+        stop_flag().store(false, Ordering::Relaxed);
+        if far_end().running.load(Ordering::Relaxed) {
+            return true;
         }
         let (tx, rx) = mpsc::channel();
         let handle = thread::spawn(move || capture_thread(tx, ev_tx));
@@ -1000,7 +1016,14 @@ mod wasapi_loopback {
                 false
             }
             Err(_) => {
+                // Timed out: ask the stuck thread to stop, let it wind down, then clear the flag so the next start is
+                // not disabled by this transient failure.
                 stop_flag().store(true, Ordering::Relaxed);
+                if let Some(handle) = THREAD.lock().unwrap().take() {
+                    let _ = handle.join();
+                }
+                far_end().set_running(false);
+                stop_flag().store(false, Ordering::Relaxed);
                 log("WASAPI render loopback timed out");
                 false
             }
@@ -1286,59 +1309,6 @@ mod tests {
         chain.reset();
     }
 
-    /// The turn wiring: evaluate once at 200 ms of post-speech silence, report a complete verdict once, and force the
-    /// 2 s cap with score 0 when the model stays unsure.
-    #[cfg(feature = "smart-turn")]
-    #[test]
-    fn turn_tracker_evaluates_once_and_respects_the_silence_cap() {
-        use crate::smart_turn::{evaluate_turn_completion, TurnLanguage};
-        let mut tracker = TurnTracker::default();
-        let mut calls = 0;
-        tracker.update(true, 160, || {
-            calls += 1;
-            None
-        });
-        assert!(tracker.update(false, 1600, || {
-            calls += 1;
-            None
-        }).is_none(), "100 ms of silence is not enough");
-        assert_eq!(calls, 0, "the model is not asked before 200 ms");
-        let complete = evaluate_turn_completion(0.9, 0, TurnLanguage::English);
-        let ended = tracker.update(false, 1600, || {
-            calls += 1;
-            Some(complete)
-        });
-        assert_eq!(calls, 1, "the model is asked exactly once per turn");
-        let (score, silence_ms, forced) = ended.expect("a complete turn ends");
-        assert!((score - 0.9).abs() < 1e-6);
-        assert_eq!(silence_ms, 200);
-        assert!(!forced);
-        assert!(tracker.update(false, 16_000, || {
-            calls += 1;
-            None
-        }).is_none(), "one turn end per turn");
-        // New turn: an unsure model falls through to the 2 s hard cap (score 0).
-        tracker.update(true, 160, || {
-            calls += 1;
-            None
-        });
-        let mut forced_end: Option<(f32, u64, bool)> = None;
-        for _ in 0..210 {
-            let unsure = evaluate_turn_completion(0.1, 0, TurnLanguage::Bengali);
-            if let Some(decision) = tracker.update(false, 160, || {
-                calls += 1;
-                Some(unsure)
-            }) {
-                forced_end = Some(decision);
-                break;
-            }
-        }
-        let (score, silence_ms, forced) = forced_end.expect("the 2 s cap ends the turn");
-        assert_eq!(score, 0.0);
-        assert!(forced);
-        assert!(silence_ms >= 2000, "the cap reports the real silence: {silence_ms}");
-    }
-
     /// Regression for the shipped runtime bug: a Sink opened with duplex on builds the real AEC3/DFN3 engines, and that
     /// must send a caps refresh (before the fix the engines existed but no truthful audio_caps was ever emitted, so the
     /// sidecar saw aec3/dfn3 false forever).
@@ -1361,6 +1331,7 @@ mod tests {
         assert!(!full_duplex_caps().0 && !full_duplex_caps().1, "tearing the duplex down reports the engines off");
     }
 }
+
 
 
 

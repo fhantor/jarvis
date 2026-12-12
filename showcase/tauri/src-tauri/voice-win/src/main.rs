@@ -77,6 +77,12 @@ pub fn log(s: &str) {
     eprintln!("[voice] {s}");
 }
 
+/// Portable headphone detection for the render endpoint (cpal's friendly device name, no new crates): with headphones
+/// there is no acoustic echo path, so AEC3 is bypassed and the WASAPI loopback can idle.
+fn render_headphones() -> bool {
+    audio::default_output_name().is_some_and(|name| aec::looks_like_headphones(&name))
+}
+
 /// The error the app shows when the microphone can't be used; `reason` picks what Jarvis says.
 fn mic_error(e: &MicError) -> Value {
     json!({ "type": "error", "code": "no_input", "reason": e.reason, "message": e.detail })
@@ -364,6 +370,8 @@ struct Voice {
     /// Last known state of the Silero ONNX model, so caps are re-emitted only on a real change.
     vad_onnx: Option<bool>,
     voice_dir: Option<PathBuf>,
+    /// The render endpoint is a headphone/headset (portable cpal name heuristic): AEC3 is bypassed and loopback idles.
+    headphones: bool,
     /// A PTT hotkey slot is being held: releasing the talk chord must not end its take.
     ptt_held: bool,
     // The Windows key-swallowing hotkey engine; None in unit tests (no keyboard hook needed).
@@ -437,6 +445,7 @@ impl Voice {
             vad_speech: false,
             vad_onnx: None,
             voice_dir: None,
+            headphones: false,
             ptt_held: false,
             hotkeys: None,
             tx,
@@ -840,6 +849,7 @@ impl Voice {
         self.floor = NoiseFloor::default();
         let mut sink = Sink::new(self.buf.clone(), self.tx.clone());
         sink.set_duplex(self.aec_on, self.vad_on, self.voice_dir.as_deref());
+        sink.set_headphone_active(self.headphones); // bypass AEC3 and idle the loopback when the render is headphones
         // The real engines are built inside Sink::set_duplex; re-emit caps right here so the first truthful frame
         // reaches the sidecar even if the Sink's own refresh event is consumed before the event loop is ready.
         self.emit_audio_caps();
@@ -1169,8 +1179,12 @@ impl Voice {
             return;
         }
         self.live_buf.lock().unwrap().clear();
+        // Re-check the render endpoint each capture start (headphones plugged in/out between calls): AEC3 bypass and
+        // loopback idling follow the current device, not just the last duplex command.
+        self.headphones = self.aec_on && render_headphones();
         let mut sink = Sink::new(self.live_buf.clone(), self.tx.clone());
         sink.set_duplex(self.aec_on, self.vad_on, self.voice_dir.as_deref());
+        sink.set_headphone_active(self.headphones);
         sink.set_live_passthrough(true);
         let onnx = sink.has_onnx_vad();
         let started = match &self.test_audio {
@@ -1196,23 +1210,28 @@ impl Voice {
     /// silence (or the app's own playback reference) and every capability is reported honestly. The audio Sink builds
     /// the real AEC3/DFN3 chain itself when its feature is compiled in, so caps are re-emitted only on a real change.
     fn set_duplex(&mut self, aec: bool, vad: bool) {
+        let prev_aec = self.aec_on;
+        let prev_vad = self.vad_on;
         // The sidecar answers every caps line with a duplex command: only report a real change to avoid a loop.
         let was = (self.aec_on, self.vad_on, audio::loopback_active(), self.vad_onnx.unwrap_or(false));
         self.aec_on = aec;
         self.vad_on = vad;
-        // TODO(headphone auto-detection): audio.rs's WASAPI loopback thread does not expose the render endpoint's
-        // friendly name yet, so AecProcessor::set_headphone_active() stays a documented hook (it bypasses AEC and lets
-        // the loopback idle). No new windows-sys features are pulled in just to read the name.
+        // Portable headphone detection from the render-device friendly name: with headphones there is no acoustic echo
+        // path, so the chain bypasses AEC3 and the WASAPI loopback stays idle (caps/loopback keep reporting the truth).
+        self.headphones = aec && render_headphones();
         let vad_onnx_now = if vad { self.probe_vad_onnx() } else { false };
         self.vad_onnx = Some(vad_onnx_now);
-        if aec && !audio::loopback_active() {
+        if aec && !self.headphones && !audio::loopback_active() {
             audio::start_loopback(self.tx.clone());
         }
-        if !aec {
+        if !aec || self.headphones {
             audio::stop_loopback();
             audio::far_end().clear();
         }
-        if self.live_capture {
+        // A language-only duplex command (bn<->en) must not restart capture: that would drop audio and wipe AEC3's
+        // echo convergence. Restart only when the AEC/VAD topology itself changed.
+        let audio_topology_changed = aec != prev_aec || vad != prev_vad;
+        if audio_topology_changed && self.live_capture {
             self.set_live_capture(false);
             self.set_live_capture(true);
         }
@@ -2397,3 +2416,4 @@ mod tests {
         let _ = std::fs::remove_file(wav);
     }
 }
+

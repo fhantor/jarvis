@@ -291,8 +291,15 @@ fn live_line(msg: &Value) -> Option<Value> {
         // sidecar, which owns the echo gate, the VAD badge and emergency abort.
         Some("audio_caps") => Some(json!({
             "type": "audio_caps", "aec": msg.get("aec"), "loopback": msg.get("loopback"), "vad": msg.get("vad"),
+            "vad_onnx": msg.get("vad_onnx"),
             "aec3": msg.get("aec3"), "dfn3": msg.get("dfn3"), "smart_turn": msg.get("smart_turn")
         })),
+        // Helper diagnostics (e.g. a compiled feature whose model could not be built): log them and forward a typed line
+        // instead of dropping them silently; the sidecar can surface or ignore `voice_info` harmlessly.
+        Some("info") => {
+            eprintln!("[voice-info] {msg}");
+            Some(json!({ "type": "voice_info", "msg": msg.get("msg") }))
+        }
         // Phase 1B hybrid VAD: the helper says the user's turn ended (Pipecat Smart Turn / a debounced Silero
         // fallback); the sidecar decides whether to send audioStreamEnd.
         Some("turn_end") => Some(json!({
@@ -476,7 +483,7 @@ mod tests {
         assert_eq!(
             live_line(&json!({ "type": "audio_caps", "aec": true, "loopback": false, "vad": true })),
             Some(json!({
-                "type": "audio_caps", "aec": true, "loopback": false, "vad": true,
+                "type": "audio_caps", "aec": true, "loopback": false, "vad": true, "vad_onnx": null,
                 "aec3": null, "dfn3": null, "smart_turn": null
             }))
         );
@@ -486,10 +493,20 @@ mod tests {
                 "aec3": false, "dfn3": false, "smart_turn": false
             })),
             Some(json!({
-                "type": "audio_caps", "aec": true, "loopback": true, "vad": true,
+                "type": "audio_caps", "aec": true, "loopback": true, "vad": true, "vad_onnx": true,
                 "aec3": false, "dfn3": false, "smart_turn": false
             }))
         );
+    }
+
+    #[test]
+    fn helper_info_lines_are_forwarded_not_dropped() {
+        let forwarded = live_line(&json!({
+            "type": "info", "msg": "dfn3 model could not be built; passthrough active"
+        }))
+        .expect("info is forwarded");
+        assert_eq!(forwarded["type"], "voice_info");
+        assert_eq!(forwarded["msg"], "dfn3 model could not be built; passthrough active");
     }
 
     #[test]

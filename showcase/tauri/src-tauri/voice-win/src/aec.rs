@@ -471,15 +471,27 @@ unsafe impl Send for Aec3Pipeline {}
 
 #[cfg(feature = "aec3")]
 impl Aec3Pipeline {
-    /// Build the standard render+capture linear pipeline at 16 kHz mono, 10 ms frames.
+    /// Build the standard render+capture linear pipeline at 16 kHz mono, 10 ms frames, with the production defaults:
+    /// no extra fixed delay (the loopback reference arrives aligned from `audio::far_end()`; AEC3's own delay estimator
+    /// adapts) and the fullband residual-echo post filter on.
     pub fn new() -> Option<Self> {
+        Self::with_delay(0)
+    }
+
+    /// As [`Aec3Pipeline::new`], with an initial render→capture delay hint in milliseconds. The shipped path uses `0`;
+    /// the convergence test uses the synthetic echo path's delay so the estimator starts in the right neighbourhood.
+    ///
+    /// Scale: `aec3` 0.5.0 takes NORMALIZED `f32` samples in `[-1, 1]`, not PCM16-range floats. Evidence from the crate
+    /// itself: the docs say frames are "interleaved `f32` samples"; `examples/file_to_file.rs` converts WAV integers with
+    /// `sample as f32 / 2^(bits-1)` and clamps to `[-1, 1]`; and internally `audio_util.rs` converts with
+    /// `pcm[i] as f32 / 32768.0` (back to ints with `v * 32768.0`). So the mic/loopback samples are fed unchanged from
+    /// this helper's own `[-1, 1]` stream — multiplying by 32768 here would feed AEC3 a ~90 dB-loud signal.
+    pub fn with_delay(initial_delay_ms: i32) -> Option<Self> {
         use aec3::nodes::audio::AudioFormat;
         let format = AudioFormat::ten_ms(16_000, 1);
-        // The loopback reference is fed aligned from audio::far_end(), so no extra fixed delay is assumed; AEC3's own
-        // delay estimator still adapts.
         let pipeline = aec3::pipelines::linear::builder(format, format)
-            .initial_delay_ms(0)
-            .enable_post_filter(false)
+            .initial_delay_ms(initial_delay_ms)
+            .enable_post_filter(true) // residual echo suppression after AGC2, as in WebRTC's reference chain
             .build()
             .ok()?;
         Some(Self { pipeline, render: vec![0.0; format.sample_count()], capture: vec![0.0; format.sample_count()] })
@@ -631,6 +643,63 @@ mod processor_tests {
                 assert_eq!(frame.len(), FRAME_SAMPLES_16K);
             }
         }
+        pipeline.reset();
+    }
+
+    /// Real convergence test (not just a silence smoke test): synthetic speech-like render + a 32 ms delayed, 0.45-gain
+    /// echo is fed through the production pipeline. After the warmup the residual must be at least 12 dB below the
+    /// captured echo (`after < before * 0.25`), matching the legacy NLMS convergence test.
+    #[cfg(feature = "aec3")]
+    #[test]
+    fn aec3_cancels_a_delayed_echo_path() {
+        const DELAY_SAMPLES: usize = 512; // 32 ms at 16 kHz
+        const ECHO_GAIN: f32 = 0.45;
+        let total = 16_000 * 2 + 8_000; // 2.5 s: enough for the adaptive filter to converge, even in debug builds
+        let render: Vec<f32> = (0..total)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                let envelope = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * 1.3 * t).sin();
+                // A few formant-ish tones plus a deterministic LCG dither so nothing is perfectly periodic.
+                let tones = 0.35 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+                    + 0.25 * (2.0 * std::f32::consts::PI * 430.0 * t).sin()
+                    + 0.12 * (2.0 * std::f32::consts::PI * 1150.0 * t).sin();
+                let n = (i as u32).wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                envelope * tones + 0.01 * ((n >> 16) as f32 / 32_768.0 - 0.5)
+            })
+            .collect();
+        // The render→capture delay is known to the synthetic path, so the test hints AEC3 with it (production keeps 0).
+        let mut pipeline = Aec3Pipeline::with_delay(32).expect("AEC3 pipeline builds");
+        let mut pairs: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+        for frame in 0..total / FRAME_SAMPLES_16K {
+            let start = frame * FRAME_SAMPLES_16K;
+            let render_frame = &render[start..start + FRAME_SAMPLES_16K];
+            let mic: Vec<f32> = (0..FRAME_SAMPLES_16K)
+                .map(|j| {
+                    let idx = start + j;
+                    let echo = if idx >= DELAY_SAMPLES { ECHO_GAIN * render[idx - DELAY_SAMPLES] } else { 0.0 };
+                    echo
+                })
+                .collect();
+            if let Some(cleaned) = pipeline.process(&mic, render_frame) {
+                pairs.push((mic, cleaned));
+            }
+        }
+        assert!(pairs.len() > 150, "AEC3 produced output for most of the 2.5 s: {}", pairs.len());
+        let warm = pairs.len().saturating_sub(120); // skip the first ~0.5 s of convergence, measure the last ~1.2 s
+        let tail = &pairs[warm..];
+        let rms = |frames: &[Vec<f32>]| -> f32 {
+            let sum: f32 = frames.iter().flat_map(|f| f.iter()).map(|v| v * v).sum();
+            let n: usize = frames.iter().map(Vec::len).sum();
+            (sum / n.max(1) as f32).sqrt()
+        };
+        let before = rms(&tail.iter().map(|(mic, _)| mic.clone()).collect::<Vec<_>>());
+        let after = rms(&tail.iter().map(|(_, cleaned)| cleaned.clone()).collect::<Vec<_>>());
+        let reduction_db = 20.0 * (before / after.max(1e-12)).log10();
+        assert!(
+            after < before * 0.25,
+            "AEC3 echo reduction must be >= 12 dB: before {before:.5}, after {after:.5} ({reduction_db:.1} dB)"
+        );
+        eprintln!("aec3 convergence: before {before:.5} after {after:.5} = {reduction_db:.1} dB");
         pipeline.reset();
     }
 
