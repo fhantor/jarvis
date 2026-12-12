@@ -321,7 +321,22 @@ try {
     assert.equal(capsCtx.parseVoiceCaps({}).smartTurn, false, 'smartTurn defaults to false so the debounced fallback stays active');
     assert.equal(capsCtx.parseVoiceCaps({ caps: { smartTurn: true } }).smartTurn, true, 'ready-frame caps object, camelCase');
     assert.match(sidekickSrc, /m\.type === 'voice_ready'\)[\s\S]{0,220}m\.caps[\s\S]{0,140}parseVoiceCaps\(m\.caps\)/, 'voice_ready caps are parsed');
-    assert.match(sidekickSrc, /m\.type === 'turn_end'\)[\s\S]{0,280}liveCall\.turnEnd\?\.\(\{ source: String\(m\.source \|\| 'smart_turn'\), score:/, 'turn_end routes to liveCall.turnEnd with source/score/silenceMs');
+    assert.match(sidekickSrc, /m\.type === 'turn_end'\)[\s\S]{0,900}liveCall\.turnEnd\?\.\(\{ source: String\(m\.source \|\| 'smart_turn'\), score:/, 'turn_end routes to liveCall.turnEnd with source/score/silenceMs');
+    assert.match(sidekickSrc, /logLine\('live_turn_end', \{[\s\S]{0,300}callState: liveCall\.callState/, 'turn_end telemetry is logged without user words');
+
+    // Real-feature path: the helper's advertised real caps ({aec3, dfn3, smartTurn:true}) suppress the 900 ms Silero
+    // fallback entirely — both as a flat audio_caps frame and through the ready-frame `caps` object.
+    for (const caps of [
+      capsCtx.parseVoiceCaps({ aec3: true, dfn3: true, smart_turn: true }),
+      capsCtx.parseVoiceCaps({ caps: { aec3: true, dfn3: true, smartTurn: true } }),
+    ]) {
+      assert.equal(caps.smartTurn, true);
+      sandbox.voiceCaps = caps;
+      vm.runInContext('onVad({ speech: true })', ctx);
+      vm.runInContext('onVad({ speech: false })', ctx);
+      assert.equal(timers.size, 0, 'real smart_turn caps hand end-of-speech to the helper (no fallback timer)');
+      assert.equal(turnEnds.length, 1, 'no extra debounced turn end while Smart Turn is live');
+    }
 
     // (c) Prefetch hardening: sidekick Zod-parses before execute; the module unrefs the debounce and clears on a shift.
     assert.match(sidekickSrc, /tool\.parameters\?\.parse\?\.\(args\) \?\? args/, 'prefetch args are Zod-parsed before execute');
@@ -341,6 +356,7 @@ try {
     const before = streamEnds();
     assert.equal(call.turnEnd({ source: 'smart_turn', score: 0.82, silenceMs: 240 }), true, 'a smart-turn end in an ACTIVE call sends audioStreamEnd');
     await until(() => streamEnds() > before, 1000);
+    assert.equal(streamEnds() - before, 1, 'the smart_turn helper frame sends audioStreamEnd exactly once');
     call.setMuted(true);
     assert.equal(call.turnEnd({ source: 'smart_turn', score: 0.9, silenceMs: 240 }), false, 'a muted mic never ends a turn');
     call.setMuted(false);
@@ -349,12 +365,37 @@ try {
     assert.equal(call.turnEnd({ source: 'smart_turn', score: 0.9, silenceMs: 240 }), false, 'never end a turn while her voice is playing');
     transport.calls[0].server({ serverContent: { turnComplete: true } });
     await wait(30);
+    // The forced-cap variant (source smart_turn_cap, score 0, long silence) is not suppressed: it uses the same guarded
+    // path and fires once the 300 ms debounce window has passed and the call is ACTIVE again.
+    await wait(320);
+    const beforeCap = streamEnds();
+    assert.equal(call.turnEnd({ source: 'smart_turn_cap', score: 0, silenceMs: 2000 }), true, 'a forced-cap Smart Turn end still reaches audioStreamEnd');
+    await until(() => streamEnds() === beforeCap + 1, 1000);
+    // A tool turn (Acting) is never a speaking turn: the guarded turnEnd must refuse.
+    call.setActing(true);
+    assert.equal(call.callState, CALL_STATES.ACTING);
+    assert.equal(call.turnEnd({ source: 'smart_turn', score: 0.9, silenceMs: 240 }), false, 'an Acting call never ends a user turn');
+    call.setActing(false);
     // Soft Sleep: a turn end must not wake the sleeping call by itself.
     assert.equal(call.enterSoftSleep(), true, 'the call can go to Soft Sleep');
     assert.equal(call.callState, CALL_STATES.SOFT_SLEEP);
     assert.equal(call.turnEnd({ source: 'smart_turn', score: 0.9, silenceMs: 240 }), false, 'a sleeping call ignores turn ends (only speech wakes it)');
     call.wake();
     call.hangUp('tap');
+
+    // (e) sendDuplex selects the helper's Bengali (0.70) vs English (0.50) Smart Turn threshold.
+    assert.match(sidekickSrc, /turn_lang: duplexTurnLang\(\)/, 'sendDuplex carries the calibrated turn language');
+    const duplexStart = sidekickSrc.indexOf('const duplexTurnLang =');
+    const duplexEnd = sidekickSrc.indexOf('\n', duplexStart) + 1;
+    assert.ok(duplexStart > 0 && duplexEnd > duplexStart, 'sidekick has the turn-language helper');
+    const duplexCtx = vm.createContext({ config: { speechLang: 'auto' } });
+    vm.runInContext(sidekickSrc.slice(duplexStart, duplexEnd), duplexCtx);
+    const duplexLangNow = () => vm.runInContext('duplexTurnLang()', duplexCtx);
+    assert.equal(duplexLangNow(), 'bn', 'auto defaults to Bengali');
+    duplexCtx.config.speechLang = 'bn-BD';
+    assert.equal(duplexLangNow(), 'bn', 'a Bangla locale chooses the 0.70 threshold');
+    duplexCtx.config.speechLang = 'en-US';
+    assert.equal(duplexLangNow(), 'en', 'an English locale chooses the 0.50 threshold');
   }
   console.log('Phase 1 item 6 (debounced VAD turn end + turnEnd guards): passed');
 } finally {

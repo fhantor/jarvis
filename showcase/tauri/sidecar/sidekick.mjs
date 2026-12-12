@@ -1981,7 +1981,10 @@ const echoGateActive = () => {
   if (voiceCaps.aec == null) return !MAC; // before the helper reports: the old per-platform behaviour
   return !(voiceCaps.aec && voiceCaps.loopback !== false);
 };
-const sendDuplex = () => send({ type: 'voice_cmd', cmd: 'duplex', aec: config.echoGateMode !== 'on', vad: true });
+// The helper's Pipecat Smart Turn thresholds are language-calibrated (Bengali 0.70 vs English 0.50); 'auto' and any
+// non-English language fall back to Bengali, matching Jarvis's default conversation language.
+const duplexTurnLang = () => (/^en\b/i.test(String(config.speechLang ?? '').trim()) ? 'en' : 'bn');
+const sendDuplex = () => send({ type: 'voice_cmd', cmd: 'duplex', aec: config.echoGateMode !== 'on', vad: true, turn_lang: duplexTurnLang() });
 const sendHotkeys = () => send({ type: 'voice_cmd', cmd: 'hotkeys', slots: hotkeys() });
 async function syncFrontContext() {
   try {
@@ -4335,6 +4338,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // The helper does not forward end-of-speech today (the hybrid VAD signal comes from onVad); when it starts to, route
   // it through the same debounced turnEnd so Gemini answers immediately instead of waiting out its own silence timer.
   else if (m.type === 'turn_end') {
+    // Telemetry only (never any user words): which end-of-speech signal arrived, the local model's confidence, and how
+    // long the silence was. A forced-cap (`smart_turn_cap`, score 0) is still routed through the same turnEnd guards.
+    logLine('live_turn_end', {
+      source: String(m.source || ''),
+      score: typeof m.score === 'number' ? Number(m.score.toFixed(3)) : null,
+      silenceMs: Number(m.silenceMs) || 0,
+      callState: liveCall.callState,
+    });
     try { liveCall.turnEnd?.({ source: String(m.source || 'smart_turn'), score: typeof m.score === 'number' ? m.score : null, silenceMs: Number(m.silenceMs) || 0 }); } catch {}
   }
   else if (m.type === 'hotkey') onHotkey(m);

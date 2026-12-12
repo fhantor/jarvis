@@ -439,43 +439,109 @@ mod tests {
 }
 
 // --------------------------------------------------------------------------------------------------------------
-// Phase 1B capability layer: which echo-cancellation mode a call reports, plus headphone detection. The shipped
-// cancellation is still the pure-Rust pipeline above (no AEC3 crate is added: none is cross-platform/useful here).
+// Phase 1B full-duplex echo cancellation: the real AEC3 path (feature `aec3`) with the pure-Rust pipeline above as
+// the always-on fallback, plus the headphone heuristic and the capability/mode layer.
 // --------------------------------------------------------------------------------------------------------------
 
 /// One 10 ms frame at 16 kHz, the unit the full-duplex audio path works in.
-#[allow(dead_code)] // scaffolding: the full-duplex capture loop reads it once the AEC3 path lands
 pub const FRAME_SAMPLES_16K: usize = 160;
 
-/// The echo-cancellation signal path a call asked for. `Aec3` is a capability flag, not a linked crate.
+/// The echo-cancellation signal path a call asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AecMode {
     Aec3,
     EchoGate,
 }
 
-/// Chooses the echo-cancellation mode for one call and passes 10 ms mic frames through. This is the thin capability
-/// layer the audio-caps line is built from; the actual filtering happens in [`DspPipeline`].
-#[allow(dead_code)] // scaffolding: the caps line and the future AEC3 signal path read this
+/// Real AEC3 (pure-Rust WebRTC AEC3 port) for the 16 kHz mono full-duplex stream: a 10 ms render frame in, a 10 ms
+/// capture frame out. Only compiled with the `aec3` feature; construction failure (or a short frame) makes the caller
+/// fall back to the legacy echo gate, so a machine that cannot run it never loses audio.
+#[cfg(feature = "aec3")]
+pub struct Aec3Pipeline {
+    pipeline: aec3::pipelines::linear::LinearPipeline,
+    render: Vec<f32>,
+    capture: Vec<f32>,
+}
+
+// Safety: the graph runtime is built on the control thread and then owned by exactly one thread at a time (the audio
+// capture thread); it is never shared or cloned across threads, and its internal Rc/RefCell state is single-threaded
+// by construction. `Send` is what lets the owning Sink move to the capture thread.
+#[cfg(feature = "aec3")]
+unsafe impl Send for Aec3Pipeline {}
+
+#[cfg(feature = "aec3")]
+impl Aec3Pipeline {
+    /// Build the standard render+capture linear pipeline at 16 kHz mono, 10 ms frames.
+    pub fn new() -> Option<Self> {
+        use aec3::nodes::audio::AudioFormat;
+        let format = AudioFormat::ten_ms(16_000, 1);
+        // The loopback reference is fed aligned from audio::far_end(), so no extra fixed delay is assumed; AEC3's own
+        // delay estimator still adapts.
+        let pipeline = aec3::pipelines::linear::builder(format, format)
+            .initial_delay_ms(0)
+            .enable_post_filter(false)
+            .build()
+            .ok()?;
+        Some(Self { pipeline, render: vec![0.0; format.sample_count()], capture: vec![0.0; format.sample_count()] })
+    }
+
+    /// Cancel the echo in one 10 ms frame. `None` when the frame is short or AEC3 has not produced output yet.
+    pub fn process(&mut self, mic: &[f32], render_ref: &[f32]) -> Option<Vec<f32>> {
+        let n = FRAME_SAMPLES_16K;
+        if mic.len() < n {
+            return None;
+        }
+        self.render.fill(0.0);
+        let r = render_ref.len().min(n);
+        self.render[..r].copy_from_slice(&render_ref[..r]);
+        self.pipeline.handle_render_frame(&self.render).ok()?;
+        self.capture.fill(0.0);
+        match self.pipeline.process_capture_frame(&mic[..n], &mut self.capture) {
+            Ok(true) => Some(self.capture.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let _ = self.pipeline.reset_aec3();
+    }
+}
+
+/// Chooses the echo-cancellation mode for one call and processes its 10 ms frames. The shipped legacy pipeline stays
+/// available: AEC3 runs only when the feature is compiled in AND the pipeline built.
 pub struct AecProcessor {
     mode: AecMode,
     headphone_active: bool,
+    #[cfg(feature = "aec3")]
+    aec3: Option<Aec3Pipeline>,
 }
 
-#[allow(dead_code)]
 impl AecProcessor {
-    /// AEC3 only when the `aec3` feature is compiled in AND the call asked for it; every other build/call falls back
-    /// to the echo gate (the pre-Phase-1B behaviour), so a default build can never change its signal path.
+    /// AEC3 only when the `aec3` feature is compiled in AND its pipeline built; every other build/call falls back to
+    /// the echo gate (the legacy path), so a machine that cannot build AEC3 never changes its signal path.
     pub fn new(prefer_aec3: bool) -> Self {
-        let mode = if cfg!(feature = "aec3") && prefer_aec3 { AecMode::Aec3 } else { AecMode::EchoGate };
-        Self { mode, headphone_active: false }
+        #[cfg(feature = "aec3")]
+        let aec3 = prefer_aec3.then(Aec3Pipeline::new).flatten();
+        #[cfg(not(feature = "aec3"))]
+        let _ = prefer_aec3;
+        #[cfg(feature = "aec3")]
+        let mode = if aec3.is_some() { AecMode::Aec3 } else { AecMode::EchoGate };
+        #[cfg(not(feature = "aec3"))]
+        let mode = AecMode::EchoGate;
+        Self {
+            mode,
+            headphone_active: false,
+            #[cfg(feature = "aec3")]
+            aec3,
+        }
     }
 
     pub fn mode(&self) -> AecMode {
         self.mode
     }
 
-    /// Headphones mean there is no acoustic echo path to cancel: loopback can idle and the mic is passed through raw.
+    /// Headphones mean there is no acoustic echo path to cancel: the mic is passed through raw and the caller can let
+    /// the loopback idle.
     pub fn set_headphone_active(&mut self, active: bool) {
         self.headphone_active = active;
     }
@@ -484,23 +550,37 @@ impl AecProcessor {
         self.headphone_active
     }
 
-    /// One frame in, one out. With headphones, in EchoGate mode, or when the far-end reference is shorter than the mic
-    /// frame there is nothing trustworthy to subtract, so the mic is copied through unchanged.
-    pub fn process_frame(&self, render_ref: &[f32], mic_in: &[f32], out: &mut [f32]) {
+    /// One 10 ms frame in, one out. With headphones, in EchoGate mode, or when AEC3 has not produced output yet the
+    /// mic is copied through unchanged.
+    pub fn process_frame(&mut self, render_ref: &[f32], mic_in: &[f32], out: &mut [f32]) {
         let n = mic_in.len().min(out.len());
         if self.headphone_active || self.mode == AecMode::EchoGate || render_ref.len() < n {
             out[..n].copy_from_slice(&mic_in[..n]);
             return;
         }
-        // AEC3 crate hook lives here. No AEC3 crate is linked (none is cross-platform/useful here): the shipped echo
-        // cancellation remains the pure-Rust DspPipeline in this module, so this path still passes the frame through.
+        #[cfg(feature = "aec3")]
+        {
+            if let Some(pipeline) = self.aec3.as_mut() {
+                if let Some(cleaned) = pipeline.process(mic_in, render_ref) {
+                    let n = cleaned.len().min(out.len());
+                    out[..n].copy_from_slice(&cleaned[..n]);
+                    return;
+                }
+            }
+        }
         out[..n].copy_from_slice(&mic_in[..n]);
+    }
+
+    pub fn reset(&mut self) {
+        #[cfg(feature = "aec3")]
+        if let Some(pipeline) = self.aec3.as_mut() {
+            pipeline.reset();
+        }
     }
 }
 
 /// Case-insensitive speaker-name heuristic: with these on, the loopback reference is an echo of nothing and AEC can
 /// idle. Deliberately simple: no device enumeration is added for this (that would need more platform code).
-#[allow(dead_code)] // headphone auto-detection hook (see set_duplex's TODO)
 pub fn looks_like_headphones(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     ["headphone", "headset", "airpods", "buds"].iter().any(|word| n.contains(word))
@@ -512,7 +592,7 @@ mod processor_tests {
 
     #[test]
     fn aec_processor_without_preferring_aec3_falls_back_to_echo_gate_and_passes_frames_through() {
-        let processor = AecProcessor::new(false);
+        let mut processor = AecProcessor::new(false);
         assert_eq!(processor.mode(), AecMode::EchoGate, "no preference always falls back to the echo gate");
         let mic: Vec<f32> = (0..FRAME_SAMPLES_16K).map(|i| (i as f32 * 0.01).sin() * 0.4).collect();
         let render: Vec<f32> = (0..FRAME_SAMPLES_16K).map(|i| (i as f32 * 0.02).cos() * 0.5).collect();
@@ -526,15 +606,32 @@ mod processor_tests {
     }
 
     #[test]
-    fn aec3_mode_needs_the_feature_and_never_changes_the_frame() {
-        let processor = AecProcessor::new(true);
+    fn aec3_mode_needs_the_feature() {
+        let mut processor = AecProcessor::new(true);
         let expected = if cfg!(feature = "aec3") { AecMode::Aec3 } else { AecMode::EchoGate };
         assert_eq!(processor.mode(), expected);
         let mic = vec![0.25f32; FRAME_SAMPLES_16K];
         let render = vec![0.5f32; FRAME_SAMPLES_16K];
         let mut out = vec![0.0; FRAME_SAMPLES_16K];
         processor.process_frame(&render, &mic, &mut out);
-        assert_eq!(out, mic, "a capability build still passes the frame through (no AEC3 crate is linked)");
+        assert!(out.iter().all(|v| v.is_finite()), "frame stays finite");
+        #[cfg(feature = "aec3")]
+        assert_ne!(out, mic, "the real AEC3 path processes the frame, it is not a plain passthrough");
+    }
+
+    /// Feature smoke test: the real AEC3 pipeline builds and stays finite over ten frames of silence.
+    #[cfg(feature = "aec3")]
+    #[test]
+    fn aec3_pipeline_builds_and_processes_ten_silent_frames() {
+        let mut pipeline = Aec3Pipeline::new().expect("AEC3 pipeline builds with the aec3 feature");
+        for _ in 0..10 {
+            let out = pipeline.process(&[0.0; FRAME_SAMPLES_16K], &[0.0; FRAME_SAMPLES_16K]);
+            if let Some(frame) = out {
+                assert!(frame.iter().all(|v| v.is_finite()), "AEC3 silence output is finite");
+                assert_eq!(frame.len(), FRAME_SAMPLES_16K);
+            }
+        }
+        pipeline.reset();
     }
 
     #[test]

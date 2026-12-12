@@ -12,9 +12,13 @@ publish = false
 parakeet-rs = "=0.4.3"
 serde_json = "=1.0.154"
 hound = "=3.5.1"
-# Optional ONNX Runtime for the feature-gated DeepFilterNet3 / Smart Turn models. It is already in Cargo.lock through
-# parakeet-rs at exactly this version, so enabling a feature needs no new crate download; a plain build never compiles it.
-ort = { version = "=2.0.0-rc.15", optional = true }
+# Phase 1B full-duplex audio: every one is optional and only compiled when its feature is on, so a plain build never
+# pays for them. AEC3 is a pure-Rust port of WebRTC AEC3 (no C toolchain); DeepFilterNet3 ships its model embedded;
+# Smart Turn v3.2 is a pure-Rust Candle implementation whose official ONNX weights download to the HuggingFace cache.
+aec3 = { version = "=0.5.0", optional = true }
+deep-filter-rt = { version = "=0.2.0", optional = true }
+ndarray = { version = "0.17", optional = true }
+voice-vad = { version = "=0.1.0", optional = true }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 cpal = "=0.18.2"
@@ -27,19 +31,18 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Grap
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "=0.13.2"
 
-# Optional full-duplex audio (Phase 1B). Default builds and build.sh/CI NEVER enable these, so a plain `cargo test` /
-# `cargo build` keeps the shipped pure-Rust AEC/NS/AGC pipeline and needs no native extras.
-#   aec3       capability flag: prefer the AEC3 signal path. No AEC3 crate is added (none is cross-platform/useful
-#              here): the real echo cancellation that ships is the pure-Rust NLMS pipeline in src/aec.rs.
-#   dfn3       DeepFilterNet3 ONNX denoising through the ONNX Runtime parakeet-rs already uses (`ort`).
-#   smart-turn Pipecat Smart Turn v3.2 INT8 ONNX through the same `ort`; inference is not integrated yet, so this is
-#              scaffolding and is never advertised as available to the sidecar.
+# Optional full-duplex audio (Phase 1B). Default builds leave them off, so a plain `cargo test` / `cargo build` keeps
+# the shipped pure-Rust AEC/NS/AGC pipeline and needs no native extras. build.sh turns `full-duplex` on for the Windows
+# voice helper (JARVIS_FULL_DUPLEX=0 opts out); Linux and CI stay on the default feature set.
+#   aec3       real AEC3 (pure-Rust port of WebRTC AEC3) in front of the mic stream
+#   dfn3       DeepFilterNet3 denoising (embedded model, pure Rust/tract)
+#   smart-turn Pipecat Smart Turn v3.2 end-of-turn detection (pure-Rust Candle + HF-cached ONNX weights)
 #   e2e        the wake word end to end on a spoken recording (needs the speech model), only on request.
 [features]
 default = []
-aec3 = []
-dfn3 = ["dep:ort"]
-smart-turn = ["dep:ort"]
+aec3 = ["dep:aec3"]
+dfn3 = ["dep:deep-filter-rt", "dep:ndarray"]
+smart-turn = ["dep:voice-vad"]
 full-duplex = ["aec3", "dfn3", "smart-turn"]
 e2e = []
 

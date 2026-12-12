@@ -23,8 +23,15 @@ case "$TRIPLE" in
     mkdir -p src-tauri/vcruntime
     sys32="$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32"
     for dll in msvcp140.dll msvcp140_1.dll vcruntime140.dll vcruntime140_1.dll; do cp "$sys32/$dll" src-tauri/vcruntime/; done
+    # The voice helper is built with the full-duplex audio features (AEC3 + DeepFilterNet3 + Smart Turn) on Windows:
+    # this is the only place the optional features are enabled. JARVIS_FULL_DUPLEX=0 builds the legacy pure-Rust
+    # pipeline instead. The hands helper never takes these features.
+    voice_features=""
+    if [ "${JARVIS_FULL_DUPLEX:-1}" != "0" ]; then voice_features="--features full-duplex"; fi
     for h in voice hands; do
-      cargo build --release --locked --manifest-path "src-tauri/$h-win/Cargo.toml" --target "$TRIPLE"
+      features=""; [ "$h" = "voice" ] && features="$voice_features"
+      # shellcheck disable=SC2086 # features is a deliberately split flag list, empty for hands
+      cargo build --release --locked --manifest-path "src-tauri/$h-win/Cargo.toml" --target "$TRIPLE" $features
       cp "src-tauri/$h-win/target/$TRIPLE/release/jarvis-$h.exe" "src-tauri/binaries/jarvis-$h-$TRIPLE.exe"
     done ;;
   *-linux-*)

@@ -98,6 +98,12 @@ pub enum Ev {
     LoopbackStopped,
     /// A VAD state transition from the mic stream.
     Vad { speech: bool, prob: f64 },
+    /// Smart Turn's end-of-turn verdict from the full-duplex chain (already past its 200 ms debounce and 2 s cap).
+    TurnEnd { score: f32, silence_ms: u64, forced: bool },
+    /// A full-duplex engine loaded in the background: re-emit caps so the sidecar sees the new truth.
+    CapsRefresh,
+    /// A one-time startup note for the app log (a compiled feature whose model could not be built, etc.).
+    Info(String),
     /// A registered global hotkey fired; `slot` is the slot name the sidecar expects.
     Hotkey { slot: Slot, pressed: bool },
     /// Explicit global abort (also emitted as a hotkey line by `hotkey_events`).
@@ -358,11 +364,6 @@ struct Voice {
     /// Last known state of the Silero ONNX model, so caps are re-emitted only on a real change.
     vad_onnx: Option<bool>,
     voice_dir: Option<PathBuf>,
-    /// Phase 1B capability layer: the echo-cancellation mode reported to the sidecar (the shipped filter stays pure
-    /// Rust in aec.rs) and the optional ONNX engines, created once the `--model` folder is known.
-    aec_proc: aec::AecProcessor,
-    denoiser: Option<denoise::Denoiser>,
-    smart_turn: Option<smart_turn::SmartTurnEngine>,
     /// A PTT hotkey slot is being held: releasing the talk chord must not end its take.
     ptt_held: bool,
     // The Windows key-swallowing hotkey engine; None in unit tests (no keyboard hook needed).
@@ -436,9 +437,6 @@ impl Voice {
             vad_speech: false,
             vad_onnx: None,
             voice_dir: None,
-            aec_proc: aec::AecProcessor::new(false),
-            denoiser: None,
-            smart_turn: None,
             ptt_held: false,
             hotkeys: None,
             tx,
@@ -812,15 +810,14 @@ impl Voice {
         }
     }
 
-    /// What the full-duplex pipeline can truthfully do right now. `aec3` is capability-only (the shipped cancellation is
-    /// still the pure-Rust pipeline); `dfn3` needs its feature and its weights; `smart_turn` stays false until ONNX
-    /// inference is integrated (see smart_turn.rs), so the sidecar keeps its safe debounced Silero fallback.
+    /// What the full-duplex pipeline can truthfully do right now: the real AEC3/DFN3 chain reports its engines, and
+    /// Smart Turn flips true only after its background load installed a working model. With the features off (default
+    /// builds, CI, Linux) all three stay false and the legacy pipeline runs.
     fn audio_capabilities(&self) -> (bool, bool, bool) {
-        let aec3 = cfg!(feature = "aec3") && self.aec_on;
-        let dfn3 = cfg!(feature = "dfn3") && self.denoiser.as_ref().is_some_and(|d| d.is_available());
-        let smart_turn = smart_turn::INFERENCE_INTEGRATED
-            && cfg!(feature = "smart-turn")
-            && self.smart_turn.as_ref().is_some_and(|e| e.is_available());
+        let (aec3_engine, dfn3_engine, smart_turn_engine) = audio::full_duplex_caps();
+        let aec3 = cfg!(feature = "aec3") && self.aec_on && aec3_engine;
+        let dfn3 = cfg!(feature = "dfn3") && (self.aec_on || self.vad_on) && dfn3_engine;
+        let smart_turn = cfg!(feature = "smart-turn") && smart_turn::INFERENCE_INTEGRATED && smart_turn_engine;
         (aec3, dfn3, smart_turn)
     }
 
@@ -836,20 +833,6 @@ impl Voice {
             dfn3,
             smart_turn,
         });
-    }
-
-    /// Hybrid VAD: where the helper would emit its Smart Turn verdict once ONNX inference lands (the exact event shape
-    /// is documented in the `Ev::Vad` arm). Deliberately a no-op today: the engine never advertises `smartTurn` before
-    /// `INFERENCE_INTEGRATED`, so the sidecar keeps its safe debounced Silero fallback instead of waiting on it.
-    #[allow(dead_code)]
-    fn maybe_emit_turn_end(&mut self, _vad_prob: f64) {
-        let available = self.smart_turn.as_ref().is_some_and(|engine| engine.is_available());
-        if !smart_turn::INFERENCE_INTEGRATED || !available {
-            return;
-        }
-        // When inference lands: score the last `SMART_TURN_WINDOW_SAMPLES` of PCM, then
-        // `evaluate_turn_completion(score, silence_ms, engine.language())` and, when complete,
-        // `emit(json!({ "type": "turn_end", "source": "smart_turn", "score": score, "silenceMs": silence_ms }));`
     }
 
     fn open_audio(&mut self) -> Result<(), MicError> {
@@ -1207,18 +1190,16 @@ impl Voice {
     }
 
     /// Enable/disable full-duplex DSP. WASAPI loopback is best-effort: if it can't be opened the AEC runs on
-    /// silence (or the app's own playback reference) and every capability is reported honestly.
+    /// silence (or the app's own playback reference) and every capability is reported honestly. The audio Sink builds
+    /// the real AEC3/DFN3 chain itself when its feature is compiled in, so caps are re-emitted only on a real change.
     fn set_duplex(&mut self, aec: bool, vad: bool) {
         // The sidecar answers every caps line with a duplex command: only report a real change to avoid a loop.
         let was = (self.aec_on, self.vad_on, audio::loopback_active(), self.vad_onnx.unwrap_or(false));
         self.aec_on = aec;
         self.vad_on = vad;
-        // The capability layer follows the request: Aec3 only when the `aec3` feature is compiled in, else EchoGate.
         // TODO(headphone auto-detection): audio.rs's WASAPI loopback thread does not expose the render endpoint's
-        // friendly name yet, so this stays a documented hook. Once it does, call
-        // `self.aec_proc.set_headphone_active(aec::looks_like_headphones(&name))` here and the loopback can idle with
-        // the mic passed through raw (no new windows-sys features are added just to read the name).
-        self.aec_proc = aec::AecProcessor::new(aec);
+        // friendly name yet, so AecProcessor::set_headphone_active() stays a documented hook (it bypasses AEC and lets
+        // the loopback idle). No new windows-sys features are pulled in just to read the name.
         let vad_onnx_now = if vad { self.probe_vad_onnx() } else { false };
         self.vad_onnx = Some(vad_onnx_now);
         if aec && !audio::loopback_active() {
@@ -1477,10 +1458,14 @@ impl Voice {
                         log("global hotkeys reconfigured");
                     }
                 }
-                // Full duplex: AEC with loopback reference and VAD on the mic stream.
+                // Full duplex: AEC with loopback reference and VAD on the mic stream. An optional `turn_lang` ("en" or
+                // "bn") picks the Smart Turn threshold: Bengali 0.70 is the default, English 0.50.
                 Some("duplex") => {
                     let aec = msg.get("aec").and_then(Value::as_bool).unwrap_or(self.aec_on);
                     let vad = msg.get("vad").and_then(Value::as_bool).unwrap_or(self.vad_on);
+                    if let Some(lang) = msg.get("turn_lang").and_then(Value::as_str) {
+                        smart_turn::set_language(smart_turn::TurnLanguage::from_setting(lang));
+                    }
                     log(&format!("duplex: aec {}, vad {}", if aec { "on" } else { "off" }, if vad { "on" } else { "off" }));
                     self.set_duplex(aec, vad);
                 }
@@ -1525,15 +1510,17 @@ impl Voice {
             Ev::Vad { speech, prob } => {
                 self.vad_speech = speech;
                 emit(json!({ "type": "vad", "speech": speech, "prob": (prob * 1000.0).round() / 1000.0 }));
-                // Future hybrid VAD (Phase 1B): after post-speech silence the helper would slice the last
-                // `SMART_TURN_WINDOW_SAMPLES` (8 s) of 16 kHz PCM, run Pipecat Smart Turn v3.2 INT8 ONNX, and emit
-                // exactly this line when the turn is complete (Bengali 0.70 / English 0.50 / 2 s hard cap):
-                //   {"type":"turn_end","source":"smart_turn","score":<f32>,"silenceMs":<u64>}
-                // Nothing is emitted today: Smart Turn inference is not integrated (smart_turn::INFERENCE_INTEGRATED
-                // is false), so the caps line advertises smartTurn=false and the sidecar keeps its debounced Silero
-                // fallback (`source:"silero_vad_debounced"`).
-                self.maybe_emit_turn_end(prob);
             }
+            // The full-duplex chain decided the user's turn ended: the exact line the sidecar expects. The 2 s silence
+            // cap reports itself as `smart_turn_cap` with score 0, so the sidecar can tell it apart from a model verdict.
+            Ev::TurnEnd { score, silence_ms, forced } => {
+                let source = if forced { "smart_turn_cap" } else { "smart_turn" };
+                emit(json!({
+                    "type": "turn_end", "source": source, "score": score, "silenceMs": silence_ms
+                }));
+            }
+            Ev::CapsRefresh => self.emit_audio_caps(),
+            Ev::Info(msg) => emit(json!({ "type": "info", "msg": msg })),
             Ev::Hotkey { slot, pressed } => {
                 for msg in hotkey_events(slot.as_str(), pressed) {
                     emit(msg);
@@ -1608,19 +1595,24 @@ fn main() {
     };
     let mut voice = Voice::new(engine, arg(&args, "--test-audio").map(PathBuf::from), tx.clone());
     voice.voice_dir = model.clone();
-    // Phase 1B: the optional ONNX engines exist once the model folder is known. Default builds keep both unavailable
-    // and change nothing; a `dfn3` build whose weights are missing says so exactly once, here at startup.
-    if let Some(dir) = &model {
-        voice.denoiser = Some(denoise::Denoiser::load(&dir.join(denoise::DFN3_MODEL_FILE)));
-        // No user language reaches the helper yet: Smart Turn scaffolding defaults to English; the Bengali-calibrated
-        // threshold lives in evaluate_turn_completion (smart_turn.rs) for when inference and the language wiring land.
-        voice.smart_turn = Some(smart_turn::SmartTurnEngine::load(
-            &dir.join(smart_turn::SMART_TURN_MODEL_FILE),
-            smart_turn::TurnLanguage::English,
-        ));
-        if cfg!(feature = "dfn3") && !voice.denoiser.as_ref().is_some_and(|d| d.is_available()) {
-            emit(json!({ "type": "info", "msg": denoise::DFN3_MISSING_MSG }));
-        }
+    // Phase 1B: the real full-duplex engines are built by the audio Sink when a duplex is requested (no behaviour
+    // change in a default build). Smart Turn's 32 MB official weights download and load can block for a long time on a
+    // cold HuggingFace cache, so it loads in a BACKGROUND thread: caps say smartTurn=false until it is installed, then
+    // one refreshed caps event tells the sidecar. JARVIS_TURN_LANG=en selects the English 0.50 threshold.
+    smart_turn::set_language(smart_turn::language_from_env());
+    #[cfg(feature = "smart-turn")]
+    {
+        let models = model.clone().unwrap_or_default();
+        let smart_tx = tx.clone();
+        thread::spawn(move || {
+            let engine = smart_turn::SmartTurnEngine::load(&models, smart_turn::language());
+            if smart_turn::install_shared(engine) {
+                log("smart-turn: v3.2 weights ready");
+                let _ = smart_tx.send(Ev::CapsRefresh);
+            } else {
+                log("smart-turn: weights unavailable; debounced Silero fallback stays in charge");
+            }
+        });
     }
     // The hook thread is not allowed to write JSON itself; a tiny bridge feeds its events into the same loop as
     // commands and audio, so an abort is handled on the next wake-up (16 ms) rather than after a whole tick.
@@ -1811,6 +1803,9 @@ mod tests {
 
     #[test]
     fn duplex_command_enables_dsp_and_reports_capabilities() {
+        // The duplex command starts/stops the real loopback and clears the global far-end ring: share the audio tests'
+        // guard so a parallel test never sees its loopback flag flip underneath it.
+        let _guard = crate::audio::GLOBAL_FAR_END.lock().unwrap();
         let (tx, rx) = mpsc::channel();
         let mut v = Voice::new(None, None, tx);
         v.handle(Ev::Cmd(json!({ "cmd": "duplex", "aec": true, "vad": true })));
@@ -1825,6 +1820,8 @@ mod tests {
 
     #[test]
     fn loopback_stopped_event_re_emits_audio_caps_with_loopback_false() {
+        // Shares the audio tests' guard: `loopback_active()` reads the process-global far-end running flag.
+        let _guard = crate::audio::GLOBAL_FAR_END.lock().unwrap();
         let (tx, rx) = mpsc::channel();
         let mut v = Voice::new(None, None, tx);
         v.aec_on = true;

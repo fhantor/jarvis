@@ -132,6 +132,147 @@ pub fn loopback_active() -> bool {
 }
 
 /// Where captured audio goes: the take buffer (16 kHz mono), level events, and the full-duplex DSP chain.
+
+// --------------------------------------------------------------------------------------------------------------
+// Phase 1B full-duplex chain (feature-gated). The legacy pure-Rust DSP above stays the always-on fallback: the real
+// chain only exists (and is only reported as active) when its feature is compiled in and its engine built.
+// --------------------------------------------------------------------------------------------------------------
+
+static AEC3_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DFN3_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// One-time notice when the `dfn3` feature is compiled in but the embedded model cannot be built.
+#[cfg(feature = "dfn3")]
+static DFN3_NOTICE: AtomicBool = AtomicBool::new(false);
+
+/// What the running full-duplex chain can truthfully do: (aec3, dfn3, smart_turn). Smart Turn is advertised only after
+/// its background load installed a working engine (see smart_turn::shared_available).
+pub fn full_duplex_caps() -> (bool, bool, bool) {
+    (AEC3_ACTIVE.load(Ordering::Relaxed), DFN3_ACTIVE.load(Ordering::Relaxed), crate::smart_turn::shared_available())
+}
+
+/// AEC3 (16 kHz) followed by DeepFilterNet3, fed 10 ms frames and returning cleaned 16 kHz audio. Only built when at
+/// least one of the two features is on and at least one engine is actually active; otherwise the legacy pipeline runs.
+#[cfg(any(feature = "aec3", feature = "dfn3"))]
+struct FdChain {
+    aec: crate::aec::AecProcessor,
+    denoise: crate::denoise::Denoiser,
+    in_buf: Vec<f32>,
+    out_q: VecDeque<f32>,
+}
+
+#[cfg(any(feature = "aec3", feature = "dfn3"))]
+impl FdChain {
+    fn new(aec_on: bool, model_dir: Option<&Path>, tx: &Sender<Ev>) -> Option<Self> {
+        let aec = crate::aec::AecProcessor::new(aec_on);
+        let denoise = crate::denoise::Denoiser::load(model_dir.unwrap_or_else(|| Path::new("")));
+        let aec3 = cfg!(feature = "aec3") && aec.mode() == crate::aec::AecMode::Aec3;
+        let dfn3 = cfg!(feature = "dfn3") && denoise.is_available();
+        if !aec3 && !dfn3 {
+            return None;
+        }
+        AEC3_ACTIVE.store(aec3, Ordering::Relaxed);
+        DFN3_ACTIVE.store(dfn3, Ordering::Relaxed);
+        #[cfg(feature = "dfn3")]
+        if !dfn3 && !DFN3_NOTICE.swap(true, Ordering::Relaxed) {
+            // The feature is compiled in but its embedded model did not build: say it once (main turns this into the
+            // documented {"type":"info","msg":...} line), then fall back to passthrough.
+            let _ = tx.send(Ev::Info(crate::denoise::DFN3_UNAVAILABLE_MSG.to_string()));
+        }
+        #[cfg(not(feature = "dfn3"))]
+        let _ = tx;
+        Some(Self { aec, denoise, in_buf: Vec::new(), out_q: VecDeque::new() })
+    }
+
+    fn has_aec(&self) -> bool {
+        self.aec.mode() == crate::aec::AecMode::Aec3
+    }
+
+    /// 10 ms frames in order: AEC3 (render = the aligned loopback reference) then DFN3. Output is queued so every call
+    /// returns cleaned samples for the input it consumed once the models have warmed up.
+    fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        self.in_buf.extend_from_slice(input);
+        let frame_len = crate::aec::FRAME_SAMPLES_16K;
+        while self.in_buf.len() >= frame_len {
+            let frame: Vec<f32> = self.in_buf.drain(..frame_len).collect();
+            let render = if self.has_aec() {
+                far_end().take_aligned(frame_len, FarEnd::MAX_LAG)
+            } else {
+                Vec::new()
+            };
+            let mut cleaned = vec![0.0; frame_len];
+            self.aec.process_frame(&render, &frame, &mut cleaned);
+            for sample in self.denoise.process(&cleaned) {
+                self.out_q.push_back(sample);
+            }
+        }
+        let want = input.len().min(self.out_q.len());
+        self.out_q.drain(..want).collect()
+    }
+
+    fn reset(&mut self) {
+        self.in_buf.clear();
+        self.out_q.clear();
+        self.aec.reset();
+        self.denoise.reset();
+    }
+}
+
+/// Speech→silence turn tracker for Smart Turn: after 200 ms of post-speech silence ask the engine once; if it says the
+/// turn is complete (or the 2 s cap is reached) report it once for this turn. Pure and injectable, so the wiring is
+/// testable without the model.
+#[cfg(feature = "smart-turn")]
+#[derive(Default)]
+pub struct TurnTracker {
+    saw_speech: bool,
+    silence_samples: u64,
+    evaluated: bool,
+    emitted: bool,
+}
+
+#[cfg(feature = "smart-turn")]
+impl TurnTracker {
+    const EVALUATE_AFTER_SAMPLES: u64 = 16 * 200; // 200 ms
+    const CAP_SAMPLES: u64 = 16 * crate::smart_turn::TURN_COMPLETION_MAX_SILENCE_MS;
+
+    /// Feed the current VAD speech state and the number of cleaned samples just produced. `evaluate` is called at most
+    /// once per turn (at 200 ms of silence). Returns (score, silence_ms, forced_by_cap) when a turn end should be sent.
+    pub fn update(
+        &mut self,
+        speech: bool,
+        cleaned_samples: usize,
+        mut evaluate: impl FnMut() -> Option<crate::smart_turn::TurnDecision>,
+    ) -> Option<(f32, u64, bool)> {
+        let mut ended = None;
+        if speech {
+            self.silence_samples = 0;
+            self.evaluated = false;
+            self.emitted = false;
+            self.saw_speech = true;
+        } else if self.saw_speech && !self.emitted {
+            self.silence_samples = self.silence_samples.saturating_add(cleaned_samples as u64);
+            if !self.evaluated && self.silence_samples >= Self::EVALUATE_AFTER_SAMPLES {
+                self.evaluated = true;
+                if let Some(decision) = evaluate() {
+                    if decision.complete {
+                        ended = Some((decision.score, self.silence_samples / 16, false));
+                        self.emitted = true;
+                    }
+                }
+            }
+            if !self.emitted && self.silence_samples >= Self::CAP_SAMPLES {
+                ended = Some((0.0, self.silence_samples / 16, true)); // the 2 s cap: score 0, source "smart_turn_cap"
+                self.emitted = true;
+            }
+        }
+        ended
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Where captured audio goes: the take buffer (16 kHz mono), level events, and the full-duplex DSP chain.
 pub struct Sink {
     buf: Arc<Mutex<Vec<f32>>>,
     tx: Sender<Ev>,
@@ -140,10 +281,21 @@ pub struct Sink {
     mono: Vec<f32>,
     out: Vec<f32>,
     dsp: Option<DspPipeline>,
+    #[cfg(any(feature = "aec3", feature = "dfn3"))]
+    fd: Option<FdChain>,
     vad: Option<VadDetector>,
     live_passthrough: bool,
+    /// Whether the sidecar asked for AEC on this stream (the real chain or the legacy filter).
+    aec_requested: bool,
     hp_prev_x: f32,
     hp_prev_y: f32,
+    #[cfg(feature = "smart-turn")]
+    turn: TurnTracker,
+    #[cfg(feature = "smart-turn")]
+    turn_speech: bool,
+    /// Last VAD verdict, so each feed knows the current speech state (the detector itself only reports transitions).
+    #[cfg(feature = "smart-turn")]
+    vad_speech: bool,
 }
 
 impl Sink {
@@ -156,10 +308,19 @@ impl Sink {
             mono: Vec::new(),
             out: Vec::new(),
             dsp: None,
+            #[cfg(any(feature = "aec3", feature = "dfn3"))]
+            fd: None,
             vad: None,
             live_passthrough: false,
+            aec_requested: false,
             hp_prev_x: 0.0,
             hp_prev_y: 0.0,
+            #[cfg(feature = "smart-turn")]
+            turn: TurnTracker::default(),
+            #[cfg(feature = "smart-turn")]
+            turn_speech: false,
+            #[cfg(feature = "smart-turn")]
+            vad_speech: false,
         }
     }
 
@@ -171,17 +332,44 @@ impl Sink {
         self.hp_prev_y = 0.0;
     }
 
-    /// Enable/disable AEC + VAD for this stream. The voice model folder is where `silero_vad.onnx` is looked up.
+    /// Enable/disable AEC + VAD for this stream. The voice model folder is where `silero_vad.onnx` is looked up. With a
+    /// full-duplex feature compiled in, the real AEC3/DFN3 chain replaces the legacy pipeline when it builds; otherwise
+    /// (default build, or a build failure) the pure-Rust pipeline stays in charge and the caps stay honest.
     pub fn set_duplex(&mut self, aec: bool, vad: bool, voice_dir: Option<&Path>) {
+        AEC3_ACTIVE.store(false, Ordering::Relaxed);
+        DFN3_ACTIVE.store(false, Ordering::Relaxed);
+        self.aec_requested = aec;
+        #[cfg(feature = "smart-turn")]
+        {
+            self.turn.reset();
+            self.turn_speech = false;
+            crate::smart_turn::shared_reset_turn();
+        }
         if !aec && !vad {
             self.dsp = None;
+            #[cfg(any(feature = "aec3", feature = "dfn3"))]
+            {
+                self.fd = None;
+            }
             self.vad = None;
             return;
         }
+        self.aec_requested = aec;
         self.dsp = Some(DspPipeline::new(aec));
+        #[cfg(any(feature = "aec3", feature = "dfn3"))]
+        {
+            self.fd = FdChain::new(aec, voice_dir, &self.tx);
+            if self.fd.is_some() {
+                self.dsp = None; // the full-duplex chain replaces the legacy AEC/NS/AGC pipeline
+            }
+        }
         self.vad = vad.then(|| VadDetector::new(voice_dir));
         if let Some(dsp) = self.dsp.as_mut() {
             dsp.reset();
+        }
+        #[cfg(any(feature = "aec3", feature = "dfn3"))]
+        if let Some(fd) = self.fd.as_mut() {
+            fd.reset();
         }
     }
 
@@ -196,7 +384,12 @@ impl Sink {
     fn start(&mut self, rate: u32, channels: usize) {
         self.resampler = Some(Resampler::new(rate));
         self.channels = channels.max(1);
-        if self.dsp.as_ref().is_some_and(DspPipeline::has_aec) {
+        let legacy_aec = self.dsp.as_ref().is_some_and(DspPipeline::has_aec);
+        #[cfg(any(feature = "aec3", feature = "dfn3"))]
+        let real_aec = self.fd.as_ref().is_some_and(FdChain::has_aec);
+        #[cfg(not(any(feature = "aec3", feature = "dfn3")))]
+        let real_aec = false;
+        if self.aec_requested || legacy_aec || real_aec {
             far_end().flush_samples();
         }
     }
@@ -214,7 +407,22 @@ impl Sink {
         if let Some(r) = self.resampler.as_mut() {
             r.push(&self.mono, &mut self.out);
         }
-        let (out, rms) = if self.live_passthrough {
+        // Which path produced the cleaned frame decides the level source (the raw input only when nothing ran).
+        #[cfg(any(feature = "aec3", feature = "dfn3"))]
+        let full_duplex = self.fd.is_some();
+        #[cfg(not(any(feature = "aec3", feature = "dfn3")))]
+        let full_duplex = false;
+        let legacy = !full_duplex && !self.live_passthrough && self.dsp.is_some();
+        let cleaned: Vec<f32> = if full_duplex {
+            #[cfg(any(feature = "aec3", feature = "dfn3"))]
+            {
+                self.fd.as_mut().map(|fd| fd.process(&self.out)).unwrap_or_default()
+            }
+            #[cfg(not(any(feature = "aec3", feature = "dfn3")))]
+            {
+                Vec::new()
+            }
+        } else if self.live_passthrough {
             let rc = 1.0 / (2.0 * std::f32::consts::PI * 80.0);
             let dt = 1.0 / RATE as f32;
             let a = rc / (rc + dt);
@@ -228,36 +436,64 @@ impl Sink {
             }
             self.hp_prev_x = px;
             self.hp_prev_y = py;
-            if let Some(vad) = self.vad.as_mut() {
-                if let Some((speech, prob)) = vad.process(&cleaned) {
-                    let _ = self.tx.send(Ev::Vad { speech, prob });
-                }
-            }
-            let rms = (cleaned.iter().map(|s| s * s).sum::<f32>() / cleaned.len().max(1) as f32).sqrt();
-            (cleaned, rms)
+            cleaned
         } else if let Some(dsp) = self.dsp.as_mut() {
             let far = if dsp.has_aec() {
                 far_end().take_aligned(self.out.len(), FarEnd::MAX_LAG)
             } else {
                 Vec::new()
             };
-            let cleaned = dsp.process(&self.out, &far);
+            dsp.process(&self.out, &far)
+        } else {
+            std::mem::take(&mut self.out)
+        };
+        if cleaned.is_empty() {
+            return;
+        }
+        let rms = if legacy || full_duplex || self.live_passthrough {
+            (cleaned.iter().map(|s| s * s).sum::<f32>() / cleaned.len().max(1) as f32).sqrt()
+        } else {
+            raw_rms
+        };
+
+        // VAD runs on the audio that actually goes out (amplitude changes the detector's estimates). It reports
+        // transitions only, so the last verdict is remembered for the Smart Turn wiring below.
+        #[cfg(feature = "smart-turn")]
+        let speech_now = {
+            let mut speech = self.vad_speech;
             if let Some(vad) = self.vad.as_mut() {
-                if let Some((speech, prob)) = vad.process(&cleaned) {
-                    let _ = self.tx.send(Ev::Vad { speech, prob });
+                if let Some((now, prob)) = vad.process(&cleaned) {
+                    let _ = self.tx.send(Ev::Vad { speech: now, prob });
+                    speech = now;
                 }
             }
-            let rms = (cleaned.iter().map(|s| s * s).sum::<f32>() / cleaned.len().max(1) as f32).sqrt();
-            (cleaned, rms)
-        } else {
-            (std::mem::take(&mut self.out), raw_rms)
+            speech
         };
-        if out.is_empty() {
-            return;
+        #[cfg(not(feature = "smart-turn"))]
+        if let Some(vad) = self.vad.as_mut() {
+            if let Some((speech, prob)) = vad.process(&cleaned) {
+                let _ = self.tx.send(Ev::Vad { speech, prob });
+            }
+        }
+        // Smart Turn: keep the 8 s window of cleaned mic audio and ask the model once per speech→silence turn.
+        #[cfg(feature = "smart-turn")]
+        {
+            self.vad_speech = speech_now;
+            crate::smart_turn::shared_push_16k(&cleaned);
+            let started_speaking = speech_now && !self.turn_speech;
+            self.turn_speech = speech_now;
+            if started_speaking {
+                crate::smart_turn::shared_reset_turn();
+            }
+            if let Some((score, silence_ms, forced)) =
+                self.turn.update(speech_now, cleaned.len(), crate::smart_turn::shared_evaluate)
+            {
+                let _ = self.tx.send(Ev::TurnEnd { score, silence_ms, forced });
+            }
         }
         // Same scale as the Mac helper: about -55 dB is silence, -15 dB is loud speech.
         let level = ((20.0 * rms.max(1e-7).log10() as f64 + 55.0) / 40.0).clamp(0.0, 1.0);
-        self.buf.lock().unwrap().extend_from_slice(&out);
+        self.buf.lock().unwrap().extend_from_slice(&cleaned);
         let _ = self.tx.send(Ev::Level(level));
     }
 }
@@ -845,13 +1081,16 @@ pub fn open_mic(_sink: Sink) -> Result<Source, MicError> {
     Err(MicError::new("failed", "the microphone is only wired up on Windows and Linux (use --test-audio)"))
 }
 
+// `far_end()` and the loopback thread are process-global: every test that touches them (here and in main.rs, whose
+// duplex command starts/stops the real loopback) holds this, so parallel tests can neither steal its samples nor flip
+// its running flag underneath another test.
+#[cfg(test)]
+pub(crate) static GLOBAL_FAR_END: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
-
-    // `far_end()` is a global: every test that touches it holds this so parallel tests can't steal its samples.
-    static GLOBAL_FAR_END: Mutex<()> = Mutex::new(());
 
     #[test]
     fn far_end_ring_buffers_reference_and_caps_it() {
@@ -909,6 +1148,9 @@ mod tests {
         far_end().clear();
     }
 
+    // The two legacy-pipeline behaviour tests below describe the pure-Rust DSP path; a full-duplex feature build
+    // replaces that path with AEC3/DFN3 (covered by `fd_chain_builds_and_processes_silence_with_finite_output`).
+    #[cfg(not(any(feature = "aec3", feature = "dfn3")))]
     #[test]
     fn sink_with_duplex_writes_cleaned_audio_and_levels() {
         let _guard = GLOBAL_FAR_END.lock().unwrap();
@@ -924,6 +1166,7 @@ mod tests {
         assert!(rx.try_iter().any(|e| matches!(e, Ev::Level(_))));
     }
 
+    #[cfg(not(any(feature = "aec3", feature = "dfn3")))]
     #[test]
     fn sink_live_passthrough_preserves_quiet_speech_without_agc_noise_pumping() {
         let _guard = GLOBAL_FAR_END.lock().unwrap();
@@ -1009,4 +1252,78 @@ mod tests {
         assert_eq!((other.reason, other.detail.as_str()), ("failed", "boom"));
         assert_eq!(open_failed(ErrorKind::Xrun.into()).reason, "failed", "nothing that stops opening is ignored");
     }
+
+    /// Feature smoke test: the real full-duplex chain builds and ten 10 ms frames of silence stay finite.
+    #[cfg(any(feature = "aec3", feature = "dfn3"))]
+    #[test]
+    fn fd_chain_builds_and_processes_silence_with_finite_output() {
+        let (tx, _rx) = mpsc::channel();
+        let mut chain = FdChain::new(true, None, &tx).expect("a full-duplex engine builds with its feature on");
+        let caps = full_duplex_caps();
+        assert!(caps.0 || caps.1, "the chain reports a real engine as active");
+        for _ in 0..10 {
+            let out = chain.process(&[0.0; 160]);
+            assert!(out.iter().all(|v: &f32| v.is_finite()), "cleaned silence stays finite");
+            assert!(out.len() <= 160);
+        }
+        chain.reset();
+    }
+
+    /// The turn wiring: evaluate once at 200 ms of post-speech silence, report a complete verdict once, and force the
+    /// 2 s cap with score 0 when the model stays unsure.
+    #[cfg(feature = "smart-turn")]
+    #[test]
+    fn turn_tracker_evaluates_once_and_respects_the_silence_cap() {
+        use crate::smart_turn::{evaluate_turn_completion, TurnLanguage};
+        let mut tracker = TurnTracker::default();
+        let mut calls = 0;
+        tracker.update(true, 160, || {
+            calls += 1;
+            None
+        });
+        assert!(tracker.update(false, 1600, || {
+            calls += 1;
+            None
+        }).is_none(), "100 ms of silence is not enough");
+        assert_eq!(calls, 0, "the model is not asked before 200 ms");
+        let complete = evaluate_turn_completion(0.9, 0, TurnLanguage::English);
+        let ended = tracker.update(false, 1600, || {
+            calls += 1;
+            Some(complete)
+        });
+        assert_eq!(calls, 1, "the model is asked exactly once per turn");
+        let (score, silence_ms, forced) = ended.expect("a complete turn ends");
+        assert!((score - 0.9).abs() < 1e-6);
+        assert_eq!(silence_ms, 200);
+        assert!(!forced);
+        assert!(tracker.update(false, 16_000, || {
+            calls += 1;
+            None
+        }).is_none(), "one turn end per turn");
+        // New turn: an unsure model falls through to the 2 s hard cap (score 0).
+        tracker.update(true, 160, || {
+            calls += 1;
+            None
+        });
+        let mut forced_end: Option<(f32, u64, bool)> = None;
+        for _ in 0..210 {
+            let unsure = evaluate_turn_completion(0.1, 0, TurnLanguage::Bengali);
+            if let Some(decision) = tracker.update(false, 160, || {
+                calls += 1;
+                Some(unsure)
+            }) {
+                forced_end = Some(decision);
+                break;
+            }
+        }
+        let (score, silence_ms, forced) = forced_end.expect("the 2 s cap ends the turn");
+        assert_eq!(score, 0.0);
+        assert!(forced);
+        assert!(silence_ms >= 2000, "the cap reports the real silence: {silence_ms}");
+    }
 }
+
+
+
+
+
