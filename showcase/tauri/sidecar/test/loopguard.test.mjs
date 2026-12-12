@@ -363,4 +363,22 @@ assert.equal(LOOP_LIMIT, 3);
   assert.deepEqual(got, ['failed', 'failed', 'failed', 'failed', 'failed', 'stuck'], 'three free, then two count toward the click_at goal');
 }
 
+// Speculative read-only prefetch reads (toolCallId 'prefetch') bypass the loop counters and the outcome log entirely:
+// they run beside the live turn and are not the user's action, so they can neither loop-block nor reset it.
+{
+  const lines = [];
+  let runs = 0;
+  const tools = guardTools([{ name: 'read_browser_page', execute: async () => { runs++; return 'same page'; } }], { log: (kind, data) => lines.push({ kind, ...data }), request: () => 1 });
+  for (let i = 0; i < LOOP_LIMIT * 3; i++) await tools[0].execute({}, { toolCallId: 'prefetch' });
+  assert.equal(runs, LOOP_LIMIT * 3, 'every prefetch read ran, even past LOOP_LIMIT identical calls');
+  assert.deepEqual(lines, [], 'a prefetch read never logs tool_outcome (no loop state, no reset)');
+  // The bypass is per-call: a real call with the same args still counts and still hits the loop guard.
+  for (let i = 0; i < LOOP_LIMIT; i++) await tools[0].execute({}, { toolCallId: `real${i}` });
+  await assert.rejects(tools[0].execute({}, { toolCallId: 'real-blocked' }), /nothing changed after 3 tries/);
+  assert.equal(runs, LOOP_LIMIT * 3 + LOOP_LIMIT, 'the blocked real call never ran');
+  const outcomes = lines.filter((l) => l.kind === 'tool_outcome');
+  assert.equal(outcomes.length, LOOP_LIMIT + 1, 'the real calls log normally, plus the loop refusal');
+  assert.equal(outcomes.at(-1).reason, 'loop_guard');
+}
+
 console.log('loop guard tests: passed');

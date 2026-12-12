@@ -398,6 +398,22 @@ try {
     assert.equal(duplexLangNow(), 'en', 'an English locale chooses the 0.50 threshold');
   }
   console.log('Phase 1 item 6 (debounced VAD turn end + turnEnd guards): passed');
+  // ---- 7: audit polish: language switch live-updates turn_lang, STANDBY cleanup, cache badge null-before-data ------
+  {
+    const sidekickSrc = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
+    // Switching language at runtime pushes the new Smart Turn threshold to a live helper, but only when the language
+    // really changed and only when voice + Live mode are usable (no duplex command on every panel redraw).
+    const langBranch = /id\.startsWith\('speechlang:'\)\) \{[\s\S]{0,700}?\n  \}/.exec(sidekickSrc)?.[0] ?? '';
+    assert.ok(langBranch, 'sidekick has the speechlang handler');
+    assert.match(langBranch, /config\.speechLang === lang\) return/, 'an unchanged language is a no-op');
+    assert.match(langBranch, /VOICE_OK && voiceModeOf\(config\) === 'live'\) sendDuplex\(\)/, 'a live helper gets the new turn_lang');
+    // A very short call that never reaches onEnd still cleans the VAD timer and speculative prefetch on STANDBY.
+    assert.match(sidekickSrc, /if \(next === CALL_STATES\.STANDBY\) \{[\s\S]{0,400}clearVadTurnEndTimer\(\);[\s\S]{0,120}heartbeatPrefetch\.cancelPending\(\);/, 'STANDBY clears the VAD timer and pending prefetch');
+    // The cache badge is null until a real Cortex turn reports usage (0 would read as a measured cold cache).
+    assert.match(sidekickSrc, /const cacheStatsNow = cortexAdapter\.cacheStats\(\);/, 'panelState reads the cache stats once');
+    assert.match(sidekickSrc, /cortexCacheHitRate: cacheStatsNow\.total > 0 \? cacheStatsNow\.hitRate : null/, 'null before the first Cortex turn');
+  }
+  console.log('Phase 1 item 7 (audit polish: turn_lang push, STANDBY cleanup, cache-badge null): passed');
 } finally {
   // Nothing temp-backed in this file; kept as a single try/finally so a failing peer module cannot leak timers.
 }

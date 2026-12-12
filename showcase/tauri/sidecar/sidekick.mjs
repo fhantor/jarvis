@@ -2249,7 +2249,16 @@ const liveCall = createLiveCall({
   },
   onCheckpoint: (messages, why) => memoryPass({ id: 'live', messages }, `live_cp_${why}`),
   onCallState: () => panel(), // the pill follows Standby / Active / Soft Sleep / Acting
-  onStateChange: (next) => { if (next === CALL_STATES.STANDBY) activeLiveBrain = null; dockUi(); updateLiveVision(next); },
+  onStateChange: (next) => {
+    if (next === CALL_STATES.STANDBY) {
+      activeLiveBrain = null;
+      // A very short call (< MIN_LEARN_CHARS) never reaches onEnd: clear the VAD turn-end timer and any speculative
+      // prefetch here too, so nothing from the closed call fires later (the same cleanup the onEnd path does).
+      clearVadTurnEndTimer();
+      heartbeatPrefetch.cancelPending();
+    }
+    dockUi(); updateLiveVision(next);
+  },
   onTurnStart: () => { liveVision.onTurnStart().catch(() => {}); },
   // Live turns classify and execute decision-driven routes (subagent_* / gui_executor) and apply Live effort.
   onUserTurn: async (text) => {
@@ -3222,6 +3231,8 @@ function onSecondBrain(m) {
 function panelState() {
   const current = getModel(config.model);
   const doing = activity.doing();
+  // null until a Cortex turn has reported usage: a cold "0% hit" badge would be a lie, not a measurement.
+  const cacheStatsNow = cortexAdapter.cacheStats();
   return {
     version: VERSION, whatsNewFrom: config.whatsNewFrom ?? null, os: MAC ? 'mac' : process.platform === 'win32' ? 'win' : LINUX ? 'linux' : 'other', snap: SNAP_OK,
     // Wayland: shortcuts are commands bound in the desktop's settings (bind), and there's no Cursor size.
@@ -3277,7 +3288,7 @@ function panelState() {
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
-    voiceMode: voiceModeOf(config), cortexMode: cortexModeOf(config), cortexWorkingMode: cortexBrain.getWorkingMode(), cortexVision: config.cortexVision ?? 'auto', cortexCacheHitRate: cortexAdapter.cacheStats().hitRate, softSleepState: liveCall.softSleepState?.() ?? null, liveModel: liveModelOf(config), liveModels: LIVE_MODELS, liveVoice: liveVoiceOf(config, geminiVoice()), liveMuted: !!liveCall.isMuted?.(), liveOpen: !!liveCall.open, liveVision: config.liveVision !== false, presenceMode: isDockOn() ? 'dock' : (notchMode() !== 'off' ? notchMode() : 'cursor'), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
+    voiceMode: voiceModeOf(config), cortexMode: cortexModeOf(config), cortexWorkingMode: cortexBrain.getWorkingMode(), cortexVision: config.cortexVision ?? 'auto', cortexCacheHitRate: cacheStatsNow.total > 0 ? cacheStatsNow.hitRate : null, softSleepState: liveCall.softSleepState?.() ?? null, liveModel: liveModelOf(config), liveModels: LIVE_MODELS, liveVoice: liveVoiceOf(config, geminiVoice()), liveMuted: !!liveCall.isMuted?.(), liveOpen: !!liveCall.open, liveVision: config.liveVision !== false, presenceMode: isDockOn() ? 'dock' : (notchMode() !== 'off' ? notchMode() : 'cursor'), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     // Always-on voice: the echo-gate mode, the helper's audio caps/VAD badge, ambient gating and the five slots.
     echoGateMode: ['auto', 'on', 'off'].includes(config.echoGateMode) ? config.echoGateMode : 'auto',
     ambientGating: !!config.ambientGating,
@@ -3617,8 +3628,12 @@ async function onMenu(id, via) {
   // The language talking is recognised in (all platforms: macOS uses Apple Speech; Windows/Linux use Gemini Audio for non-Parakeet languages like Bengali).
   else if (id.startsWith('speechlang:')) {
     const lang = id.slice(11);
-    if (!SPEECH_LANGS.includes(lang)) return;
-    config.speechLang = lang; langInfo = null; agentStale = true; saveConfig(); voiceConfig(); menu();
+    if (!SPEECH_LANGS.includes(lang) || config.speechLang === lang) return;
+    config.speechLang = lang; langInfo = null; agentStale = true; saveConfig(); voiceConfig();
+    // The helper's Smart Turn threshold is language-calibrated (Bengali 0.70 / English 0.50): a live call must get the new
+    // turn_lang now instead of on the next restart. Mirrors the existing duplex sends: only with working voice + Live.
+    if (VOICE_OK && voiceModeOf(config) === 'live') sendDuplex();
+    menu();
   }
   else if (/^studiospeak_(short|medium|full)$/.test(id)) { config.studioSpeak = id.slice(12); speech.setStudioSpeak?.(config.studioSpeak); saveConfig(); menu(); }
   // The two master switches.
