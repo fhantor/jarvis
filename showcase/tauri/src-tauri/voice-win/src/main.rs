@@ -83,6 +83,19 @@ fn render_headphones() -> bool {
     audio::default_output_name().is_some_and(|name| aec::looks_like_headphones(&name))
 }
 
+/// Loopback decision for AEC: start it only for an AEC stream whose render endpoint is speakers, stop it when AEC is off
+/// or the render endpoint is headphones, and leave it alone when it is already in the right state (or unavailable on
+/// this platform). Pure so the three transitions can be tested without touching WASAPI.
+fn loopback_action(aec: bool, headphones: bool, active: bool) -> Option<bool> {
+    if aec && !headphones && !active {
+        Some(true)
+    } else if (!aec || headphones) && active {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// The error the app shows when the microphone can't be used; `reason` picks what Jarvis says.
 fn mic_error(e: &MicError) -> Value {
     json!({ "type": "error", "code": "no_input", "reason": e.reason, "message": e.detail })
@@ -1179,9 +1192,24 @@ impl Voice {
             return;
         }
         self.live_buf.lock().unwrap().clear();
-        // Re-check the render endpoint each capture start (headphones plugged in/out between calls): AEC3 bypass and
-        // loopback idling follow the current device, not just the last duplex command.
+        // The default playback device can change between calls (Bluetooth headset at startup -> speakers later): re-detect
+        // the render endpoint and align the loopback with the device actually in use, not just with the last duplex
+        // command. AEC3 needs the speaker loopback reference to cancel echo; with headphones it must stay idle.
+        let loopback_was_active = audio::loopback_active();
         self.headphones = self.aec_on && render_headphones();
+        match loopback_action(self.aec_on, self.headphones, loopback_was_active) {
+            Some(true) => {
+                if audio::start_loopback(self.tx.clone()) {
+                    log("live capture: WASAPI loopback on");
+                }
+            }
+            Some(false) => {
+                audio::stop_loopback();
+                audio::far_end().clear();
+            }
+            None => {}
+        }
+        let loopback_changed = audio::loopback_active() != loopback_was_active;
         let mut sink = Sink::new(self.live_buf.clone(), self.tx.clone());
         sink.set_duplex(self.aec_on, self.vad_on, self.voice_dir.as_deref());
         sink.set_headphone_active(self.headphones);
@@ -1196,9 +1224,22 @@ impl Voice {
                 self.live_source = Some(src);
                 self.live_capture = true;
                 self.sync_vad_onnx(onnx);
+                // The sidecar must see loopback:true as soon as this capture actually starts on speakers.
+                if loopback_changed {
+                    self.emit_audio_caps();
+                }
                 log("live capture on");
             }
             Err(e) => {
+                // A failed capture must not leave a loopback (and an AEC reference ring) running with no consumer.
+                let loopback_was_active = audio::loopback_active();
+                if loopback_was_active {
+                    audio::stop_loopback();
+                    audio::far_end().clear();
+                }
+                if loopback_changed || loopback_was_active {
+                    self.emit_audio_caps();
+                }
                 log(&format!("live capture failed: {} ({})", e.detail, e.reason));
                 let reason = if e.reason == "blocked" { "permission" } else { e.reason };
                 emit(json!({ "type": "error", "code": "live_mic", "reason": reason, "message": e.detail }));
@@ -1221,12 +1262,15 @@ impl Voice {
         self.headphones = aec && render_headphones();
         let vad_onnx_now = if vad { self.probe_vad_onnx() } else { false };
         self.vad_onnx = Some(vad_onnx_now);
-        if aec && !self.headphones && !audio::loopback_active() {
-            audio::start_loopback(self.tx.clone());
-        }
-        if !aec || self.headphones {
-            audio::stop_loopback();
-            audio::far_end().clear();
+        match loopback_action(aec, self.headphones, audio::loopback_active()) {
+            Some(true) => {
+                audio::start_loopback(self.tx.clone());
+            }
+            Some(false) => {
+                audio::stop_loopback();
+                audio::far_end().clear();
+            }
+            None => {}
         }
         // A language-only duplex command (bn<->en) must not restart capture: that would drop audio and wipe AEC3's
         // echo convergence. Restart only when the AEC/VAD topology itself changed.
@@ -1821,6 +1865,18 @@ mod tests {
         ]);
         assert_eq!(hotkey_events("abort", false), vec![json!({ "type": "hotkey", "slot": "abort", "pressed": false })]);
         assert_eq!(hotkey_events("ptt", true), vec![json!({ "type": "hotkey", "slot": "ptt", "pressed": true })]);
+    }
+
+    /// The loopback transition decision used when a capture starts: speakers+AEC need a running reference, headphones or
+    /// a non-AEC stream must idle it, and an already-correct state is left alone.
+    #[test]
+    fn loopback_action_starts_only_for_speaker_aec_and_stops_for_headphones() {
+        assert_eq!(loopback_action(true, false, false), Some(true), "speaker AEC with loopback off: start it");
+        assert_eq!(loopback_action(true, false, true), None, "speaker AEC with the reference running: leave it");
+        assert_eq!(loopback_action(true, true, true), Some(false), "headphones: idle the loopback");
+        assert_eq!(loopback_action(true, true, false), None, "headphones with no loopback: nothing to do");
+        assert_eq!(loopback_action(false, false, true), Some(false), "no AEC: no loopback needed");
+        assert_eq!(loopback_action(false, false, false), None);
     }
 
     #[test]
