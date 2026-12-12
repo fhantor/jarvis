@@ -149,10 +149,29 @@ export function createCortexAdapter({
       inclusivePrompt: 0, inclusiveSeen: false, exclusivePrompt: 0, // DeepSeek inclusive vs gg-agent exclusive totals
     };
     let usage = usageOf();
+    // The accumulated buckets are also what an abort must report: steps that completed before the abort really did
+    // cost tokens, so their usage/cache metrics must not vanish into EMPTY_CACHE_METRICS.
+    const accumulatedUsage = () => ({ inputTokens: acc.in, outputTokens: acc.out, cacheReadTokens: acc.cacheRead, cacheWriteTokens: acc.cacheWrite });
+    const accumulatedMetricsRaw = () => {
+      // Sum the per-step prompt totals: DeepSeek's inclusive prompt_tokens and gg-agent's exclusive input can both show
+      // up across steps, and either way no step may be lost. prompt_tokens is only passed when a provider sent it.
+      const raw = {
+        prompt_cache_hit_tokens: acc.hit, prompt_cache_miss_tokens: acc.miss,
+        cacheRead: acc.hit, cacheWrite: acc.miss,
+        completion_tokens: acc.output,
+      };
+      const totalPrompt = acc.inclusivePrompt + acc.exclusivePrompt;
+      if (acc.inclusiveSeen) raw.prompt_tokens = totalPrompt;
+      else raw.input = Math.max(0, totalPrompt - acc.hit - acc.miss);
+      return raw;
+    };
     // Internal aborts are honest failures, not a user barge-in: the caller must never go silent for them.
     const internalAbort = () => {
-      log('cortex_turn_aborted', { reason: internalAbortReason.slice(0, 160) });
-      return { text: '', usage, toolSteps, timedOut: true, error: internalAbortReason, imageFallbackUsed: false, cacheMetrics: EMPTY_CACHE_METRICS };
+      log('cortex_turn_aborted', { reason: internalAbortReason.slice(0, 160), steps: Math.max(0, Number(toolSteps) || 0) });
+      return {
+        text: '', usage: accumulatedUsage(), toolSteps, timedOut: true, error: internalAbortReason, imageFallbackUsed: false,
+        cacheMetrics: logCacheTurn(recordCacheUsage(accumulatedMetricsRaw())),
+      };
     };
     const watchdog = stallWatch(Math.max(1000, Number(stepStallMs) || 35_000), () => {
       internalAbortReason ||= 'Cortex LLM step stalled';
@@ -217,19 +236,8 @@ export function createCortexAdapter({
       clearTimeout(toolCeilingTimer);
       toolCeilingTimer = null;
     }
-    usage = { inputTokens: acc.in, outputTokens: acc.out, cacheReadTokens: acc.cacheRead, cacheWriteTokens: acc.cacheWrite };
-    // Sum the per-step prompt totals: DeepSeek's inclusive prompt_tokens and gg-agent's exclusive input can both show
-    // up across steps, and either way no step may be lost. prompt_tokens is only passed when a provider sent it.
-    // The split is passed in extractCacheMetrics' own vocabulary (cacheRead/cacheWrite plus the DeepSeek names).
-    const metricsRaw = {
-      prompt_cache_hit_tokens: acc.hit, prompt_cache_miss_tokens: acc.miss,
-      cacheRead: acc.hit, cacheWrite: acc.miss,
-      completion_tokens: acc.output,
-    };
-    const totalPrompt = acc.inclusivePrompt + acc.exclusivePrompt;
-    if (acc.inclusiveSeen) metricsRaw.prompt_tokens = totalPrompt;
-    else metricsRaw.input = Math.max(0, totalPrompt - acc.hit - acc.miss);
-    const cacheMetrics = logCacheTurn(recordCacheUsage(metricsRaw));
+    usage = accumulatedUsage();
+    const cacheMetrics = logCacheTurn(recordCacheUsage(accumulatedMetricsRaw()));
     return { text, usage, toolSteps, imageFallbackUsed: disableImage, cacheMetrics };
   }
 

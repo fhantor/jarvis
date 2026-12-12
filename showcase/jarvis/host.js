@@ -118,6 +118,27 @@
     // A typed request: the capsule comes out now, not when the brain gets round to starting the turn.
     if (id && text && ask0?.bar && notchOn()) N().begin();
   };
+  // FIDES approval checkpoints: the sidecar attaches { fidesIntegrity, fidesSources, targetPath, commandPreview, diffPreview }
+  // to a confirmation. Render a clear trusted/untrusted badge and a compact (max 6 line) command/diff preview before
+  // the user clicks Allow/Deny. The bubble wraps \n, so the preview stays readable; the barrel hides it for voice.
+  const checkpointText = (cp) => {
+    if (!cp || typeof cp !== 'object') return { block: '', badge: '', detail: '' };
+    const untrusted = String(cp.fidesIntegrity ?? '').toUpperCase() === 'UNTRUSTED';
+    const sources = Array.isArray(cp.fidesSources) ? cp.fidesSources.filter(Boolean).slice(-3) : [];
+    const badge = untrusted ? '⚠ UNTRUSTED SOURCE' : '● TRUSTED';
+    const lines = [sources.length ? `${badge} · via ${sources.join(', ')}` : badge];
+    if (cp.targetPath) lines.push(`Path: ${String(cp.targetPath).slice(0, 160)}`);
+    const preview = (value, label) => {
+      const rows = Array.isArray(value) ? value : (typeof value === 'string' && value.trim() ? value.split(/\r?\n/) : []);
+      if (!rows.length) return;
+      lines.push(label);
+      for (const row of rows.slice(0, 6)) lines.push(`  ${String(row).slice(0, 160)}`);
+      if (rows.length > 6) lines.push(`  …${rows.length - 6} more line(s)`);
+    };
+    preview(cp.commandPreview, 'Command:');
+    preview(cp.diffPreview, 'Preview:');
+    return { block: lines.join('\n'), badge: lines[0], detail: lines.slice(1).join('\n') };
+  };
   const openAsk = (m) => {
     const a = getAgent();
     if (!a) return;
@@ -136,14 +157,18 @@
     field.value = '';
     field.type = m.mask ? 'password' : 'text';
     // The question goes in the placeholder, so the bubble reads "Paste your API key…" until you type.
-    const question = m.prompt || m.placeholder || '';
+    const rawQuestion = m.prompt || m.placeholder || '';
+    const cp = checkpointText(m.checkpoint);
+    // The checkpoint (badge + up to 6 preview lines) rides above the question in the bubble; the notch gets its badge line.
+    const question = cp.block ? `${cp.block}\n\n${rawQuestion}` : rawQuestion;
+    const compact = cp.badge ? `${cp.badge} — ${rawQuestion}` : rawQuestion;
     // A yes/no: Allow answers yes, any other button no. The field only takes keys then (Y, N, Tab, arrows, Enter).
     const choices = Array.isArray(m.choices) && m.choices.length ? m.choices.map(String) : null;
     const h = capR() && choices && !m.mask
-      ? N().prompt(question, choices, (i) => finishAsk(i === 0 ? 'yes' : null))
+      ? N().prompt(compact, choices, (i) => finishAsk(i === 0 ? 'yes' : null))
       : a.prompt({ placeholder: question, mask: m.mask, onPress: focusField, choices, onChoose: (i) => finishAsk(i === 0 ? 'yes' : null) });
     ask = { id: m.id, h, choices, sel: -1, label: null };
-    if (choices) { ask.label = field.getAttribute('aria-label'); field.setAttribute('aria-label', `${question} Press Y to allow or N to decline.`); }
+    if (choices) { ask.label = field.getAttribute('aria-label'); field.setAttribute('aria-label', `${compact} Press Y to allow or N to decline.`); }
     focusField();
   };
   // The bubble draws the caret where the field has it, so moving back to fix a word shows where typing goes.

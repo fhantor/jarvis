@@ -1003,3 +1003,27 @@ export async function decisionGate({ kind = '', action = {}, untrustedText = '',
     };
   }
 }
+
+// ---------- FIDES helpers (fides.mjs) ----------
+// Thin, dependency-free adapters so tools.mjs/mcp.mjs can gate tools and build the overlay's Action Checkpoint
+// payload without importing the lattice everywhere. A missing session means no FIDES (older callers/tests): ALLOW.
+export function fidesVerdict(fides, toolName, args = {}) {
+  return fides?.evaluateToolCall?.(toolName, args) ?? {
+    decision: 'ALLOW', reason: null, integrity: 'TRUSTED', confidentiality: 0, taintSources: [],
+  };
+}
+
+// The compact card the overlay renders above Allow/Deny: taint badge, up to three sources, target path, and a
+// six-line command or diff preview. Display-only; the question text stays unchanged for voice.
+const previewLines = (text, max = 6) => String(text ?? '').split(/\r?\n/).filter((line) => line.trim().length > 0).slice(0, max).join('\n');
+
+export function fidesCheckpoint(fides, { targetPath = null, command = '', diff = '' } = {}) {
+  const state = fides?.state ?? { integrity: 'TRUSTED', confidentiality: 0, taintSources: [] };
+  return {
+    fidesIntegrity: state.integrity,
+    fidesSources: [...(state.taintSources ?? [])].slice(-3),
+    targetPath: targetPath ? String(targetPath) : null,
+    commandPreview: previewLines(command, 6),
+    diffPreview: previewLines(diff, 6),
+  };
+}

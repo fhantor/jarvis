@@ -1250,6 +1250,8 @@ impl Voice {
             return;
         }
         if !on {
+            // A dropped call must never leave the helper stuck in Soft Sleep (AEC3/DFN3 bypassed, no PCM flowing).
+            audio::SLEEP_MODE.store(false, std::sync::atomic::Ordering::Release);
             self.live_capture = false;
             self.live_source = None;
             self.live_buf.lock().unwrap().clear();
@@ -1263,6 +1265,8 @@ impl Voice {
             log("live capture off");
             return;
         }
+        // A fresh call always starts awake: never inherit Soft Sleep from a previous/dropped call.
+        audio::SLEEP_MODE.store(false, std::sync::atomic::Ordering::Release);
         if self.phase == Phase::Wake {
             self.stop_wake();
         } else if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
@@ -1802,7 +1806,7 @@ fn main() {
     });
 
     emit(json!({
-        "type": "ready", "engine": "parakeet", "model": voice.engine.is_some(),
+        "type": "ready", "engine": "parakeet", "model": voice.model_dir.as_deref().is_some_and(model_present),
         "caps": {
             "aec3": voice.audio_capabilities().0,
             "dfn3": voice.audio_capabilities().1,
@@ -1821,7 +1825,12 @@ fn main() {
     loop {
         // Idle (no session and no talk/highlight chord configured) waits for events only: 250 ms instead of waking 62.5x/s
         // to poll key state. Any active session keeps the fast 16 ms tick for audio and pause detection.
-        let idle = voice.phase == Phase::Idle && voice.chord == 0 && voice.highlight_chord == 0;
+        // A Live call that is Soft-Asleep has no audio to tick either: treat it as idle so the helper does not wake at
+        // 62.5x/s for nothing.
+        let idle = voice.phase == Phase::Idle
+            && voice.chord == 0
+            && voice.highlight_chord == 0
+            && (!voice.live_capture || audio::SLEEP_MODE.load(std::sync::atomic::Ordering::Relaxed));
         let wait = if idle { Duration::from_millis(250) } else { Duration::from_millis(16) };
         let quit = match rx.recv_timeout(wait) {
             Ok(ev) => {

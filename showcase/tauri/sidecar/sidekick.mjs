@@ -90,6 +90,7 @@ import { createCortexPerception } from './cortex-perception.mjs';
 import { createCortexAdapter } from './cortex-adapter.mjs';
 import { createConsultCortexTool, createCortexBrain, classifyToolCall } from './cortex-brain.mjs';
 import { createHeartbeatPrefetch } from './cortex-prefetch.mjs';
+import { createFidesSession, INTEGRITY } from './fides.mjs';
 import { transcribeWithGemini } from './cloudstt.mjs';
 import { guardTools } from './loopguard.mjs';
 import { deleteSkill, listSkills, readSkill, saveSkill, setExtraSkillsDir, skillIndex } from './skills.mjs';
@@ -171,6 +172,7 @@ const DEFAULT_KEYS = process.platform === 'win32'
 const DEFAULT_LOOK = 'jarvis';
 const DEFAULTS = {
   provider: null, model: null, sound: true, allowActions: false, skipAllow: false, voice: true,
+  sandboxMode: 'enforcement', // 'enforcement' (default): a FIDES-tainted turn may only run commands inside Jarvis's workspace; 'learning': log-free permissive mode for trusted setup work
   secondBrain: null, // the user's second brain (secondbrain.mjs): { root, raw, context, research, projects, agents }, '' = found in root; null = off
   heavy: { code: '', computer: '', web: '', draw: '', agents: '' }, // hybrid models: a model for each kind of heavy job ('provider:model'), '' = the default model (route.mjs)
   hybrid: false, // the master switch for hybrid models (a model per kind of job, or named in a request)
@@ -966,7 +968,12 @@ async function probeBrowserAvailability() {
   return next;
 }
 let lastCursorContext = '';
+// FIDES: one deterministic taint session for every turn (Classic and Live share the same tool objects; startRequest
+// resets it). Taint comes from untrusted reads, confidentiality from sensitive files; the gates live in tools.mjs.
+const fides = createFidesSession();
 const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn, cursorContext } = createTools({
+  fides,
+  sandboxMode: () => (config.sandboxMode === 'learning' ? 'learning' : 'enforcement'),
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
   firedReminders: () => firedReminders,
   allowActions: () => config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, ask, openUrl, userName,
@@ -1068,9 +1075,18 @@ const agents = createAgents({
 tools.push(...agents.tools);
 // Connections (mcp.mjs): apps and services through their MCP servers, added only by asking Jarvis. Connected the
 // first time one is needed (or a moment after launch, when some are saved).
-const mcp = createMcp({ secrets, log: (kind, data) => logLine(kind, data) });
+const mcp = createMcp({
+  secrets,
+  log: (kind, data) => logLine(kind, data),
+  pinFile: path.join(DATA_DIR, 'mcp-pins.json'),
+  // A changed MCP tool schema is a high-severity event: log it and tell the user on the panel (no new IPC type).
+  onSecurity: (info) => {
+    logLine('mcp_security', { kind: info.kind, name: info.name, reason: String(info.reason ?? '').slice(0, 240) });
+    panelNote(`Security: ${info.reason}`, true);
+  },
+});
 tools.push(...createMcpTools({
-  mcp, ask, isYes, userName, checkCall: checkMcpCall, openUrl: (u) => openUrl(u),
+  mcp, ask, isYes, userName, checkCall: checkMcpCall, openUrl: (u) => openUrl(u), fides,
   allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow,
   keyStore: MAC ? 'Keychain' : LINUX ? 'keyring' : 'Windows key store',
 }));
@@ -1096,8 +1112,9 @@ holdAfterLaunch(tools, () => requestNo);
 // Every call's outcome in the log and a stop for loops (loopguard.mjs), for Classic and Live alike.
 guardTools(tools, { log: (kind, data) => logLine(kind, data), request: () => requestNo, goals: true });
 // A new request: Classic starts one per message, a Live call one per turn of theirs. Per-turn Allows, screenshot and
-// window freshness, the ink and the hold after send_agent all go by it.
-const startRequest = () => (requestNo = nextTurn());
+// window freshness, the ink and the hold after send_agent all go by it. FIDES taint is per-turn too: a page read in an
+// earlier turn must not keep consequential tools locked for the rest of the session.
+const startRequest = () => { fides.resetTurn(); return (requestNo = nextTurn()); };
 
 // The step trail: plan_steps names the parts; a part marked "now" ticks off when the other tool calls of that
 // turn succeed, or shows the first error (in plain words) when one fails. No extra round trips for progress.
@@ -2030,7 +2047,15 @@ const LIVE_CORE_TOOLS = new Set([
   'show_visual_board', 'coding_agent',
   'send_agent', 'tell_agent', 'answer_agent', 'agent_report',
 ]);
-const playbook = createPlaybook({ file: path.join(DATA_DIR, 'lessons.json'), log: logLine });
+const playbookBase = createPlaybook({ file: path.join(DATA_DIR, 'lessons.json'), log: logLine });
+// FIDES: never auto-promote a [LEARN] rule from an UNTRUSTED turn (a page or transcript could teach it a bad habit).
+const playbook = {
+  ...playbookBase,
+  maybeLearnFromTurn(args) {
+    if (fides.state.integrity === INTEGRITY.UNTRUSTED) return { saved: [], rejected: [], reason: 'fides_untrusted_context' };
+    return playbookBase.maybeLearnFromTurn(args);
+  },
+};
 const captureLiveFrame = async (_reason, { target = 'screen' } = {}) => {
   if (!HANDS_OK) return null;
   const file = path.join(os.tmpdir(), `livevision-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.jpg`);

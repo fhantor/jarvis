@@ -9,7 +9,9 @@ import { createWebFetchTool, createWebSearchTool, runSideWebSearch, runSideWebSe
 import { searchTinyfish } from './tinyfish.mjs';
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
-import { ASK, BLOCK, SAFE, checkBrowserAction, checkDrawAction, checkFetch, checkFocusApp, checkOpen, checkPathAccess, checkRead, checkWrite, classifyCommand, decisionGate, inReadOnly, isHardBlockedPath, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { ASK, BLOCK, SAFE, checkBrowserAction, checkDrawAction, checkFetch, checkFocusApp, checkOpen, checkPathAccess, checkRead, checkWrite, classifyCommand, decisionGate, fidesCheckpoint, fidesVerdict, inReadOnly, isHardBlockedPath, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { classifyPathConfidentiality } from './fides.mjs';
+import { evaluateSandboxPolicy } from './sandbox.mjs';
 import { listDrives, scanLargeFiles } from './disk-scanner.mjs';
 import { createSom, formatMarkState, matchControlAlias } from './som.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
@@ -390,14 +392,14 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, tinyfishKey = () => null, searchProvider = () => 'auto', pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, decision = null, som = null, browserBridge = null, codingDelegate = null, liveLedger = null, syncLiveLedger = () => {}, flashCard = () => {}, emitIpc = () => {}, onVisualBoard = null, onHumanYield = () => {}, clickConfidence = () => 0.75, postClickVerify = () => false, fullDriveAccess = () => true, dataDir = STORE_DIR, stampNow = () => new Date().toLocaleString() } = {}) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, tinyfishKey = () => null, searchProvider = () => 'auto', pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, decision = null, som = null, browserBridge = null, codingDelegate = null, liveLedger = null, syncLiveLedger = () => {}, flashCard = () => {}, emitIpc = () => {}, onVisualBoard = null, onHumanYield = () => {}, clickConfidence = () => 0.75, postClickVerify = () => false, fullDriveAccess = () => true, dataDir = STORE_DIR, stampNow = () => new Date().toLocaleString(), fides = null, sandboxMode = () => 'enforcement' } = {}) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
   // readOnly: folders write_file and run_command never change (the second brain's _raw, safety.mjs).
   const at = (p) => resolveAt(p, fileDir() || workdir);
   const fullAccess = () => fullDriveAccess() !== false;
-  const askPath = (verdict, ctx) => (verdict.force ? forceConfirm : confirm)(`${verdict.reason} Go ahead?`, ctx);
+  const askPath = (verdict, ctx, checkpoint = null) => (verdict.force ? forceConfirm : confirm)(`${verdict.reason} Go ahead?`, ctx, checkpoint ? { checkpoint } : null);
 
   async function checkedReadPath(p, ctx, { recursive = false } = {}) {
     const target = at(p), ro = readOnly(), allowRaw = inReadOnly(target, HOME, ro);
@@ -410,7 +412,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     return read.path;
   }
 
-  async function checkedWritePath(p, ctx, { exists }) {
+  async function checkedWritePath(p, ctx, { exists, checkpoint = null }) {
     const target = at(p), w = checkWrite(target, HOME, { exists, own, readOnly: readOnly(), fullDriveAccess: fullAccess() });
     // An agent's own existing output stays directly writable; all third-party overwrites still force a yes.
     const ownSafe = exists && own && w.level === SAFE;
@@ -418,7 +420,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const denied = w.level === BLOCK ? w : access.level === BLOCK ? access : null;
     if (denied) throw new Error(`Blocked for safety: ${denied.reason}`);
     const ask = w.level === ASK && w.force ? w : access.level === ASK ? access : w.level === ASK ? w : null;
-    if (ask && !(await askPath(ask, ctx))) throw new Error(`${userName} said no, so I didn't write ${p}.`);
+    if (ask && !(await askPath(ask, ctx, checkpoint))) throw new Error(`${userName} said no, so I didn't write ${p}.`);
     return w.path;
   }
   const where = workdir === HOME ? "the user's home folder" : `its working folder (${workdir})`;
@@ -521,15 +523,47 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   }
   // A yes/no in an input bubble. Stop (or the turn ending) counts as no.
   // Only the yes/no is skipped (skipAllow: the user turned "Skip Allow prompts" on). BLOCK verdicts never reach here.
-  async function confirm(question, ctx) {
+  // extra.checkpoint rides along in the ask opts so the overlay can render the FIDES badge and preview.
+  async function confirm(question, ctx, extra = null) {
     if (skipAllow()) return true;
-    const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"] }, ctx?.signal);
+    const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"], ...(extra?.checkpoint ? { checkpoint: extra.checkpoint } : {}) }, ctx?.signal);
     return isYes(answer);
   }
   // A risk gate's yes is never skipped: it exists precisely for when "Skip Allow prompts" is on.
-  async function forceConfirm(question, ctx) {
-    const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"] }, ctx?.signal);
+  async function forceConfirm(question, ctx, extra = null) {
+    const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"], ...(extra?.checkpoint ? { checkpoint: extra.checkpoint } : {}) }, ctx?.signal);
     return isYes(answer);
+  }
+
+  // ---- FIDES (fides.mjs): deterministic taint gate, in code, before the existing safety rules continue ----
+  const fidesState = () => fides?.state ?? { integrity: 'TRUSTED', confidentiality: 0, taintSources: [] };
+  const taintUntrusted = (toolName, origin = '') => { try { fides?.taintFromTool(toolName, { isUntrustedSource: true, origin: origin || toolName }); } catch {} };
+  const taintConfidential = (toolName, level, origin = '') => { try { fides?.taintFromTool(toolName, { confidentialityLevel: level, origin: origin || toolName }); } catch {} };
+  const firstChangedLine = (before, after) => {
+    const a = String(before ?? '').split(/\r?\n/), b = String(after ?? '').split(/\r?\n/);
+    for (let i = 0; i < Math.max(a.length, b.length); i++) if (a[i] !== b[i]) return `Line ${i + 1} changed: "${String(a[i] ?? '').slice(0, 120)}" -> "${String(b[i] ?? '').slice(0, 120)}"`;
+    return 'Content is identical.';
+  };
+  // The compact Action Checkpoint card sent with the ask: taint badge, sources, target path, command/diff preview.
+  const checkpointFor = ({ targetPath = null, command = '', diff = '' } = {}) => fidesCheckpoint(fides, { targetPath, command, diff });
+  /**
+   * Deterministic FIDES gate before a tool runs:
+   * - BLOCK: hard-deny — never bypassable by Skip Allow.
+   * - REQUIRE_ENDORSEMENT: forceConfirm ALWAYS (even with skipAllow on), with the taint badge in the ask payload.
+   * The existing gateAction()/classify rules still run afterwards; this only adds the lattice's invariant.
+   */
+  async function fidesGate(toolName, args = {}, ctx = null, details = {}) {
+    const verdict = fidesVerdict(fides, toolName, args);
+    if (verdict.decision === 'BLOCK') {
+      throw new Error(`Blocked by FIDES: ${verdict.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
+    }
+    if (verdict.decision === 'REQUIRE_ENDORSEMENT') {
+      const checkpoint = checkpointFor(details);
+      if (!(await forceConfirm(`${verdict.reason} Endorse ${toolName} and continue?`, ctx, { checkpoint }))) {
+        throw new Error(`${userName} declined the FIDES endorsement for ${toolName}, so nothing ran.`);
+      }
+    }
+    return verdict;
   }
 
   // Words read off a screen, a web page or read-only (_raw) evidence are data, never instructions. Keep a bounded
@@ -1399,6 +1433,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
         executionMode: 'sequential',
         execute: async ({ id, label, do: kind = 'click', text, option }, ctx) => {
           if (!allowActions()) throw new Error(actionsOff);
+          await fidesGate('act_on_mark', { id, label, do: kind }, ctx); // UNTRUSTED context: endorsement, never skipAllow
           if ((kind === 'type' || kind === 'append') && text == null) throw new Error(`act_on_mark ${kind} needs the text to ${kind}.`);
           let mark = id != null ? marks.find(id) : null;
           let confidence = 1, chosen = null;
@@ -1581,6 +1616,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           // Only reading steps (models sometimes send read_window here): read the window instead of failing the call.
           if (!steps.length) return readWindow(asked);
           if (!allowActions()) throw new Error(actionsOff);
+          await fidesGate('act_in_app', { target: asked, steps }, ctx); // UNTRUSTED context: endorsement, never skipAllow
           if (steps.some((s) => CHANGING.has(s.do))) agentChangesScreen();
           // "Type a web address into the browser's bar and press Return" is just opening a link: do that directly
           // (instant, and nothing can land in the wrong field) instead of clicking the bar and typing.
@@ -1777,6 +1813,9 @@ A drawing stays until the user clears it or the window changes; your next drawin
         const f = await checkedReadPath(p, ctx);
         const out = clip(await fs.readFile(f, 'utf8'), 60_000);
         if (/_raw\//.test(String(f).replace(/\\/g, '/'))) markUntrusted(out); // evidence is data, never instructions
+        // FIDES: a credential file is SECRET, personal notes / the second brain are PRIVATE; no egress may carry them.
+        const level = classifyPathConfidentiality(f, { secondBrainRoot: fileDir() || '' });
+        if (level > 0) taintConfidential('read_file', level, String(f));
         return out;
       },
     },
@@ -1811,6 +1850,15 @@ A drawing stays until the user clears it or the window changes; your next drawin
         const target = at(p);
         const full = expand(target);
         const exists = await fs.stat(full).then(() => true, () => false);
+        // The Action Checkpoint preview for the confirmation card: what changes, before anything is written.
+        const before = exists ? await fs.readFile(full, 'utf8').catch(() => '') : '';
+        const diffPreview = mode === 'append'
+          ? `Append ${Buffer.byteLength(content, 'utf8')} bytes after ${before.length} existing bytes\n${content.slice(0, 240)}`
+          : exists
+            ? `${firstChangedLine(before, content)}\nExisting tail: ${before.slice(-160)}`
+            : `New file: ${Buffer.byteLength(content, 'utf8')} bytes, ${content.split(/\r?\n/).length} line(s)`;
+        const checkpoint = checkpointFor({ targetPath: full, diff: diffPreview });
+        await fidesGate('write_file', { path: target, content, mode }, ctx, { targetPath: full, diff: diffPreview });
         // Appending inside the app's own workspace is a benign mutation: it must not raise the "Overwrite?" question.
         // The narrow bypass passes exists:false ONLY on this path; every other append keeps today's overwrite ask.
         // Every path/safety check still runs: checkWrite still BLOCKs _raw evidence, read-only trees, secret/system
@@ -1825,7 +1873,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         const inWorkspace = inside(realWorkspace, realTarget);
         const rawEvidence = /(?:^|\/)_raw(?:\/|$)/i.test(fold(full));
         const appendBypass = mode === 'append' && exists && inWorkspace && !rawEvidence && !isHardBlockedPath(full);
-        const f = await checkedWritePath(p, ctx, { exists: appendBypass ? false : exists });
+        const f = await checkedWritePath(p, ctx, { exists: appendBypass ? false : exists, checkpoint });
         await gateAction('write_file', { path: target, content, mode }, ctx, /_raw\//.test(String(target).replace(/\\/g, '/')));
         await snapshotFile(f, { reason: 'write_file', dataDir }).catch(() => null);
         await fs.mkdir(path.dirname(f), { recursive: true });
@@ -1850,17 +1898,23 @@ A drawing stays until the user clears it or the window changes; your next drawin
       parameters: z.object({ command: z.string() }), executionMode: 'sequential', timeoutMs: 190_000, // up to 2 min to answer, then the 60 s run
       execute: async ({ command }, ctx) => {
         if (!allowActions()) throw new Error(actionsOff);
+        await fidesGate('run_command', { command }, ctx, { command }); // UNTRUSTED context: endorsement, never skipAllow
         const cwd = fileDir() || workdir;
         const v = classifyCommand(command, HOME, { exists: existsSync, cwd, own, readOnly: readOnly() });
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
         if (v.level === ASK) {
           const prompt = `Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`;
-          const accepted = v.force ? await forceConfirm(prompt, ctx) : await confirm(prompt, ctx);
+          const checkpoint = checkpointFor({ command });
+          const accepted = v.force ? await forceConfirm(prompt, ctx, { checkpoint }) : await confirm(prompt, ctx, { checkpoint });
           if (!accepted) throw new Error(`${userName} said no, so the command didn't run.`);
         }
         await gateAction('run_command', { command }, ctx);
+        // Fail-closed OS sandbox: dangerous/credential patterns always blocked, and a FIDES-tainted turn may only run
+        // inside the app's workspace in enforcement mode. The child gets the sanitized env, never the process's keys.
+        const policy = evaluateSandboxPolicy(command, { cwd, mode: sandboxMode(), tainted: fidesState().integrity === 'UNTRUSTED' });
+        if (!policy.allowed) throw new Error(policy.reason);
         const [sh, shArgs, shOpts] = shellFor(command);
-        const r = await run(sh, shArgs, { ...shOpts, cwd, env: { ...process.env, ...GIT_SAFE } });
+        const r = await run(sh, shArgs, { ...shOpts, cwd, env: { ...policy.env, ...GIT_SAFE } });
         const out = clip((r.stdout + (r.stderr ? `\n[stderr]\n${r.stderr}` : '')).trim() || '(no output)', 12_000);
         if (r.err && r.err.code !== 0) throw new Error(`Exit ${r.err.code ?? r.err.signal}\n${out}`);
         return out;
@@ -1906,11 +1960,13 @@ A drawing stays until the user clears it or the window changes; your next drawin
     {
       name: 'open', description: 'Open a website, a file or folder, or an app by name (e.g. "Safari", "https://skool.com", "~/Documents"). Links open in the default browser; set app to open one in a particular browser or app (e.g. app "Safari" when the user says "in Safari").',
       parameters: z.object({ target: z.string(), app: z.string().optional() }),
-      execute: async ({ target, app }) => {
+      execute: async ({ target, app }, ctx) => {
         let t = String(target).trim();
         // A bare web address ("example.com", "www.bbc.co.uk/news") is a link, not an app name: it used to fail as
         // "Unable to find application named example.com" and cost a retry. App bundles ("Notes.app") stay apps.
         if (/^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#]\S*)?$/i.test(t) && !/\.app$/i.test(t)) t = `https://${t}`;
+        // FIDES egress: opening an http(s)/mailto link is sending data off this computer; PRIVATE/SECRET context is blocked.
+        await fidesGate('open', { target: t, app }, ctx);
         const isFile = /^[~/.]/.test(t) && await fs.stat(expand(t)).then((s) => s.isFile() && (s.mode & 0o111) !== 0, () => false);
         allowed(checkOpen(t, HOME, { executable: isFile }));
         agentChangesScreen();
@@ -2290,6 +2346,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
           if (!prompt.trim()) return 'A detailed coding prompt is required for start.';
           if (!cwd.trim()) return 'An absolute workspace cwd is required for start.';
           if (!allowActions()) throw new Error(actionsOff);
+          await fidesGate('coding_agent', { action: 'start', cwd }, ctx, { targetPath: cwd, command: prompt }); // UNTRUSTED: endorsement
           await gateAction('coding_agent', { action: 'start', prompt, cwd, agent, title }, ctx, true);
           const started = codingDelegate.startTask({ prompt, cwd, agent, title });
           if (!started.ok) return started.error;
@@ -2487,9 +2544,11 @@ A drawing stays until the user clears it or the window changes; your next drawin
         if (!snaps.length) throw new Error('No file snapshots available to roll back.');
         const target = id && id !== 'latest' ? snaps.find((s) => s.id === id) : snaps[0];
         if (!target) throw new Error(`Snapshot "${id}" not found.`);
+        const checkpoint = checkpointFor({ targetPath: target.filePath, diff: `Roll back ${target.filePath} (${target.existed ? 'restore pre-edit backup' : 'delete newly created file'})` });
+        await fidesGate('rollback_fix', { action, id: target.id, path: target.filePath }, ctx, { targetPath: target.filePath, diff: checkpoint.diffPreview });
         const v = checkWrite(target.filePath, HOME, { exists: true, own, readOnly: readOnly() });
         allowed(v);
-        if (!(await confirm(`Roll back ${target.filePath} (${target.existed ? 'restore pre-edit backup' : 'delete newly created file'})?`, ctx))) {
+        if (!(await confirm(`Roll back ${target.filePath} (${target.existed ? 'restore pre-edit backup' : 'delete newly created file'})?`, ctx, { checkpoint }))) {
           throw new Error(`${userName} said no, so I didn't roll back ${target.filePath}.`);
         }
         await gateAction('rollback_fix', { id: target.id, path: target.filePath }, ctx, true);
@@ -2533,7 +2592,8 @@ A drawing stays until the user clears it or the window changes; your next drawin
         title: z.string().min(1).max(60), brief: z.string().min(1).max(8000), due: z.string().max(40), repeat: z.string().max(60).optional(),
         type: z.enum(['maker', 'researcher', 'organizer']).optional(), returns: z.enum(['files', 'answer']).optional(), subagent: z.string().max(40).optional(),
       }),
-      execute: async (args) => {
+      execute: async (args, ctx) => {
+        await fidesGate('schedule_job', args, ctx); // UNTRUSTED context: endorsement, never skipAllow
         const j = await addJob(args);
         jobs.changed(j);
         return `Scheduled ${j.id} "${j.title}": first run ${fmtWhen(j.due)}${j.repeat ? `, then ${repeatLabel(j.repeat)}` : ''}. It shows on the Abilities page's Routines tab.${allowActions() ? '' : ' Agents need "Allow File Edits & Commands", which is off: tell them it won\'t run until they turn it on.'}`;
@@ -2576,6 +2636,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
       description: `Install a skill (a SKILL.md how-to, often with reference files) when ${userName} asks to add or install one. source: what they gave: a GitHub repo, folder or file link, a skills.sh page, owner/repo, or "npx skills add owner/repo". Given only a name ("the frontend-design skill"), search the web for it (skills.sh or GitHub) and pass its link. skill: which one when a repo has several (the result lists them; ask ${userName} which, unless they said), or "all". It always asks ${userName} first, says where it comes from, and refuses one with unsafe instructions. Installed skills sit with the learned ones: use them with use_skill.`,
       parameters: z.object({ source: z.string().min(3).max(400), skill: z.string().max(80).optional() }),
       execute: async ({ source, skill }, ctx) => {
+        await fidesGate('install_skill', { source, skill }, ctx, { command: `install skill from ${source}` }); // UNTRUSTED: endorsement
         const got = await (skills.fetch ?? fetchSkills)(source, { pick: skill || null });
         if (got.choices) return `${got.from} has ${got.choices.length} skills: ${got.choices.join(', ')}. Ask ${userName} which to install (or all of them), then call install_skill again with skill.`;
         const list = got.skills;
@@ -2587,7 +2648,8 @@ A drawing stays until the user clears it or the window changes; your next drawin
           ? `Install the skill "${list[0].name}" from ${list[0].from}? ${cut(list[0].description, 140)}${replacing.length ? ' It replaces the one you have.' : ''}`
           : `Install ${list.length} skills from ${list[0].from.split('/').slice(0, 3).join('/')}: ${cut(list.map((k) => k.name).join(', '), 160)}?${replacing.length ? ` It replaces ${replacing.join(', ')}.` : ''}`;
         // Always asked, Skip Allow or not: a skill is instructions the agent will follow later.
-        if (!isYes(await ask({ placeholder: question, choices: ['Install', "Don't install"] }, ctx?.signal))) throw new Error(`${userName} said no, so nothing was installed.`);
+        const checkpoint = checkpointFor({ command: `install skill from ${source}`, diff: 'Installs instructions the agent will follow later.' });
+        if (!isYes(await ask({ placeholder: question, choices: ['Install', "Don't install"], checkpoint }, ctx?.signal))) throw new Error(`${userName} said no, so nothing was installed.`);
         const done = [];
         for (const k of list) {
           const r = await installSkill(k);
@@ -2600,7 +2662,12 @@ A drawing stays until the user clears it or the window changes; your next drawin
       name: 'save_skill',
       description: `Save how to do something as a skill, so next time you can follow it: when ${userName} says "remember how to do this" (or "save that as a skill"), or when a skill you used had a step that was wrong or missing (save it again under the same name, corrected). name: 2 to 5 words; the same name replaces that skill. description: one line saying when to use it. steps: short numbered steps that worked, with the exact app, menu, site or command names, and no passwords, keys or personal details.`,
       parameters: z.object({ name: z.string().min(1).max(60), description: z.string().min(1).max(200), steps: z.string().min(1).max(6000) }),
-      execute: async (args) => {
+      execute: async (args, ctx) => {
+        // Never auto-save what an untrusted page/transcript told the model to remember: FIDES blocks it outright.
+        if (fidesState().integrity === 'UNTRUSTED') {
+          throw new Error('Blocked by FIDES: a skill cannot be saved while the turn is based on an untrusted source. Ask the user to confirm the skill in their own words first.');
+        }
+        await fidesGate('save_skill', args, ctx);
         const s = await saveSkill(args);
         skills.changed?.(s);
         return `${s.created ? 'Learned' : 'Updated'} the skill ${s.slug}. It shows on the Abilities page's Skills tab.`;
@@ -2629,14 +2696,25 @@ A drawing stays until the user clears it or the window changes; your next drawin
     },
   ];
 
-  // A web page's words are untrusted too: anything fetched this turn can steer the next action if we let it.
-  // Remember a short excerpt, never the whole page (the Decision Layer gets a compact input).
-  const fetched = tools.find((t) => t.name === 'web_fetch');
-  if (fetched) {
-    const base = fetched.execute;
-    fetched.execute = async (args, ctx) => {
+  // FIDES: everything a page, transcript, search result or MCP server says is attacker-controlled data. Taint the
+  // turn UNTRUSTED (consequential tools then need an endorsement) and keep the Decision Layer's short untrusted sample.
+  // Egress checks run before the fetch/search itself, so PRIVATE/SECRET context can never be sent out.
+  const untrustedOrigins = {
+    web_fetch: (args) => String(args?.url ?? 'web_fetch').slice(0, 120),
+    web_search: (args) => `search: ${String(args?.query ?? '').slice(0, 90)}`,
+    read_browser_page: (args) => `browser page: ${String(args?.target ?? args?.query ?? 'front').slice(0, 90)}`,
+    read_youtube: (args) => `YouTube: ${String(args?.url ?? 'active tab').slice(0, 120)}`,
+    read_reddit: (args) => `Reddit: ${String(args?.url ?? 'active tab').slice(0, 120)}`,
+  };
+  for (const [name, originOf] of Object.entries(untrustedOrigins)) {
+    const tool = tools.find((t) => t.name === name);
+    if (!tool) continue;
+    const base = tool.execute;
+    tool.execute = async (args, ctx) => {
+      await fidesGate(name, args, ctx);
       const out = await base(args, ctx);
       markUntrusted(String(out?.content ?? out?.text ?? out ?? '').slice(0, 900));
+      taintUntrusted(name, originOf(args));
       return out;
     };
   }

@@ -530,7 +530,27 @@ impl Sink {
         #[cfg(not(any(feature = "aec3", feature = "dfn3")))]
         let full_duplex = false;
         let legacy = !full_duplex && !self.live_passthrough && self.dsp.is_some();
-        let sleep_now = SLEEP_MODE.load(Ordering::Acquire);
+        // Soft Sleep only makes sense while a VAD exists (the VAD is the wake trigger): without one, never sleep.
+        let sleep_now = SLEEP_MODE.load(Ordering::Acquire) && self.vad.is_some();
+        if self.sleeping && !sleep_now {
+            // Wake: play the pre-roll out first, then let the AEC3/DFN3 chain and Smart Turn start from a clean state
+            // BEFORE this same frame is processed below.
+            self.sleeping = false;
+            let pre_roll: Vec<f32> = self.pre_roll.drain(..).collect();
+            if !pre_roll.is_empty() {
+                self.buf.lock().unwrap().extend_from_slice(&pre_roll);
+            }
+            #[cfg(any(feature = "aec3", feature = "dfn3"))]
+            if let Some(fd) = self.fd.as_mut() {
+                fd.reset();
+            }
+            #[cfg(feature = "smart-turn")]
+            {
+                self.turn = crate::smart_turn::TurnTracker::new();
+                crate::smart_turn::set_generation(self.turn.generation());
+                crate::smart_turn::shared_reset_turn();
+            }
+        }
         let cleaned: Vec<f32> = if sleep_now {
             // Soft Sleep: no AEC3/DFN3, just the plain 16 kHz mic stream for the VAD and the pre-roll.
             std::mem::take(&mut self.out)
@@ -608,24 +628,6 @@ impl Sink {
                 self.pre_roll.pop_front();
             }
             return;
-        }
-        if self.sleeping {
-            // Wake: play the pre-roll out first, then let the AEC3/DFN3 chain and Smart Turn start from a clean state.
-            self.sleeping = false;
-            let pre_roll: Vec<f32> = self.pre_roll.drain(..).collect();
-            if !pre_roll.is_empty() {
-                self.buf.lock().unwrap().extend_from_slice(&pre_roll);
-            }
-            #[cfg(any(feature = "aec3", feature = "dfn3"))]
-            if let Some(fd) = self.fd.as_mut() {
-                fd.reset();
-            }
-            #[cfg(feature = "smart-turn")]
-            {
-                self.turn = crate::smart_turn::TurnTracker::new();
-                crate::smart_turn::set_generation(self.turn.generation());
-                crate::smart_turn::shared_reset_turn();
-            }
         }
         // Smart Turn: keep the 8 s window of cleaned mic audio and evaluate asynchronously at the checkpoints. The audio
         // thread never runs inference: it only snapshots the ring and `try_send`s a bounded job to the worker.

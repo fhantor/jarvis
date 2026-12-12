@@ -274,7 +274,15 @@ pub(crate) fn set_esc(app: &AppHandle, label: &str, on: bool) {
 /// pass as is; and `sleep` (the Mac is going to sleep) becomes `system_sleep`.
 fn live_line(msg: &Value) -> Option<Value> {
     match msg.get("type").and_then(Value::as_str) {
-        Some("pcm") => Some(json!({ "type": "live_pcm", "data": msg.get("data") })),
+        Some("pcm") => {
+            // Keep the helper-computed RMS when present: the sidecar uses it for level metering without base64-decoding
+            // every frame.
+            let mut out = json!({ "type": "live_pcm", "data": msg.get("data") });
+            if let Some(rms) = msg.get("rms") {
+                out["rms"] = rms.clone();
+            }
+            Some(out)
+        }
         Some("live_toggle") => Some(json!({ "type": "live_toggle" })),
         // The wake word heard in Live mode with no call open: the sidecar opens one.
         Some("live_wake") => Some(json!({ "type": "live_wake" })),
@@ -424,6 +432,12 @@ mod tests {
     fn live_mic_frames_go_to_the_sidecar_as_live_pcm() {
         let msg = json!({ "type": "pcm", "data": "AQACAA==" });
         assert_eq!(live_line(&msg), Some(json!({ "type": "live_pcm", "data": "AQACAA==" })));
+        // The helper-computed RMS rides along when present (no base64 decode in the sidecar), and is not invented when
+        // the helper did not send one.
+        assert_eq!(
+            live_line(&json!({ "type": "pcm", "data": "AQACAA==", "rms": 0.12 })),
+            Some(json!({ "type": "live_pcm", "data": "AQACAA==", "rms": 0.12 }))
+        );
     }
 
     #[test]
